@@ -1,0 +1,4 @@
+{
+  "rust-analyzer.cargo.features": ["client", "desktop", "server"],
+  "rust-analyzer.diagnostics.disabled": ["unlinked-file"]
+}
