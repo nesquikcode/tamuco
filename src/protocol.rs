@@ -1,3 +1,4 @@
+#[cfg(feature = "client")]
 pub mod api;
 pub mod packets;
 pub mod challenge;

@@ -10,7 +10,8 @@
 //!
 //! After that, [`Api::send`] is the `_send` base used by packet methods:
 //! serialize `Client` -> Noise encrypt -> frame -> wait for one framed server
-//! packet -> decrypt -> deserialize `Server`.
+//! packet -> decrypt -> deserialize `Server`. Typed packet methods use
+//! [`Api::request`] and implement [`FromServer`] for their response type.
 
 use std::{
     fmt,
@@ -107,6 +108,20 @@ impl From<snow::Error> for ApiError {
     }
 }
 
+/// Converts a whole `Server` packet into a typed response.
+///
+/// Implement it for response structs of future packet methods. The
+/// implementation for `Server` is useful when a method needs the whole enum.
+pub trait FromServer: Sized {
+    fn from_server(packet: Server) -> ApiResult<Self>;
+}
+
+impl FromServer for Server {
+    fn from_server(packet: Server) -> ApiResult<Self> {
+        Ok(packet)
+    }
+}
+
 struct Session {
     stream: TcpStream,
     transport: TransportState,
@@ -132,12 +147,13 @@ impl Api {
     /// [`Api::load_or_create`].
     pub fn new(uuid: Uuid) -> ApiResult<Self> {
         let keypair = Builder::new(noise_params()?).generate_keypair()?;
-        let private: [u8; CLIENT_KEY_LEN] = keypair.private.try_into().map_err(|raw: Vec<u8>| {
-            ApiError::InvalidKey(format!(
-                "noise key length is {}, expected {CLIENT_KEY_LEN}",
-                raw.len()
-            ))
-        })?;
+        let private: [u8; CLIENT_KEY_LEN] =
+            keypair.private.try_into().map_err(|raw: Vec<u8>| {
+                ApiError::InvalidKey(format!(
+                    "noise key length is {}, expected {CLIENT_KEY_LEN}",
+                    raw.len()
+                ))
+            })?;
 
         Ok(Self::with_key(uuid, private))
     }
@@ -281,7 +297,9 @@ impl Api {
             .get_remote_static()
             .ok_or_else(|| ApiError::Protocol(String::from("noise: missing server static key")))?
             .try_into()
-            .map_err(|_| ApiError::Protocol(String::from("noise: server static key is not 32 bytes")))?;
+            .map_err(|_| {
+                ApiError::Protocol(String::from("noise: server static key is not 32 bytes"))
+            })?;
 
         if let Some(expected) = self.expected_server_key {
             if expected != server_static {
@@ -315,20 +333,24 @@ impl Api {
     ///
     /// Serializes one `Client` packet, encrypts it as one Noise message,
     /// writes one frame, then reads one frame, decrypts it and deserializes
-    /// the `Server` packet. Packet methods are normally written like:
+    /// the `Server` packet.
     ///
-    /// ```ignore
-    /// pub fn do_something(&mut self, arg: Type) -> ApiResult<Response> {
-    ///     match self.send(Client::Something(SomeRequest { arg }))? {
-    ///         Server::Something(response) => Ok(response),
-    ///         other => Err(ApiError::UnexpectedPacket(format!("expected Something, got {other:?}"))),
-    ///     }
-    /// }
-    /// ```
+    /// This assumes one request produces one response and that no unsolicited
+    /// server packet arrives in between. A future read dispatcher for server
+    /// push packets can sit around this method.
     #[doc(alias = "_send")]
     pub fn send(&mut self, packet: Client) -> ApiResult<Server> {
         if self.session.is_none() {
             return Err(ApiError::NotConnected);
+        }
+
+        if matches!(
+            &packet,
+            Client::ConnectionRequest {} | Client::ChallengeResponse(_)
+        ) {
+            return Err(ApiError::Protocol(String::from(
+                "handshake packets are only valid inside connect()",
+            )));
         }
 
         let in_recovery = self.access == Some(ConnectionAccess::RECOVERY);
@@ -352,6 +374,30 @@ impl Api {
         }
 
         result
+    }
+
+    /// Typed `_send` used by packet methods.
+    ///
+    /// Packet methods should follow this template:
+    ///
+    /// ```ignore
+    /// impl FromServer for SomeResponse {
+    ///     fn from_server(packet: Server) -> ApiResult<Self> {
+    ///         match packet {
+    ///             Server::Something(response) => Ok(response),
+    ///             other => Err(ApiError::UnexpectedPacket(format!(
+    ///                 "expected Something, got {other:?}"
+    ///             ))),
+    ///         }
+    ///     }
+    /// }
+    ///
+    /// pub fn do_something(&mut self, arg: Type) -> ApiResult<SomeResponse> {
+    ///     self.request(Client::Something(SomeRequest { arg }))
+    /// }
+    /// ```
+    pub fn request<R: FromServer>(&mut self, packet: Client) -> ApiResult<R> {
+        R::from_server(self.send(packet)?)
     }
 
     /// Sends `KeyRecovery` in `RECOVERY` mode. On success the server rebinds

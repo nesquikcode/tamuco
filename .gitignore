@@ -7,3 +7,6 @@ target
 # Server runtime secrets
 /remuco-server.key
 /remuco-server.config
+
+# Client runtime secrets
+/remuco-client.key
