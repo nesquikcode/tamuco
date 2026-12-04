@@ -6,16 +6,16 @@
 //! through `gpui-mobile`, so this module never runs there.
 
 use gpui::{
-    App, Bounds, Global, Pixels, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowKind, WindowOptions, prelude::*, px, size,
+    App, Bounds, Global, Pixels, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions, prelude::*, px, size,
 };
 
 #[cfg(target_os = "windows")]
 use gpui::Application;
 
-use crate::client::config::{ClientConfig, WindowBackground};
 #[cfg(target_os = "android")]
 use crate::client::config::DEFAULT_CONFIG_PATH;
+use crate::client::config::{ClientConfig, WindowBackground};
 use crate::client::frames::main::MainView;
 use crate::client::net::{NetGlobal, NetState};
 use crate::client::theme::Theme;
@@ -23,16 +23,14 @@ use crate::client::theme::Theme;
 impl Global for ClientConfig {}
 impl Global for Theme {}
 
-/// Loads the client config. On Android the config lives in the app-private
-/// files directory (`/data/data/<pkg>/files`), which is writable, unlike the
-/// process current directory. Every relative path (themes, avatars, keys,
-/// cache) is resolved against it by [`ClientConfig::normalize`].
+/// Loads the client config. On Android the config and themes live in the
+/// user-visible external files dir (`/storage/emulated/0/Android/data/<pkg>/files`);
+/// keys and file cache use the private internal dir instead (see
+/// [`NetState::new`]). Every relative path is resolved against the config dir
+/// by [`ClientConfig::normalize`].
 #[cfg(target_os = "android")]
 fn load_config() -> ClientConfig {
-    use std::path::PathBuf;
-    let dir = gpui_mobile::packages::path_provider::documents_directory()
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
+    let dir = crate::client::mobile::config_dir();
     ClientConfig::load_from(dir.join(DEFAULT_CONFIG_PATH))
 }
 
@@ -67,6 +65,9 @@ pub fn bootstrap(cx: &mut App) {
     let config = load_config();
     let (theme, theme_warnings) =
         Theme::load_or_create(&config.appearance.themes_dir, &config.appearance.theme);
+    // `appearance.ui_scale` applies on every platform; Android defaults to a
+    // larger touch scale, desktop to 1.0, and both are user-editable.
+    let theme = theme.scaled(config.appearance.ui_scale);
 
     for warning in config.warnings.iter().chain(theme_warnings.iter()) {
         eprintln!("tamuco: {warning}");

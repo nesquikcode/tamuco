@@ -9,10 +9,16 @@ use crate::client::widgets::button::{WindowIcon, top_bar_icon_button};
 
 /// Hand-drawn top bar: a drag region on the left, window controls on the
 /// right. Compact mode is one of the window control buttons (desktop only).
-pub fn render(theme: &Theme, maximized: bool, cx: &mut Context<MainView>) -> impl IntoElement {
+/// On mobile the window controls are hidden: there is no OS window to manage.
+pub fn render(
+    theme: &Theme,
+    maximized: bool,
+    mobile: bool,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
     let title = theme.colors.text_primary.rgba();
 
-    div()
+    let mut bar = div()
         .flex()
         .items_center()
         .h(px(theme.metrics.top_bar_height))
@@ -33,8 +39,10 @@ pub fn render(theme: &Theme, maximized: bool, cx: &mut Context<MainView>) -> imp
                         .text_color(title)
                         .child("Tamuco"),
                 ),
-        )
-        .child(
+        );
+
+    if !mobile {
+        bar = bar.child(
             div()
                 .flex()
                 .items_center()
@@ -68,7 +76,10 @@ pub fn render(theme: &Theme, maximized: bool, cx: &mut Context<MainView>) -> imp
                     top_bar_icon_button("window-close", WindowIcon::Close, theme, true, 38.0)
                         .on_click(|_, window, _| window.remove_window()),
                 ),
-        )
+        );
+    }
+
+    bar
 }
 
 /// The compact toggle button; it only exists on desktop builds.

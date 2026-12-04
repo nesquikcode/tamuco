@@ -249,15 +249,31 @@ pub struct NetState {
     file_errors: Mutex<HashMap<(usize, String), String>>,
 }
 
-impl NetState {
-    pub fn new(config: &ClientConfig) -> Self {
-        let base = config
+/// Where per-server keys and the downloaded-file cache live.
+///
+/// Desktop: next to the config (`<config-dir>/keys`, `<config-dir>/cache`).
+/// Android: the private internal app dir — keys and file blobs must stay out
+/// of the user-visible external storage where the config and themes live.
+fn storage_dirs(_config: &ClientConfig) -> (PathBuf, PathBuf) {
+    #[cfg(target_os = "android")]
+    {
+        let private = crate::client::mobile::private_dir();
+        (private.join("keys"), private.join("cache"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let base = _config
             .config_path()
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let keys_dir = base.join("keys");
-        let cache_dir = base.join("cache");
+        (base.join("keys"), base.join("cache"))
+    }
+}
+
+impl NetState {
+    pub fn new(config: &ClientConfig) -> Self {
+        let (keys_dir, cache_dir) = storage_dirs(config);
 
         // `Api::load_or_create` writes a new key file but does not create the
         // directory, so make sure it exists before any worker starts.

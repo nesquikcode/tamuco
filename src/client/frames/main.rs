@@ -7,6 +7,8 @@ use gpui::{
     AsyncApp, Context, FocusHandle, IntoElement, KeyDownEvent, Render, ScrollEvent, ScrollHandle,
     WeakEntity, Window, div, prelude::*, px,
 };
+#[cfg(target_os = "android")]
+use gpui::{Keystroke, Modifiers};
 use sha2::Digest;
 use std::cell::Cell;
 use std::rc::Rc;
@@ -120,6 +122,7 @@ impl MainView {
         self.server_dialog = None;
         self.server_menu_open = false;
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::show_keyboard();
         cx.notify();
     }
 
@@ -131,6 +134,7 @@ impl MainView {
     ) {
         self.account_dialog = None;
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::hide_keyboard();
         cx.notify();
     }
 
@@ -237,6 +241,7 @@ impl MainView {
         net.set_global_profile(profile);
         self.account_dialog = None;
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::hide_keyboard();
         window.refresh();
         cx.notify();
     }
@@ -250,6 +255,7 @@ impl MainView {
         self.server_dialog = Some(ServerDialogDraft::new());
         self.server_menu_open = false;
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::show_keyboard();
         cx.notify();
     }
 
@@ -267,6 +273,7 @@ impl MainView {
         self.server_menu_open = false;
         self.selected_server = Some(index);
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::show_keyboard();
         cx.notify();
     }
 
@@ -323,6 +330,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::show_keyboard();
     }
 
     /// Loads the next older history page when the message list is scrolled to
@@ -625,6 +633,7 @@ impl MainView {
         self.message_attachments.clear();
         self.message_error = None;
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::hide_keyboard();
         cx.notify();
     }
 
@@ -644,6 +653,12 @@ impl MainView {
                 self.message_draft.pop();
             }
             "enter" | "return" => {
+                self.submit_message(window, cx);
+                return;
+            }
+            // The soft keyboard's "done" action is delivered as Escape; treat
+            // it like Enter so the IME can submit without a dedicated key.
+            "escape" if cfg!(target_os = "android") => {
                 self.submit_message(window, cx);
                 return;
             }
@@ -687,6 +702,7 @@ impl MainView {
         self.server_menu_open = false;
         self.chat_dialog = Some(ChatCreateDraft::default());
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::show_keyboard();
         cx.notify();
     }
 
@@ -698,6 +714,7 @@ impl MainView {
     ) {
         self.chat_dialog = None;
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::hide_keyboard();
         cx.notify();
     }
 
@@ -947,6 +964,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.server_dialog = None;
+        crate::client::keyboard::hide_keyboard();
         cx.notify();
     }
 
@@ -1150,6 +1168,40 @@ impl MainView {
 
     /// Routes keyboard input to the recovery popup first, then to the
     /// add-server dialog while one of them is open.
+    /// Android only: the software keyboard delivers text asynchronously
+    /// (see `mobile::take_ime_text`). Route it through the same key handling
+    /// as a hardware keyboard by synthesizing [`KeyDownEvent`]s.
+    /// "\x08" from the IME means backspace; a newline means the IME's "done"
+    /// action commits the field (mapped to Enter).
+    #[cfg(target_os = "android")]
+    fn drain_android_text_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let inputs = crate::client::mobile::take_ime_text();
+        if inputs.is_empty() {
+            return;
+        }
+        for text in inputs {
+            for ch in text.chars() {
+                let (key, key_char) = match ch {
+                    '\u{8}' => ("backspace", None),
+                    '\n' => ("enter", None),
+                    ' ' => ("space", Some(ch.to_string())),
+                    c if c.is_control() => continue,
+                    c => ("", Some(c.to_string())),
+                };
+                let event = KeyDownEvent {
+                    keystroke: Keystroke {
+                        key: key.to_string(),
+                        key_char,
+                        modifiers: Modifiers::default(),
+                    },
+                    is_held: false,
+                    prefer_character_input: true,
+                };
+                self.root_key(&event, window, cx);
+            }
+        }
+    }
+
     pub fn root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.recovery_server.is_some() {
             self.recovery_key(event, window, cx);
@@ -1383,6 +1435,7 @@ impl MainView {
             }
             "escape" => {
                 self.account_dialog = None;
+                crate::client::keyboard::hide_keyboard();
                 cx.notify();
                 return;
             }
@@ -1459,6 +1512,7 @@ impl MainView {
             }
             "escape" => {
                 self.server_dialog = None;
+                crate::client::keyboard::hide_keyboard();
                 cx.notify();
                 return;
             }
@@ -1585,6 +1639,7 @@ impl MainView {
             }
             "escape" => {
                 self.chat_dialog = None;
+                crate::client::keyboard::hide_keyboard();
                 cx.notify();
                 return;
             }
@@ -1669,6 +1724,7 @@ impl MainView {
 
         if !pending {
             self.chat_dialog = None;
+            crate::client::keyboard::hide_keyboard();
         }
     }
 
@@ -1777,6 +1833,7 @@ impl MainView {
 
         self.selected_server = Some(config_index);
         self.server_dialog = None;
+        crate::client::keyboard::hide_keyboard();
         window.refresh();
         cx.notify();
     }
@@ -1793,6 +1850,7 @@ impl MainView {
     ) {
         let Some(previous) = cx.global::<ClientConfig>().servers.get(index).cloned() else {
             self.server_dialog = None;
+            crate::client::keyboard::hide_keyboard();
             cx.notify();
             return;
         };
@@ -1861,6 +1919,7 @@ impl MainView {
 
         self.selected_server = Some(index);
         self.server_dialog = None;
+        crate::client::keyboard::hide_keyboard();
         window.refresh();
         cx.notify();
     }
@@ -1954,6 +2013,12 @@ impl MainView {
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Android: the software keyboard delivers text asynchronously through
+        // a global queue (see mobile::take_ime_text); route it through the
+        // same key handling as a hardware keyboard.
+        #[cfg(target_os = "android")]
+        self.drain_android_text_input(window, cx);
+
         self.adopt_server_metadata(cx);
         let config = cx.global::<ClientConfig>().clone();
         let theme = cx.global::<Theme>().clone();
@@ -2168,9 +2233,9 @@ impl Render for MainView {
                     .h(px(0.0))
                     .track_focus(&self.key_focus),
             )
-            .child(topbar::render(&theme, window.is_maximized(), cx))
+            .child(topbar::render(&theme, window.is_maximized(), mobile, cx))
             .child(body)
-            .child(status_bar(&config, &theme));
+            .when(!mobile, |root| root.child(status_bar(&config, &theme)));
 
         if self.server_menu_open && layout.mode == ShellMode::Mobile {
             root = root.child(

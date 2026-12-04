@@ -9,6 +9,10 @@
 //! non-Android hosts (e.g. `cargo check --all-features` on Windows); the
 //! real entry point is `android_main`.
 
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
 #[cfg(not(target_os = "android"))]
 pub fn run() -> ! {
     panic!("client-mobile is only built for Android")
@@ -17,6 +21,51 @@ pub fn run() -> ! {
 #[cfg(target_os = "android")]
 pub fn run() {
     unreachable!("use android_main on Android");
+}
+
+/// Text received from the software keyboard, waiting to be applied on the
+/// GPUI main thread. gpui-mobile delivers it via
+/// [`gpui_mobile::set_text_input_callback`], which runs on the native thread;
+/// `MainView` drains this queue during render and routes it like a
+/// hardware key event.
+static IME_TEXT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+
+/// Installs the software-keyboard text callback. Must be called once from
+/// `android_main` before the app window opens.
+#[cfg(target_os = "android")]
+pub fn install_ime_callback() {
+    gpui_mobile::set_text_input_callback(Some(Box::new(|text| {
+        IME_TEXT.lock().unwrap().push_back(text.to_string());
+    })));
+}
+
+/// Drains text queued by the software keyboard.
+#[cfg(target_os = "android")]
+pub fn take_ime_text() -> Vec<String> {
+    let mut queue = IME_TEXT.lock().unwrap();
+    std::mem::take(&mut *queue).into_iter().collect()
+}
+
+/// Reachable user directory for configuration and themes:
+/// `/storage/emulated/0/Android/data/<pkg>/files`. The user can edit the
+/// config and themes here with a file manager; it does not need
+/// permissions on modern Android.
+#[cfg(target_os = "android")]
+pub fn config_dir() -> PathBuf {
+    gpui_mobile::android::jni::android_app()
+        .and_then(|app| app.external_data_path())
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Private app storage for keys and downloaded files: the internal files
+/// directory (`/data/data/<pkg>/files`). Unlike the external dir it is not
+/// user-visible, matching the requirement that credentials and file blobs
+/// stay private.
+#[cfg(target_os = "android")]
+pub fn private_dir() -> PathBuf {
+    gpui_mobile::packages::path_provider::documents_directory()
+        .unwrap_or_else(|_| PathBuf::from("."))
 }
 
 #[cfg(target_os = "android")]
@@ -32,6 +81,7 @@ fn android_main(app: android_activity::AndroidApp) {
     };
 
     gpui::Application::with_platform(shared.into_rc()).run(|cx: &mut gpui::App| {
+        crate::client::mobile::install_ime_callback();
         crate::client::app::bootstrap(cx);
         crate::client::app::open_main_window(cx);
     });

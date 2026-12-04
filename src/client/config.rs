@@ -162,6 +162,7 @@ impl ClientConfig {
         self.window.normalize();
         self.layout.normalize();
         self.compact.normalize();
+        self.appearance.ui_scale = self.appearance.ui_scale.clamp(0.5, 3.0);
 
         let base = self
             .path
@@ -383,7 +384,17 @@ pub struct AppearanceConfig {
     pub theme: String,
     pub themes_dir: PathBuf,
     pub background: WindowBackground,
+    /// UI scale factor applied to every theme metric. Android defaults to a
+    /// larger scale for touch; desktop defaults to 1.0. Both are editable.
+    pub ui_scale: f32,
 }
+
+/// Default UI scale: phones get larger touch targets, desktop stays 1.0.
+#[cfg(target_os = "android")]
+const DEFAULT_UI_SCALE: f32 = 1.35;
+/// Default UI scale on desktop platforms.
+#[cfg(not(target_os = "android"))]
+const DEFAULT_UI_SCALE: f32 = 1.0;
 
 impl Default for AppearanceConfig {
     fn default() -> Self {
@@ -391,6 +402,7 @@ impl Default for AppearanceConfig {
             theme: DEFAULT_THEME_NAME.to_string(),
             themes_dir: PathBuf::from(DEFAULT_THEMES_DIR),
             background: WindowBackground::Opaque,
+            ui_scale: DEFAULT_UI_SCALE,
         }
     }
 }

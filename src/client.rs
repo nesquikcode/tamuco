@@ -6,6 +6,7 @@ pub mod audio;
 pub mod avatar;
 pub mod config;
 pub mod display;
+pub mod keyboard;
 pub mod layout;
 pub mod platform;
 pub mod state;

@@ -28,6 +28,14 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Returns a copy with all metrics scaled by `factor` (1.0 = no-op).
+    /// Backed by the `appearance.ui_scale` config setting.
+    #[cfg(any(feature = "desktop", feature = "mobile"))]
+    pub fn scaled(mut self, factor: f32) -> Self {
+        self.metrics.scale_by(factor);
+        self
+    }
+
     /// Loads `<dir>/<name>.json`, creating the default theme when needed.
     pub fn load_or_create(dir: impl AsRef<Path>, requested_name: &str) -> (Self, Vec<String>) {
         let dir = dir.as_ref();
@@ -229,6 +237,26 @@ impl ThemeMetrics {
         self.small_font_size = self.small_font_size.clamp(8.0, 22.0);
         self.title_font_size = self.title_font_size.clamp(12.0, 40.0);
         self.avatar_size = self.avatar_size.clamp(20.0, 96.0);
+    }
+
+    /// Scales every metric for a larger or smaller interface. Used by the
+    /// `appearance.ui_scale` config on all platforms.
+    fn scale_by(&mut self, factor: f32) {
+        let factor = factor.clamp(0.5, 3.0);
+        if (factor - 1.0).abs() < f32::EPSILON {
+            return;
+        }
+        self.top_bar_height = (self.top_bar_height * factor).round();
+        self.chat_header_height = (self.chat_header_height * factor).round();
+        self.message_input_height = (self.message_input_height * factor).round();
+        self.spacing = (self.spacing * factor).round();
+        self.small_spacing = (self.small_spacing * factor).round();
+        self.corner_radius = (self.corner_radius * factor).round();
+        self.font_size = (self.font_size * factor).round();
+        self.small_font_size = (self.small_font_size * factor).round();
+        self.title_font_size = (self.title_font_size * factor).round();
+        self.avatar_size = (self.avatar_size * factor).round();
+        self.normalize();
     }
 }
 
