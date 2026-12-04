@@ -12,11 +12,19 @@ android {
         applicationId = "dev.tamuco.client"
         minSdk = 26          // Vulkan 1.0 is mandatory from API 26+
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
+        versionName = (project.findProperty("versionName") as String?) ?: "0.1.0"
 
+        // ABI filter. Pass `-Pabis=arm64-v8a,armeabi-v7a` to select ABIs;
+        // without it every ABI present in jniLibs is packaged (universal APK).
+        val abis = (project.findProperty("abis") as String?)
+            ?.split(",")
+            ?.map { it.trim() }
+            ?.filter { it.isNotEmpty() }
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            if (abis != null && abis.isNotEmpty()) {
+                abiFilters += abis
+            }
         }
 
         manifestPlaceholders["nativeLibraryName"] = "tamuco"

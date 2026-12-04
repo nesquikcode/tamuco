@@ -1,0 +1,164 @@
+name: release
+
+# Dev release: builds every target and publishes the artifacts to a GitHub
+# Release. Triggered by tags (vX.Y.Z) or manually via workflow_dispatch.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  client-desktop:
+    name: client-desktop (windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (release)
+        run: cargo build --release --features client,desktop --bin client-desktop
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: client-desktop-windows
+          path: target/release/client-desktop.exe
+          if-no-files-found: error
+
+  server:
+    name: server (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (release)
+        run: cargo build --release --features server --bin server
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-${{ matrix.os == 'windows-latest' && 'windows' || 'linux' }}
+          path: ${{ matrix.os == 'windows-latest' && 'target/release/server.exe' || 'target/release/server' }}
+          if-no-files-found: error
+
+  android:
+    name: android APKs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Rust (android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages (NDK 27, build-tools 34)
+        run: |
+          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006"
+          yes | sdkmanager --licenses
+
+      - name: Compile native libraries (arm64-v8a + armeabi-v7a)
+        run: |
+          cargo ndk -t arm64-v8a -P 34 -o android/app/src/main/jniLibs build --lib --release --features mobile,client
+          cargo ndk -t armv7-linux-androideabi -P 34 -o android/app/src/main/jniLibs build --lib --release --features mobile,client
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
+
+      - name: Drop companion cdylibs from jniLibs
+        run: |
+          find android/app/src/main/jniLibs -name '*.so' ! -name 'libtamuco.so' -delete
+
+      - name: Generate signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore release.keystore \
+            -alias tamuco \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass tamuco-dev -keypass tamuco-dev \
+            -dname "CN=Tamuco Dev, OU=Dev, O=Tamuco, L=City, ST=State, C=US"
+
+      - name: Build and sign arm64-v8a APK
+        shell: bash
+        run: |
+          (cd android && ./gradlew assembleRelease -Pabis=arm64-v8a --no-daemon)
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk arm64-v8a-unsigned.apk
+          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+            --ks release.keystore --ks-pass pass:tamuco-dev --ks-key-alias tamuco \
+            --out tamuco-arm64-v8a.apk arm64-v8a-unsigned.apk
+
+      - name: Build and sign armeabi-v7a APK
+        shell: bash
+        run: |
+          (cd android && ./gradlew assembleRelease -Pabis=armeabi-v7a --no-daemon)
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk armeabi-v7a-unsigned.apk
+          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+            --ks release.keystore --ks-pass pass:tamuco-dev --ks-key-alias tamuco \
+            --out tamuco-armeabi-v7a.apk armeabi-v7a-unsigned.apk
+
+      - name: Build and sign universal APK (all ABIs)
+        shell: bash
+        run: |
+          (cd android && ./gradlew assembleRelease --no-daemon)
+          cp android/app/build/outputs/apk/release/app-release-unsigned.apk universal-unsigned.apk
+          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
+            --ks release.keystore --ks-pass pass:tamuco-dev --ks-key-alias tamuco \
+            --out tamuco-universal.apk universal-unsigned.apk
+
+      - name: Upload APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: |
+            tamuco-arm64-v8a.apk
+            tamuco-armeabi-v7a.apk
+            tamuco-universal.apk
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: [client-desktop, server, android]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: List artifacts
+        run: find artifacts -type f
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: Tamuco ${{ github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/**/client-desktop.exe
+            artifacts/**/server.exe
+            artifacts/**/server
+            artifacts/**/*.apk

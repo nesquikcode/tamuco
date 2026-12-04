@@ -9,8 +9,11 @@
 //! non-Android hosts (e.g. `cargo check --all-features` on Windows); the
 //! real entry point is `android_main`.
 
+#[cfg(target_os = "android")]
 use std::collections::VecDeque;
+#[cfg(target_os = "android")]
 use std::path::PathBuf;
+#[cfg(target_os = "android")]
 use std::sync::Mutex;
 
 #[cfg(not(target_os = "android"))]
@@ -28,6 +31,7 @@ pub fn run() {
 /// [`gpui_mobile::set_text_input_callback`], which runs on the native thread;
 /// `MainView` drains this queue during render and routes it like a
 /// hardware key event.
+#[cfg(target_os = "android")]
 static IME_TEXT: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 /// Installs the software-keyboard text callback. Must be called once from
