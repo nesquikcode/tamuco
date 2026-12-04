@@ -103,6 +103,7 @@ pub fn overlay(
                 )
                 .child(
                     div()
+                        .id("recovery-input")
                         .flex()
                         .items_center()
                         .h(px(36.0))
@@ -113,6 +114,10 @@ pub fn overlay(
                         .border_color(theme.colors.accent.rgba())
                         .text_size(px(theme.metrics.font_size))
                         .text_color(field_color)
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(MainView::toggle_recovery_keyboard),
+                        )
                         .child(shown)
                         .child(
                             div()

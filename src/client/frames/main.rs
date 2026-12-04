@@ -1331,6 +1331,20 @@ impl MainView {
         window.focus(&self.key_focus, cx);
     }
 
+    /// Tap on the recovery-password input: focus the key anchor and toggle
+    /// the software keyboard. `toggle` keeps the behaviour predictable when
+    /// the user already dismissed the IME with the system button.
+    pub fn toggle_recovery_keyboard(
+        &mut self,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.key_focus, cx);
+        crate::client::keyboard::toggle_keyboard();
+        cx.notify();
+    }
+
     /// Typing in the recovery-password popup. Escape cannot dismiss it because
     /// the server keeps the connection in `REGISTERING` until `SetRecovery`.
     pub fn recovery_key(

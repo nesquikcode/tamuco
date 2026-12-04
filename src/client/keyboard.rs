@@ -58,20 +58,26 @@ fn android_ime_is_shown() -> bool {
 
     with_env(|env| {
         let activity = activity(env)?;
-        let service = env.new_string("input_method").map_err(|e| e.to_string())?;
+        let service = env
+            .new_string("input_method")
+            .map_err(|e| e.to_string())?;
         let imm = env
             .call_method(
                 &activity,
-                "getSystemService",
-                "(Ljava/lang/String;)Ljava/lang/Object;",
+                jni::jni_str!("getSystemService"),
+                jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
                 &[JValue::Object(&service)],
             )
+            .and_then(|v| v.l())
             .map_err(|e| e.to_string())?;
-        let imm = imm.l().map_err(|e| e.to_string())?;
         let active = env
-            .call_method(&imm, "isActive", "()Z", &[])
-            .map_err(|e| e.to_string())?
-            .z()
+            .call_method(
+                &imm,
+                jni::jni_str!("isActive"),
+                jni::jni_sig!("()Z"),
+                &[],
+            )
+            .and_then(|v| v.z())
             .map_err(|e| e.to_string())?;
         Ok(active)
     })
