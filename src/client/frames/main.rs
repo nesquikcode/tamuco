@@ -4,8 +4,8 @@ use gpui::{
     WindowKind, WindowOptions, size,
 };
 use gpui::{
-    AsyncApp, Context, FocusHandle, IntoElement, KeyDownEvent, Render, ScrollHandle,
-    ScrollWheelEvent, WeakEntity, Window, div, prelude::*, px,
+    AsyncApp, Context, FocusHandle, IntoElement, KeyDownEvent, Render, ScrollEvent, ScrollHandle,
+    WeakEntity, Window, div, prelude::*, px,
 };
 use sha2::Digest;
 use std::cell::Cell;
@@ -119,7 +119,7 @@ impl MainView {
         self.account_dialog = Some(AccountDialogDraft::new(&profile));
         self.server_dialog = None;
         self.server_menu_open = false;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -130,7 +130,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.account_dialog = None;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -236,7 +236,7 @@ impl MainView {
         let net = cx.global::<NetGlobal>().net.clone();
         net.set_global_profile(profile);
         self.account_dialog = None;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         window.refresh();
         cx.notify();
     }
@@ -249,7 +249,7 @@ impl MainView {
     ) {
         self.server_dialog = Some(ServerDialogDraft::new());
         self.server_menu_open = false;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -266,7 +266,7 @@ impl MainView {
         self.server_dialog = Some(draft);
         self.server_menu_open = false;
         self.selected_server = Some(index);
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -295,7 +295,7 @@ impl MainView {
             self.history_anchor = None;
         }
         self.selected_chat = Some(chat);
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -312,7 +312,7 @@ impl MainView {
         self.message_error = None;
         self.stop_audio();
         self.history_anchor = None;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -320,9 +320,9 @@ impl MainView {
         &mut self,
         _event: &gpui::ClickEvent,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
     }
 
     /// Loads the next older history page when the message list is scrolled to
@@ -330,7 +330,7 @@ impl MainView {
     /// requests while a page is already in flight.
     pub fn message_scrolled(
         &mut self,
-        _event: &ScrollWheelEvent,
+        _event: &ScrollEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -624,7 +624,7 @@ impl MainView {
         self.message_draft.clear();
         self.message_attachments.clear();
         self.message_error = None;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -686,7 +686,7 @@ impl MainView {
         }
         self.server_menu_open = false;
         self.chat_dialog = Some(ChatCreateDraft::default());
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -697,7 +697,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.chat_dialog = None;
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -751,7 +751,7 @@ impl MainView {
             draft.members.push(chat_dialog::MemberEntry::parse(raw));
         }
         draft.members_raw.clear();
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -842,7 +842,7 @@ impl MainView {
             if let Some(draft) = self.chat_dialog.as_mut() {
                 draft.error = Some("enter a chat name".to_string());
             }
-            window.focus(&self.key_focus);
+            window.focus(&self.key_focus, cx);
             cx.notify();
             return;
         }
@@ -910,7 +910,7 @@ impl MainView {
             draft.pending = true;
             draft.error = None;
         }
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -923,7 +923,7 @@ impl MainView {
     ) {
         self.server_menu_open = !self.server_menu_open;
         if self.server_menu_open {
-            window.focus(&self.key_focus);
+            window.focus(&self.key_focus, cx);
         }
         cx.notify();
     }
@@ -1270,9 +1270,9 @@ impl MainView {
         &mut self,
         _event: &gpui::MouseDownEvent,
         window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        window.focus(&self.key_focus);
+        window.focus(&self.key_focus, cx);
     }
 
     /// Typing in the recovery-password popup. Escape cannot dismiss it because
@@ -1921,6 +1921,12 @@ impl MainView {
             window_min_size: Some(size(px(width), px(height))),
             window_decorations: None,
             tabbing_identifier: None,
+            app_owns_titlebar_drag: false,
+            inactive_frame_interval: None,
+            low_power_frame_interval: None,
+            thermal_frame_interval: None,
+            icon: None,
+            use_display_p3: false,
         };
 
         let main_window = window.window_handle();
@@ -1953,7 +1959,7 @@ impl Render for MainView {
         let theme = cx.global::<Theme>().clone();
         let net = cx.global::<NetGlobal>().net.clone();
         if self.sync_recovery(&net) {
-            window.focus(&self.key_focus);
+            window.focus(&self.key_focus, cx);
         }
 
         let server_index = self.active_server_index(&config);
@@ -1997,7 +2003,7 @@ impl Render for MainView {
             net.ensure_history(index, chat.uuid);
             let first_sent_at = messages.first().map(|message| message.sent_at);
             let offset = f32::from(self.message_scroll.offset().y);
-            let max_offset = f32::from(self.message_scroll.max_offset().height);
+            let max_offset = f32::from(self.message_scroll.max_offset().y);
             let near_bottom = offset <= -(max_offset - 80.0);
 
             match self.history_anchor.take() {
@@ -2253,9 +2259,7 @@ fn refresh_statuses(cx: &mut Context<MainView>) {
     cx.spawn(
         async move |_weak: WeakEntity<MainView>, cx: &mut AsyncApp| {
             loop {
-                if cx.refresh().is_err() {
-                    break;
-                }
+                cx.refresh();
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;

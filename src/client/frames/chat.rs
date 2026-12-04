@@ -384,7 +384,7 @@ fn message_list(
         .min_h(px(0.0))
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .on_scroll_wheel(cx.listener(MainView::message_scrolled))
+        .on_scroll(cx.listener(MainView::message_scrolled))
         .gap(px(theme.metrics.small_spacing))
         .px(px(theme.metrics.spacing))
         .py(px(theme.metrics.small_spacing));

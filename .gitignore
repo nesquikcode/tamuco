@@ -18,3 +18,11 @@ target
 /themes/
 /keys/
 /cache/
+
+# Android build artifacts (the gradle sources themselves are committed)
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/
+/android/local.properties
+
