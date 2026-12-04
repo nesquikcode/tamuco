@@ -8,6 +8,7 @@ pub mod config;
 pub mod display;
 pub mod keyboard;
 pub mod layout;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod platform;
 pub mod state;
 
