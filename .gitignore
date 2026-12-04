@@ -26,3 +26,6 @@ target
 /android/app/src/main/jniLibs/
 /android/local.properties
 
+# Signing keystores must never be committed
+*.keystore
+

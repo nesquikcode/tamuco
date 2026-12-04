@@ -96,4 +96,8 @@ transfer semantics ([`docs/stream.md`](src/protocol/docs/stream.md)).
   (arm64-v8a, armeabi-v7a, universal), all in `--release` profile.
 - `.github/workflows/release.yml` — on a `v*` tag (or manually) builds
   the same set and publishes a GitHub Release. Android APKs are signed
-  with a fresh dev keystore generated in the pipeline.
+  with the keystore stored in GitHub secrets
+  (`ANDROID_KEYSTORE_BASE64` / `_PASSWORD` / `_KEY_PASSWORD` /
+  `_ALIAS`); without those secrets (e.g. fork PRs) a throwaway dev
+  keystore is generated in the pipeline instead. Releases also attach a
+  `SHA256SUMS.txt` with checksums of every binary and APK.

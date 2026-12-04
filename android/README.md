@@ -62,6 +62,40 @@ that `cargo-ndk` may also drop extra `lib*.so` files next to `libtamuco.so`
 (companion cdylibs of dependencies). Only `libtamuco.so` is needed inside
 the APK, so delete the others after copying.
 
+## Signing
+
+CI signs release APKs (arm64-v8a, armeabi-v7a, universal) with the
+keystore stored in GitHub repository secrets:
+
+| Secret | Content |
+| --- | --- |
+| `ANDROID_KEYSTORE_BASE64` | base64 of the `.keystore` file |
+| `ANDROID_KEYSTORE_PASSWORD` | keystore store password |
+| `ANDROID_KEY_PASSWORD` | key password |
+| `ANDROID_KEY_ALIAS` | key alias (e.g. `tamuco`) |
+
+Without those secrets (e.g. a fork PR) the pipeline falls back to a
+throwaway dev keystore, so CI stays green but the APKs cannot be used
+to upgrade previously installed builds. Generate the production
+keystore once and keep it safe — it cannot be recovered if lost.
+
+```bash
+# one-time local generation
+keytool -genkeypair -v \
+  -keystore tamuco-release.keystore -alias tamuco \
+  -keyalg RSA -keysize 2048 -validity 10000 \
+  -storepass '***' -keypass '***' \
+  -dname "CN=Tamuco, OU=Dev, O=Tamuco, L=City, ST=State, C=US"
+
+# then upload
+certutil -encode tamuco-release.keystore keystore.b64   # Windows
+base64 -w0 tamuco-release.keystore                      # Linux/macOS
+```
+
+Put the base64 string in `ANDROID_KEYSTORE_BASE64` (it fits in a GitHub
+secret, ~8 KB) and the passwords/alias in the other three secrets.
+Never commit the keystore (`.gitignore` already blocks `*.keystore`).
+
 ## Install
 
 ```

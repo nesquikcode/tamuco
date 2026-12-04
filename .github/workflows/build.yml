@@ -78,6 +78,14 @@ jobs:
   android:
     name: android APKs
     runs-on: ubuntu-latest
+    # Signing identity comes from repository secrets. The `|| 'default'`
+    # fallbacks keep PR builds green when secrets are unavailable (fork
+    # PRs cannot read secrets) by falling back to a throwaway dev key.
+    env:
+      KS_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 || '' }}
+      KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD || 'tamuco-dev' }}
+      KS_KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD || 'tamuco-dev' }}
+      KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'tamuco' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -124,14 +132,20 @@ jobs:
           find android/app/src/main/jniLibs -name '*.so' ! -name 'libtamuco.so' -delete
           find android/app/src/main/jniLibs -type f -name 'libtamuco.so' -ls
 
-      - name: Generate signing keystore
+      - name: Restore signing keystore
         run: |
-          keytool -genkeypair -v \
-            -keystore release.keystore \
-            -alias tamuco \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -storepass tamuco-dev -keypass tamuco-dev \
-            -dname "CN=Tamuco Dev, OU=Dev, O=Tamuco, L=City, ST=State, C=US"
+          if [ -z "$KS_BASE64" ]; then
+            # No secret (e.g. fork PR): fall back to a throwaway dev key.
+            keytool -genkeypair -v \
+              -keystore release.keystore \
+              -alias "$KS_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass "$KS_PASS" -keypass "$KS_KEY_PASS" \
+              -dname "CN=Tamuco Dev, OU=Dev, O=Tamuco, L=City, ST=State, C=US"
+          else
+            echo "$KS_BASE64" | base64 -d > release.keystore
+            test -s release.keystore || { echo "::error::keystore is empty"; exit 1; }
+          fi
 
       - name: Build and sign arm64-v8a APK
         shell: bash
@@ -139,7 +153,8 @@ jobs:
           (cd android && ./gradlew assembleRelease -Pabis=arm64-v8a --no-daemon)
           cp android/app/build/outputs/apk/release/app-release-unsigned.apk arm64-v8a-unsigned.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore --ks-pass pass:tamuco-dev --ks-key-alias tamuco \
+            --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
+            --key-pass "pass:$KS_KEY_PASS" \
             --out tamuco-arm64-v8a.apk arm64-v8a-unsigned.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner verify tamuco-arm64-v8a.apk
 
@@ -149,7 +164,8 @@ jobs:
           (cd android && ./gradlew assembleRelease -Pabis=armeabi-v7a --no-daemon)
           cp android/app/build/outputs/apk/release/app-release-unsigned.apk armeabi-v7a-unsigned.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore --ks-pass pass:tamuco-dev --ks-key-alias tamuco \
+            --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
+            --key-pass "pass:$KS_KEY_PASS" \
             --out tamuco-armeabi-v7a.apk armeabi-v7a-unsigned.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner verify tamuco-armeabi-v7a.apk
 
@@ -159,7 +175,8 @@ jobs:
           (cd android && ./gradlew assembleRelease --no-daemon)
           cp android/app/build/outputs/apk/release/app-release-unsigned.apk universal-unsigned.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore --ks-pass pass:tamuco-dev --ks-key-alias tamuco \
+            --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
+            --key-pass "pass:$KS_KEY_PASS" \
             --out tamuco-universal.apk universal-unsigned.apk
           $ANDROID_HOME/build-tools/34.0.0/apksigner verify tamuco-universal.apk
 
