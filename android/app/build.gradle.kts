@@ -13,7 +13,7 @@ android {
         minSdk = 26          // Vulkan 1.0 is mandatory from API 26+
         targetSdk = 34
         versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
-        versionName = (project.findProperty("versionName") as String?) ?: "0.1.0"
+        versionName = (project.findProperty("versionName") as String?) ?: "0.1.0b"
 
         // ABI filter. Pass `-Pabis=arm64-v8a,armeabi-v7a` to select ABIs;
         // without it every ABI present in jniLibs is packaged (universal APK).
