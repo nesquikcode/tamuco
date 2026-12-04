@@ -1,4 +1,4 @@
-use gpui::{Context, Div, div, prelude::*, px};
+use gpui::{Context, Div, Rgba, div, prelude::*, px};
 use uuid::Uuid;
 
 use crate::client::avatar;
@@ -303,26 +303,27 @@ fn panel(
         .child(
             // Circular "+" button pinned to the bottom-left inside the panel,
             // to create a chat in the active server. Hidden with no servers.
+            // The row mirrors the horizontal inset so the button sits the same
+            // distance from the left edge and the bottom edge.
             div()
                 .flex()
                 .items_center()
-                .h(px(theme.metrics.top_bar_height))
                 .px(px(theme.metrics.spacing))
+                .pb(px(theme.metrics.spacing))
                 .when(!config.servers.is_empty(), |this| {
                     this.child(
                         div()
                             .id("create-chat")
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_center()
-                            .size(px(32.0))
+                            .size(px(52.0))
                             .rounded_full()
                             .bg(theme.colors.accent.rgba())
-                            .text_size(px(theme.metrics.title_font_size))
-                            .text_color(theme.colors.text_primary.rgba())
                             .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
                             .on_click(cx.listener(MainView::open_chat_dialog))
-                            .child("+"),
+                            .child(plus_icon(30.0, theme.colors.text_primary.rgba())),
                     )
                 }),
         )
@@ -330,6 +331,41 @@ fn panel(
 
 fn empty_hint() -> &'static str {
     "Chats will appear here after connecting"
+}
+
+/// Hand-drawn "+" for the create-chat button. A text glyph sits on the font's
+/// line box, which left it visibly high inside the circle on Android; two
+/// centered bars are optically exact on every platform.
+fn plus_icon(size: f32, color: Rgba) -> Div {
+    let thickness = (size * 0.13).max(2.0);
+    let length = size * 0.8;
+    let bar_offset = (size - length) / 2.0;
+    let cross_offset = (size - thickness) / 2.0;
+
+    div()
+        .flex_shrink_0()
+        .relative()
+        .size(px(size))
+        .child(
+            div()
+                .absolute()
+                .left(px(bar_offset))
+                .top(px(cross_offset))
+                .w(px(length))
+                .h(px(thickness))
+                .rounded(px(thickness / 2.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(cross_offset))
+                .top(px(bar_offset))
+                .w(px(thickness))
+                .h(px(length))
+                .rounded(px(thickness / 2.0))
+                .bg(color),
+        )
 }
 
 fn active_server_index(config: &ClientConfig, server_index: Option<usize>) -> Option<usize> {

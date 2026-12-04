@@ -4,10 +4,11 @@
 //! or loses focus. On Android they delegate to gpui-mobile's IME control; on
 //! desktop they are no-ops (there is no software keyboard).
 //!
-//! [`is_keyboard_shown`]/[`toggle_keyboard`] ask the *real* IME state on
-//! Android (via `InputMethodManager.isActive()`) instead of tracking it
-//! locally, so a keyboard dismissed with the system back button is detected
-//! too. Elsewhere the state defaults to hidden.
+//! Tapping a field always calls [`show_keyboard`], never a toggle: the system
+//! back button can hide the IME behind our back, and a local "shown" flag would
+//! then be stale. [`is_keyboard_shown`] asks the *real* IME state on Android
+//! (via `InputMethodManager.isActive()`) for diagnostics; elsewhere it is
+//! always `false`.
 
 /// Shows the software keyboard (Android only; no-op elsewhere).
 pub fn show_keyboard() {
@@ -19,18 +20,6 @@ pub fn show_keyboard() {
 pub fn hide_keyboard() {
     #[cfg(target_os = "android")]
     gpui_mobile::hide_keyboard();
-}
-
-/// Toggles the software keyboard: show when hidden, hide when shown.
-///
-/// Android queries the real IME state so a keyboard the user dismissed
-/// with the system button is toggled the right way.
-pub fn toggle_keyboard() {
-    if is_keyboard_shown() {
-        hide_keyboard();
-    } else {
-        show_keyboard();
-    }
 }
 
 /// Whether the software keyboard is currently shown.
@@ -58,9 +47,7 @@ fn android_ime_is_shown() -> bool {
 
     with_env(|env| {
         let activity = activity(env)?;
-        let service = env
-            .new_string("input_method")
-            .map_err(|e| e.to_string())?;
+        let service = env.new_string("input_method").map_err(|e| e.to_string())?;
         let imm = env
             .call_method(
                 &activity,
@@ -71,12 +58,7 @@ fn android_ime_is_shown() -> bool {
             .and_then(|v| v.l())
             .map_err(|e| e.to_string())?;
         let active = env
-            .call_method(
-                &imm,
-                jni::jni_str!("isActive"),
-                jni::jni_sig!("()Z"),
-                &[],
-            )
+            .call_method(&imm, jni::jni_str!("isActive"), jni::jni_sig!("()Z"), &[])
             .and_then(|v| v.z())
             .map_err(|e| e.to_string())?;
         Ok(active)

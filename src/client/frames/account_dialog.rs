@@ -11,6 +11,7 @@ use crate::client::config::ProfileConfig;
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_input::TextField;
 
 /// Draft state while the account dialog is open.
 #[derive(Clone)]
@@ -18,6 +19,8 @@ pub struct AccountDialogDraft {
     pub nickname: String,
     pub avatar: Option<PathBuf>,
     pub error: Option<String>,
+    /// Whether the nickname field owns keyboard focus.
+    pub focused: bool,
 }
 
 impl AccountDialogDraft {
@@ -26,6 +29,7 @@ impl AccountDialogDraft {
             nickname: profile.nickname.clone().unwrap_or_default(),
             avatar: profile.avatar.clone(),
             error: None,
+            focused: false,
         }
     }
 }
@@ -35,26 +39,17 @@ pub fn overlay(
     theme: &Theme,
     layout: Layout,
     draft: &AccountDialogDraft,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let panel_width = 420.0_f32.min((layout.width - 32.0).max(280.0));
+    let appear = appear.clamp(0.0, 1.0);
+    let panel_width =
+        (420.0_f32.min((layout.width - 32.0).max(280.0)) * (0.92 + 0.08 * appear)).max(220.0);
     let backdrop = gpui::Rgba {
         r: 0.0,
         g: 0.0,
         b: 0.0,
-        a: 0.5,
-    };
-
-    let nickname_placeholder = draft.nickname.is_empty();
-    let nickname_text = if nickname_placeholder {
-        "Display name".to_string()
-    } else {
-        draft.nickname.clone()
-    };
-    let nickname_color = if nickname_placeholder {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
+        a: 0.5 * appear,
     };
 
     let avatar_label = draft.avatar.as_ref().map(|path| {
@@ -65,6 +60,8 @@ pub fn overlay(
 
     let panel = div()
         .w(px(panel_width))
+        .opacity(appear)
+        .mt(px((1.0 - appear) * 14.0))
         .flex()
         .flex_col()
         .gap(px(theme.metrics.spacing))
@@ -81,11 +78,14 @@ pub fn overlay(
         )
         .child(label("Nickname", theme))
         .child(
-            field_box("account-nickname", theme)
-                .text_color(nickname_color)
-                .child(nickname_text)
-                .child(caret(theme))
-                .on_click(cx.listener(MainView::account_dialog_focus_nickname)),
+            TextField::new(
+                "account-nickname",
+                theme,
+                draft.nickname.clone(),
+                "Display name",
+            )
+            .focused(draft.focused)
+            .on_activate(cx.listener(MainView::account_dialog_focus_nickname)),
         )
         .child(label("Avatar", theme))
         .child(
@@ -146,6 +146,10 @@ pub fn overlay(
         .size_full()
         .bg(backdrop)
         .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(MainView::dismiss_text_input),
+        )
         .child(
             div()
                 .id("account-dialog-scroll")
@@ -164,28 +168,6 @@ fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .text_size(px(theme.metrics.small_font_size))
         .text_color(theme.colors.text_secondary.rgba())
         .child(text.into())
-}
-
-fn field_box(id: &'static str, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(36.0))
-        .px(px(theme.metrics.spacing))
-        .rounded(px(6.0))
-        .bg(theme.colors.input.rgba())
-        .border_1()
-        .border_color(theme.colors.accent.rgba())
-        .text_size(px(theme.metrics.font_size))
-}
-
-fn caret(theme: &Theme) -> Div {
-    div()
-        .w(px(1.0))
-        .h(px(theme.metrics.font_size + 4.0))
-        .ml(px(1.0))
-        .bg(theme.colors.text_primary.rgba())
 }
 
 fn action_button(

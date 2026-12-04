@@ -7,14 +7,15 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, ClickEvent, Context, Div, ElementId, IntoElement, SharedString, Stateful, Window, div,
-    prelude::*, px,
+    App, ClickEvent, Context, Div, ElementId, IntoElement, PathBuilder, SharedString, Stateful,
+    Window, canvas, div, point, prelude::*, px,
 };
 
 use crate::client::config::{ClientConfig, ProfileConfig, ServerConfig};
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_input::TextField;
 
 /// Which text field of the server dialog receives typing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,6 +40,8 @@ pub struct ServerDialogDraft {
     pub profile_nickname: String,
     pub profile_avatar: Option<PathBuf>,
     pub field: DialogField,
+    /// Whether one of the text fields owns keyboard focus.
+    pub focused: bool,
     /// `None` = generate a new UUID, `Some(i)` = reuse server `i`'s UUID.
     pub uuid_reuse: Option<usize>,
     /// `None` = new client key, `Some(i)` = pin server `i`'s pinned key.
@@ -62,6 +65,7 @@ impl Default for ServerDialogDraft {
             profile_nickname: String::new(),
             profile_avatar: None,
             field: DialogField::Address,
+            focused: false,
             uuid_reuse: None,
             key_pin: None,
             clear_pin: false,
@@ -91,6 +95,7 @@ impl ServerDialogDraft {
                 .unwrap_or_default(),
             profile_avatar: profile.and_then(|profile| profile.avatar),
             field: DialogField::Name,
+            focused: false,
             uuid_reuse: None,
             key_pin: None,
             clear_pin: false,
@@ -158,14 +163,17 @@ pub fn overlay(
     theme: &Theme,
     layout: Layout,
     draft: &ServerDialogDraft,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let panel_width = 420.0_f32.min((layout.width - 32.0).max(280.0));
+    let appear = appear.clamp(0.0, 1.0);
+    let panel_width =
+        (420.0_f32.min((layout.width - 32.0).max(280.0)) * (0.92 + 0.08 * appear)).max(220.0);
     let backdrop = gpui::Rgba {
         r: 0.0,
         g: 0.0,
         b: 0.0,
-        a: 0.5,
+        a: 0.5 * appear,
     };
 
     let mut uuid_choices = div()
@@ -230,57 +238,10 @@ pub fn overlay(
         "Add server"
     };
 
-    let name_placeholder = draft.name.is_empty();
-    let name_text = if name_placeholder {
-        "My server".to_string()
-    } else {
-        draft.name.clone()
-    };
-    let name_color = if name_placeholder {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
-    };
-    let name_focused = draft.field == DialogField::Name;
-
-    let host_placeholder = draft.host_port.is_empty();
-    let host_text = if host_placeholder {
-        "127.0.0.1:8080".to_string()
-    } else {
-        draft.host_port.clone()
-    };
-    let host_color = if host_placeholder {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
-    };
-    let host_focused = draft.field == DialogField::Address;
-
-    let username_placeholder = draft.username.is_empty();
-    let username_text = if username_placeholder {
-        "optional".to_string()
-    } else {
-        draft.username.clone()
-    };
-    let username_color = if username_placeholder {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
-    };
-    let username_focused = draft.field == DialogField::Username;
-
-    let profile_nickname_placeholder = draft.profile_nickname.is_empty();
-    let profile_nickname_text = if profile_nickname_placeholder {
-        "optional".to_string()
-    } else {
-        draft.profile_nickname.clone()
-    };
-    let profile_nickname_color = if profile_nickname_placeholder {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
-    };
-    let profile_nickname_focused = draft.field == DialogField::ProfileNickname;
+    let name_focused = draft.focused && draft.field == DialogField::Name;
+    let host_focused = draft.focused && draft.field == DialogField::Address;
+    let username_focused = draft.focused && draft.field == DialogField::Username;
+    let profile_nickname_focused = draft.focused && draft.field == DialogField::ProfileNickname;
 
     let profile_avatar_label = draft.profile_avatar.as_ref().map(|path| {
         path.file_name()
@@ -290,6 +251,8 @@ pub fn overlay(
 
     let mut panel = div()
         .w(px(panel_width))
+        .opacity(appear)
+        .mt(px((1.0 - appear) * 14.0))
         .flex()
         .flex_col()
         .gap(px(theme.metrics.spacing))
@@ -306,27 +269,26 @@ pub fn overlay(
         )
         .child(label("Name", theme))
         .child(
-            field_box("dialog-name", name_focused, theme)
-                .text_color(name_color)
-                .child(name_text)
-                .when(name_focused, |this| this.child(caret(theme)))
-                .on_click(cx.listener(MainView::dialog_focus_name)),
+            TextField::new("dialog-name", theme, draft.name.clone(), "My server")
+                .focused(name_focused)
+                .on_activate(cx.listener(MainView::dialog_focus_name)),
         )
         .child(label("Address", theme))
         .child(
-            field_box("dialog-address", host_focused, theme)
-                .text_color(host_color)
-                .child(host_text)
-                .when(host_focused, |this| this.child(caret(theme)))
-                .on_click(cx.listener(MainView::dialog_focus_address)),
+            TextField::new(
+                "dialog-address",
+                theme,
+                draft.host_port.clone(),
+                "127.0.0.1:8080",
+            )
+            .focused(host_focused)
+            .on_activate(cx.listener(MainView::dialog_focus_address)),
         )
         .child(label("Username", theme))
         .child(
-            field_box("dialog-username", username_focused, theme)
-                .text_color(username_color)
-                .child(username_text)
-                .when(username_focused, |this| this.child(caret(theme)))
-                .on_click(cx.listener(MainView::dialog_focus_username)),
+            TextField::new("dialog-username", theme, draft.username.clone(), "optional")
+                .focused(username_focused)
+                .on_activate(cx.listener(MainView::dialog_focus_username)),
         )
         .child(
             div()
@@ -344,7 +306,7 @@ pub fn overlay(
                 .hover(|style| style.bg(theme.colors.hover.rgba()))
                 .on_click(cx.listener(MainView::dialog_toggle_advanced))
                 .child("Advanced")
-                .child(if draft.advanced_open { "▾" } else { "▸" }),
+                .child(chevron(draft.advanced_open, theme)),
         );
 
     if draft.advanced_open {
@@ -377,11 +339,14 @@ pub fn overlay(
             panel = panel
                 .child(label("Nickname", theme))
                 .child(
-                    field_box("dialog-profile-nickname", profile_nickname_focused, theme)
-                        .text_color(profile_nickname_color)
-                        .child(profile_nickname_text)
-                        .when(profile_nickname_focused, |this| this.child(caret(theme)))
-                        .on_click(cx.listener(MainView::dialog_focus_profile_nickname)),
+                    TextField::new(
+                        "dialog-profile-nickname",
+                        theme,
+                        draft.profile_nickname.clone(),
+                        "optional",
+                    )
+                    .focused(profile_nickname_focused)
+                    .on_activate(cx.listener(MainView::dialog_focus_profile_nickname)),
                 )
                 .child(
                     div()
@@ -485,6 +450,10 @@ pub fn overlay(
         .size_full()
         .bg(backdrop)
         .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(MainView::dismiss_text_input),
+        )
         .child(
             div()
                 .id("server-dialog-scroll")
@@ -504,37 +473,46 @@ enum DialogChoice {
     Key,
 }
 
+/// Hand-drawn disclosure arrow. Glyph fonts on Android lack the `▾`/`▸`
+/// characters, so the arrow is painted as two strokes instead of text.
+fn chevron(open: bool, theme: &Theme) -> impl IntoElement {
+    let color = theme.colors.text_secondary.rgba();
+
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let cx = left + width / 2.0;
+            let cy = top + height / 2.0;
+            let half = width * 0.28;
+            let depth = height * 0.18;
+
+            let mut builder = PathBuilder::stroke(px(2.0));
+            if open {
+                builder.move_to(point(px(cx - half), px(cy - depth)));
+                builder.line_to(point(px(cx), px(cy + depth)));
+                builder.line_to(point(px(cx + half), px(cy - depth)));
+            } else {
+                builder.move_to(point(px(cx - depth), px(cy - half)));
+                builder.line_to(point(px(cx + depth), px(cy)));
+                builder.line_to(point(px(cx - depth), px(cy + half)));
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(16.0))
+}
+
 fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div()
         .text_size(px(theme.metrics.small_font_size))
         .text_color(theme.colors.text_secondary.rgba())
         .child(text.into())
-}
-
-fn field_box(id: &'static str, focused: bool, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(36.0))
-        .px(px(theme.metrics.spacing))
-        .rounded(px(6.0))
-        .bg(theme.colors.input.rgba())
-        .border_1()
-        .border_color(if focused {
-            theme.colors.accent.rgba()
-        } else {
-            theme.colors.divider.rgba()
-        })
-        .text_size(px(theme.metrics.font_size))
-}
-
-fn caret(theme: &Theme) -> Div {
-    div()
-        .w(px(1.0))
-        .h(px(theme.metrics.font_size + 4.0))
-        .ml(px(1.0))
-        .bg(theme.colors.text_primary.rgba())
 }
 
 fn choice_button(

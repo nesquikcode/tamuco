@@ -13,9 +13,10 @@ use sha2::Digest;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::audio::AudioPlayer;
 use crate::client::config::{ClientConfig, ServerConfig};
 use crate::client::frames::account_dialog::{self, AccountDialogDraft};
@@ -26,7 +27,7 @@ use crate::client::frames::compact;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::{chatlist, recovery_dialog, servers};
 use crate::client::layout::{Layout, ShellMode};
-use crate::client::net::{ChatCreateRequest, NetGlobal, NetState};
+use crate::client::net::{ChatCreateRequest, NetGlobal, NetState, RegistrationRequest};
 use crate::client::platform;
 use crate::client::theme::Theme;
 use crate::client::widgets::topbar;
@@ -41,6 +42,25 @@ struct HistoryAnchor {
     count: usize,
 }
 
+/// Duration and curve for the mobile chat slide and modal overlays.
+const SLIDE_DURATION: Duration = Duration::from_millis(260);
+const OVERLAY_DURATION: Duration = Duration::from_millis(180);
+
+/// Snapshot of a dialog that is playing its closing animation. The live dialog
+/// state is cleared immediately; this copy is only rendered until the shared
+/// overlay tween reaches zero.
+enum ClosingOverlay {
+    Account(AccountDialogDraft),
+    Server(ServerDialogDraft),
+    Chat(ChatCreateDraft),
+    Recovery {
+        request: RegistrationRequest,
+        password: String,
+        error: Option<String>,
+        pending: bool,
+    },
+}
+
 /// Root view shared by desktop and mobile.
 pub struct MainView {
     #[cfg(feature = "desktop")]
@@ -51,6 +71,8 @@ pub struct MainView {
     recovery_server: Option<usize>,
     recovery_password: String,
     recovery_error: Option<String>,
+    /// True while the recovery-password field owns keyboard focus.
+    recovery_focused: bool,
     /// True after the password was handed to the worker; blocks double submits.
     recovery_pending: bool,
     /// Mobile server picker under the "Chats" header.
@@ -60,8 +82,21 @@ pub struct MainView {
     chat_dialog: Option<ChatCreateDraft>,
     /// Chat selected in the list (by UUID).
     selected_chat: Option<Uuid>,
+    /// How far the mobile active-chat pane has slid in: 0 = list, 1 = chat.
+    chat_slide: Tween,
+    /// True while the mobile chat is playing its closing slide. The selected
+    /// chat is cleared only after the tween settles.
+    chat_closing: bool,
+    /// Shared progress for every modal: 0 = hidden, 1 = fully shown.
+    overlay_anim: Tween,
+    /// Copy of the dialog that is currently animating out.
+    closing_overlay: Option<ClosingOverlay>,
+    /// Last recovery request shown, kept while its overlay animates out.
+    recovery_request: Option<RegistrationRequest>,
     /// Text typed into the active-chat input.
     message_draft: String,
+    /// True while the message input owns keyboard focus.
+    message_focused: bool,
     /// Files waiting to be sent with the next message. Uploads start as soon
     /// as a file is picked.
     message_attachments: Vec<PendingAttachment>,
@@ -94,12 +129,19 @@ impl MainView {
             recovery_server: None,
             recovery_password: String::new(),
             recovery_error: None,
+            recovery_focused: false,
             recovery_pending: false,
             server_menu_open: false,
             selected_server: None,
             chat_dialog: None,
             selected_chat: None,
+            chat_slide: Tween::new(0.0),
+            chat_closing: false,
+            overlay_anim: Tween::new(0.0),
+            closing_overlay: None,
+            recovery_request: None,
             message_draft: String::new(),
+            message_focused: false,
             message_attachments: Vec::new(),
             message_error: None,
             message_scroll: ScrollHandle::new(),
@@ -111,6 +153,67 @@ impl MainView {
         }
     }
 
+    /// Starts or retargets the modal progress toward fully visible. Retargeting
+    /// from the current value makes opening another dialog during a close
+    /// animation continuous instead of snapping.
+    fn begin_open_overlay(&mut self) {
+        self.closing_overlay = None;
+        self.overlay_anim.animate_to_with(
+            1.0,
+            Instant::now(),
+            AnimationSpec::new(OVERLAY_DURATION, Easing::EaseInOutCubic),
+        );
+    }
+
+    fn start_overlay_close(&mut self, overlay: ClosingOverlay) {
+        self.closing_overlay = Some(overlay);
+        self.overlay_anim.animate_to_with(
+            0.0,
+            Instant::now(),
+            AnimationSpec::new(OVERLAY_DURATION, Easing::EaseInOutCubic),
+        );
+    }
+
+    fn close_account_overlay(&mut self) {
+        if let Some(draft) = self.account_dialog.take() {
+            self.start_overlay_close(ClosingOverlay::Account(draft));
+        }
+    }
+
+    fn close_server_overlay(&mut self) {
+        if let Some(draft) = self.server_dialog.take() {
+            self.start_overlay_close(ClosingOverlay::Server(draft));
+        }
+    }
+
+    fn close_chat_overlay(&mut self) {
+        if let Some(draft) = self.chat_dialog.take() {
+            self.start_overlay_close(ClosingOverlay::Chat(draft));
+        }
+    }
+
+    fn begin_chat_open(&mut self, from_list: bool) {
+        let now = Instant::now();
+        if from_list {
+            self.chat_slide.set(0.0);
+        }
+        self.chat_closing = false;
+        self.chat_slide.animate_to_with(
+            1.0,
+            now,
+            AnimationSpec::new(SLIDE_DURATION, Easing::EaseInOutCubic),
+        );
+    }
+
+    fn begin_chat_close(&mut self) {
+        self.chat_closing = true;
+        self.chat_slide.animate_to_with(
+            0.0,
+            Instant::now(),
+            AnimationSpec::new(SLIDE_DURATION, Easing::EaseInOutCubic),
+        );
+    }
+
     pub fn open_account_dialog(
         &mut self,
         _event: &gpui::ClickEvent,
@@ -118,12 +221,13 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let profile = cx.global::<ClientConfig>().profile.clone();
-        self.account_dialog = Some(AccountDialogDraft::new(&profile));
+        let mut draft = AccountDialogDraft::new(&profile);
+        draft.focused = true;
+        self.account_dialog = Some(draft);
         self.server_dialog = None;
         self.server_menu_open = false;
-        window.focus(&self.key_focus, cx);
-        crate::client::keyboard::show_keyboard();
-        cx.notify();
+        self.begin_open_overlay();
+        self.focus_text_input(window, cx);
     }
 
     pub fn account_dialog_cancel(
@@ -132,7 +236,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.account_dialog = None;
+        self.close_account_overlay();
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();
@@ -140,11 +244,14 @@ impl MainView {
 
     pub fn account_dialog_focus_nickname(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.notify();
+        if let Some(draft) = self.account_dialog.as_mut() {
+            draft.focused = true;
+        }
+        self.focus_text_input(window, cx);
     }
 
     pub fn account_dialog_pick_avatar(
@@ -239,7 +346,7 @@ impl MainView {
 
         let net = cx.global::<NetGlobal>().net.clone();
         net.set_global_profile(profile);
-        self.account_dialog = None;
+        self.close_account_overlay();
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         window.refresh();
@@ -252,11 +359,12 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.server_dialog = Some(ServerDialogDraft::new());
+        let mut draft = ServerDialogDraft::new();
+        draft.focused = true;
+        self.server_dialog = Some(draft);
         self.server_menu_open = false;
-        window.focus(&self.key_focus, cx);
-        crate::client::keyboard::show_keyboard();
-        cx.notify();
+        self.begin_open_overlay();
+        self.focus_text_input(window, cx);
     }
 
     /// Opens the edit dialog for `index`, pre-filled from the config.
@@ -266,15 +374,15 @@ impl MainView {
             return;
         };
         let mut draft = ServerDialogDraft::edit(index, server);
+        draft.focused = true;
         if let Some(error) = cx.global::<NetGlobal>().net.username_error(index) {
             draft.error = Some(format!("Username rejected: {error}"));
         }
         self.server_dialog = Some(draft);
         self.server_menu_open = false;
         self.selected_server = Some(index);
-        window.focus(&self.key_focus, cx);
-        crate::client::keyboard::show_keyboard();
-        cx.notify();
+        self.begin_open_overlay();
+        self.focus_text_input(window, cx);
     }
 
     /// Marks a server in the rail as selected. Selection is purely visual for
@@ -294,6 +402,7 @@ impl MainView {
     }
 
     pub fn select_chat(&mut self, chat: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let from_list = self.selected_chat.is_none();
         if self.selected_chat != Some(chat) {
             self.message_draft.clear();
             self.message_attachments.clear();
@@ -301,36 +410,43 @@ impl MainView {
             self.stop_audio();
             self.history_anchor = None;
         }
+        // Desktop has no software keyboard: keep typing routed to the message
+        // field as soon as a chat is opened. On mobile the user taps the field
+        // first so the IME does not pop up by itself.
+        self.message_focused = cfg!(feature = "desktop");
         self.selected_chat = Some(chat);
+        self.begin_chat_open(from_list);
         window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
-    /// Leaves the active mobile chat and returns to the chat list.
+    /// Leaves the active mobile chat and returns to the chat list. The selected
+    /// chat is kept until the slide-out animation finishes.
     pub fn back_to_chat_list(
         &mut self,
         _event: &gpui::ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.selected_chat = None;
         self.message_draft.clear();
         self.message_attachments.clear();
         self.message_error = None;
+        self.message_focused = false;
         self.stop_audio();
         self.history_anchor = None;
+        self.begin_chat_close();
         window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
     pub fn focus_message_input(
         &mut self,
-        _event: &gpui::ClickEvent,
+        _event: &gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.key_focus, cx);
-        crate::client::keyboard::show_keyboard();
+        self.message_focused = true;
+        self.focus_text_input(window, cx);
     }
 
     /// Loads the next older history page when the message list is scrolled to
@@ -632,6 +748,8 @@ impl MainView {
         self.message_draft.clear();
         self.message_attachments.clear();
         self.message_error = None;
+        self.message_focused = false;
+        self.message_scroll.scroll_to_bottom();
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();
@@ -639,6 +757,9 @@ impl MainView {
 
     /// Typing in the active-chat input. Enter sends, Escape is reserved.
     fn message_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.message_focused {
+            return;
+        }
         let keystroke = &event.keystroke;
         if keystroke.modifiers.control
             || keystroke.modifiers.alt
@@ -700,10 +821,11 @@ impl MainView {
             return;
         }
         self.server_menu_open = false;
-        self.chat_dialog = Some(ChatCreateDraft::default());
-        window.focus(&self.key_focus, cx);
-        crate::client::keyboard::show_keyboard();
-        cx.notify();
+        let mut draft = ChatCreateDraft::default();
+        draft.focused = true;
+        self.chat_dialog = Some(draft);
+        self.begin_open_overlay();
+        self.focus_text_input(window, cx);
     }
 
     pub fn chat_dialog_cancel(
@@ -712,7 +834,7 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.chat_dialog = None;
+        self.close_chat_overlay();
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();
@@ -720,38 +842,41 @@ impl MainView {
 
     pub fn chat_dialog_focus_name(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.chat_dialog.as_mut() {
             draft.field = chat_dialog::ChatField::Name;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn chat_dialog_focus_description(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.chat_dialog.as_mut() {
             draft.field = chat_dialog::ChatField::Description;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn chat_dialog_focus_members(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.chat_dialog.as_mut() {
             draft.field = chat_dialog::ChatField::Members;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn chat_dialog_add_member(
@@ -768,8 +893,8 @@ impl MainView {
             draft.members.push(chat_dialog::MemberEntry::parse(raw));
         }
         draft.members_raw.clear();
-        window.focus(&self.key_focus, cx);
-        cx.notify();
+        draft.focused = true;
+        self.focus_text_input(window, cx);
     }
 
     pub fn chat_dialog_remove_member_value(&mut self, value: String, cx: &mut Context<Self>) {
@@ -963,7 +1088,7 @@ impl MainView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.server_dialog = None;
+        self.close_server_overlay();
         crate::client::keyboard::hide_keyboard();
         cx.notify();
     }
@@ -1004,50 +1129,54 @@ impl MainView {
 
     pub fn dialog_focus_name(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.server_dialog.as_mut() {
             draft.field = server_dialog::DialogField::Name;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn dialog_focus_address(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.server_dialog.as_mut() {
             draft.field = server_dialog::DialogField::Address;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn dialog_focus_username(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.server_dialog.as_mut() {
             draft.field = server_dialog::DialogField::Username;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn dialog_focus_profile_nickname(
         &mut self,
-        _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.server_dialog.as_mut() {
             draft.field = server_dialog::DialogField::ProfileNickname;
+            draft.focused = true;
         }
-        cx.notify();
+        self.focus_text_input(window, cx);
     }
 
     pub fn dialog_profile_shared(
@@ -1287,6 +1416,7 @@ impl MainView {
                 .iter()
                 .find(|request| request.server_index == index)
             {
+                self.recovery_request = Some(request.clone());
                 if request.error.is_some() {
                     self.recovery_pending = false;
                 }
@@ -1297,18 +1427,33 @@ impl MainView {
         match requests.first() {
             Some(request) => {
                 if self.recovery_server != Some(request.server_index) {
+                    self.recovery_request = Some(request.clone());
                     self.recovery_server = Some(request.server_index);
                     self.recovery_password.clear();
                     self.recovery_error = None;
+                    self.recovery_focused = true;
                     self.recovery_pending = false;
+                    self.begin_open_overlay();
                     return true;
                 }
+                self.recovery_request = Some(request.clone());
                 false
             }
             None => {
                 // Window closed (password submitted or server dropped).
                 if self.recovery_server.is_some() {
+                    self.recovery_focused = false;
                     crate::client::keyboard::hide_keyboard();
+                    if let Some(request) = self.recovery_request.take() {
+                        let password = std::mem::take(&mut self.recovery_password);
+                        let error = self.recovery_error.take();
+                        self.start_overlay_close(ClosingOverlay::Recovery {
+                            request,
+                            password,
+                            error,
+                            pending: self.recovery_pending,
+                        });
+                    }
                 }
                 self.recovery_server = None;
                 self.recovery_password.clear();
@@ -1319,30 +1464,50 @@ impl MainView {
         }
     }
 
-    /// Moves keyboard focus back to the invisible key anchor. The recovery
-    /// popup has no text widget of its own, so all typing goes through
-    /// [`MainView::root_key`].
-    pub fn focus_keys(
-        &mut self,
-        _event: &gpui::MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    /// Focuses the invisible key anchor and opens the software keyboard.
+    ///
+    /// Tapping an input must always *show* the IME. Toggling would close an
+    /// already visible keyboard, and a local "shown" flag goes stale as soon
+    /// as the user hides the IME with the system back button.
+    fn focus_text_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.key_focus, cx);
+        crate::client::keyboard::show_keyboard();
+        cx.notify();
     }
 
-    /// Tap on the recovery-password input: focus the key anchor and toggle
-    /// the software keyboard. `toggle` keeps the behaviour predictable when
-    /// the user already dismissed the IME with the system button.
-    pub fn toggle_recovery_keyboard(
+    /// Drops focus from every input and hides the software keyboard. Bound to
+    /// taps outside a field, both in dialogs and in the chat pane.
+    pub fn dismiss_text_input(
         &mut self,
         _event: &gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.recovery_focused = false;
+        self.message_focused = false;
+        if let Some(draft) = self.account_dialog.as_mut() {
+            draft.focused = false;
+        }
+        if let Some(draft) = self.server_dialog.as_mut() {
+            draft.focused = false;
+        }
+        if let Some(draft) = self.chat_dialog.as_mut() {
+            draft.focused = false;
+        }
         window.focus(&self.key_focus, cx);
-        crate::client::keyboard::toggle_keyboard();
+        crate::client::keyboard::hide_keyboard();
         cx.notify();
+    }
+
+    /// Tap on the recovery-password field: focus it and open the keyboard.
+    pub fn focus_recovery_input(
+        &mut self,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recovery_focused = true;
+        self.focus_text_input(window, cx);
     }
 
     /// Typing in the recovery-password popup. Escape cannot dismiss it because
@@ -1353,6 +1518,9 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.recovery_focused {
+            return;
+        }
         let keystroke = &event.keystroke;
         if keystroke.modifiers.control
             || keystroke.modifiers.alt
@@ -1432,6 +1600,13 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
+        let focused = self
+            .account_dialog
+            .as_ref()
+            .is_some_and(|draft| draft.focused);
+        if !focused && keystroke.key.as_str() != "escape" {
+            return;
+        }
         if keystroke.modifiers.control
             || keystroke.modifiers.alt
             || keystroke.modifiers.platform
@@ -1452,7 +1627,7 @@ impl MainView {
                 return;
             }
             "escape" => {
-                self.account_dialog = None;
+                self.close_account_overlay();
                 crate::client::keyboard::hide_keyboard();
                 cx.notify();
                 return;
@@ -1491,6 +1666,13 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
+        let focused = self
+            .server_dialog
+            .as_ref()
+            .is_some_and(|draft| draft.focused);
+        if !focused && keystroke.key.as_str() != "escape" {
+            return;
+        }
         if keystroke.modifiers.control
             || keystroke.modifiers.alt
             || keystroke.modifiers.platform
@@ -1529,7 +1711,7 @@ impl MainView {
                 return;
             }
             "escape" => {
-                self.server_dialog = None;
+                self.close_server_overlay();
                 crate::client::keyboard::hide_keyboard();
                 cx.notify();
                 return;
@@ -1609,6 +1791,10 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let keystroke = &event.keystroke;
+        let focused = self.chat_dialog.as_ref().is_some_and(|draft| draft.focused);
+        if !focused && keystroke.key.as_str() != "escape" {
+            return;
+        }
         if keystroke.modifiers.control
             || keystroke.modifiers.alt
             || keystroke.modifiers.platform
@@ -1656,7 +1842,7 @@ impl MainView {
                 return;
             }
             "escape" => {
-                self.chat_dialog = None;
+                self.close_chat_overlay();
                 crate::client::keyboard::hide_keyboard();
                 cx.notify();
                 return;
@@ -1741,7 +1927,7 @@ impl MainView {
         }
 
         if !pending {
-            self.chat_dialog = None;
+            self.close_chat_overlay();
             crate::client::keyboard::hide_keyboard();
         }
     }
@@ -1850,7 +2036,7 @@ impl MainView {
         net.add_server(config_index, server);
 
         self.selected_server = Some(config_index);
-        self.server_dialog = None;
+        self.close_server_overlay();
         crate::client::keyboard::hide_keyboard();
         window.refresh();
         cx.notify();
@@ -1867,7 +2053,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         let Some(previous) = cx.global::<ClientConfig>().servers.get(index).cloned() else {
-            self.server_dialog = None;
+            self.close_server_overlay();
             crate::client::keyboard::hide_keyboard();
             cx.notify();
             return;
@@ -1936,7 +2122,7 @@ impl MainView {
         }
 
         self.selected_server = Some(index);
-        self.server_dialog = None;
+        self.close_server_overlay();
         crate::client::keyboard::hide_keyboard();
         window.refresh();
         cx.notify();
@@ -2041,6 +2227,17 @@ impl Render for MainView {
         let config = cx.global::<ClientConfig>().clone();
         let theme = cx.global::<Theme>().clone();
         let net = cx.global::<NetGlobal>().net.clone();
+        let now = Instant::now();
+
+        // Finish deferred transitions before deciding what to render.
+        if self.chat_closing && !self.chat_slide.is_animating(now) {
+            self.chat_closing = false;
+            self.selected_chat = None;
+        }
+        if self.overlay_anim.target() <= f32::EPSILON && !self.overlay_anim.is_animating(now) {
+            self.closing_overlay = None;
+        }
+
         if self.sync_recovery(&net) {
             window.focus(&self.key_focus, cx);
             // First-connection password popup appeared: bring up the IME so
@@ -2058,6 +2255,8 @@ impl Render for MainView {
         if let Some(uuid) = self.selected_chat {
             if !chats.iter().any(|chat| chat.uuid == uuid) {
                 self.selected_chat = None;
+                self.chat_slide.set(0.0);
+                self.chat_closing = false;
                 self.stop_audio();
                 self.history_anchor = None;
             }
@@ -2158,6 +2357,9 @@ impl Render for MainView {
             &config.layout,
         );
         let mobile = layout.mode == ShellMode::Mobile;
+        // Share one sample of the slide tween between the chat pane and the
+        // top bar, which collapses as the chat covers the screen.
+        let chat_slide = self.chat_slide.value(now);
         let own_uuid = server_index
             .and_then(|index| config.servers.get(index))
             .and_then(|server| server.client_uuid);
@@ -2177,6 +2379,7 @@ impl Render for MainView {
                 audio_state.as_ref(),
                 &self.audio_slider_bounds,
                 &self.message_draft,
+                self.message_focused,
                 &self.message_attachments,
                 server_index,
                 own_uuid,
@@ -2214,27 +2417,45 @@ impl Render for MainView {
                 ))
                 .child(active_chat),
             ShellMode::Mobile => {
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(if self.selected_chat.is_some() {
-                        active_chat
-                    } else {
-                        chatlist::render_mobile(
-                            &config,
-                            &theme,
-                            layout,
-                            server_index,
-                            self.server_menu_open,
-                            &chats,
-                            self.selected_chat,
-                            &net,
-                            cx,
-                        )
-                    })
+                let list = chatlist::render_mobile(
+                    &config,
+                    &theme,
+                    layout,
+                    server_index,
+                    self.server_menu_open,
+                    &chats,
+                    self.selected_chat,
+                    &net,
+                    cx,
+                );
+
+                let mut container = div().relative().flex().flex_1().min_h(px(0.0)).child(list);
+
+                // The active chat slides in from the right and back out over
+                // the list, which stays mounted underneath the whole time.
+                if self.selected_chat.is_some() {
+                    let offset = (1.0 - chat_slide) * layout.width;
+                    container = container.child(
+                        div()
+                            .absolute()
+                            .top(px(0.0))
+                            .left(px(offset))
+                            .size_full()
+                            .occlude()
+                            .child(active_chat),
+                    );
+                }
+
+                container
             }
         };
+
+        // A tap anywhere outside a field drops keyboard focus and closes the
+        // IME. Text fields stop propagation on their own mouse-down handler.
+        let body = body.on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(MainView::dismiss_text_input),
+        );
 
         let mut root = div()
             .relative()
@@ -2253,8 +2474,28 @@ impl Render for MainView {
                     .w(px(0.0))
                     .h(px(0.0))
                     .track_focus(&self.key_focus),
-            )
-            .child(topbar::render(&theme, window.is_maximized(), mobile, cx))
+            );
+
+        // Desktop always keeps the title bar. Vertically laid out screens give
+        // the active chat the full height; collapsing the bar's height with the
+        // slide keeps the layout from jumping when the pane covers the list.
+        if !mobile {
+            root = root.child(topbar::render(&theme, window.is_maximized(), false, cx));
+        } else {
+            let bar_height = theme.metrics.top_bar_height * (1.0 - chat_slide).clamp(0.0, 1.0);
+            if bar_height > 0.5 {
+                root = root.child(
+                    div()
+                        .w_full()
+                        .h(px(bar_height))
+                        .flex_shrink_0()
+                        .overflow_hidden()
+                        .child(topbar::render(&theme, false, true, cx)),
+                );
+            }
+        }
+
+        let mut root = root
             .child(body)
             .when(!mobile, |root| root.child(status_bar(&config, &theme)));
 
@@ -2281,35 +2522,69 @@ impl Render for MainView {
             ));
         }
 
+        let appear = self.overlay_anim.value(now);
+
         if let Some(draft) = self.account_dialog.as_ref() {
-            root = root.child(account_dialog::overlay(&theme, layout, draft, cx));
+            root = root.child(account_dialog::overlay(&theme, layout, draft, appear, cx));
         }
 
         if let Some(draft) = self.server_dialog.as_ref() {
-            root = root.child(server_dialog::overlay(&config, &theme, layout, draft, cx));
+            root = root.child(server_dialog::overlay(
+                &config, &theme, layout, draft, appear, cx,
+            ));
         }
 
         if let Some(draft) = self.chat_dialog.as_ref() {
-            root = root.child(chat_dialog::overlay(&theme, layout, draft, cx));
+            root = root.child(chat_dialog::overlay(&theme, layout, draft, appear, cx));
         }
 
-        if let Some(index) = self.recovery_server {
-            let requests = net.registration_requests();
-            if let Some(request) = requests
-                .iter()
-                .find(|request| request.server_index == index)
-            {
-                let error = self.recovery_error.as_deref().or(request.error.as_deref());
-                root = root.child(recovery_dialog::overlay(
-                    &theme,
-                    layout,
+        if let Some(request) = self.recovery_request.as_ref() {
+            let error = self.recovery_error.as_deref().or(request.error.as_deref());
+            root = root.child(recovery_dialog::overlay(
+                &theme,
+                layout,
+                request,
+                &self.recovery_password,
+                error,
+                self.recovery_pending,
+                self.recovery_focused,
+                appear,
+                cx,
+            ));
+        }
+
+        // Dialogs that are animating out keep their last state for one short
+        // transition. They are read-only copies; the live dialog is cleared.
+        if let Some(overlay) = self.closing_overlay.as_ref() {
+            match overlay {
+                ClosingOverlay::Account(draft) => {
+                    root = root.child(account_dialog::overlay(&theme, layout, draft, appear, cx));
+                }
+                ClosingOverlay::Server(draft) => {
+                    root = root.child(server_dialog::overlay(
+                        &config, &theme, layout, draft, appear, cx,
+                    ));
+                }
+                ClosingOverlay::Chat(draft) => {
+                    root = root.child(chat_dialog::overlay(&theme, layout, draft, appear, cx));
+                }
+                ClosingOverlay::Recovery {
                     request,
-                    &self.recovery_password,
+                    password,
                     error,
-                    self.recovery_pending,
-                    cx,
-                ));
+                    pending,
+                } => {
+                    let error = error.as_deref().or(request.error.as_deref());
+                    root = root.child(recovery_dialog::overlay(
+                        &theme, layout, request, password, error, *pending, false, appear, cx,
+                    ));
+                }
             }
+        }
+
+        // Keep the animation clock running while either transition is active.
+        if self.chat_slide.is_animating(now) || self.overlay_anim.is_animating(now) {
+            window.request_animation_frame();
         }
 
         root

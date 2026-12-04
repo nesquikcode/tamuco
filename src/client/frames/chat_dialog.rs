@@ -16,6 +16,7 @@ use uuid::Uuid;
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_input::TextField;
 
 /// Which text field of the create-chat dialog receives typing.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +61,8 @@ pub struct ChatCreateDraft {
     pub avatar_path: Option<PathBuf>,
     pub avatar_sha256: Option<String>,
     pub field: ChatField,
+    /// Whether one of the text fields owns keyboard focus.
+    pub focused: bool,
     pub members_raw: String,
     pub members: Vec<MemberEntry>,
     pub error: Option<String>,
@@ -75,6 +78,7 @@ impl Default for ChatCreateDraft {
             avatar_path: None,
             avatar_sha256: None,
             field: ChatField::Name,
+            focused: false,
             members_raw: String::new(),
             members: Vec::new(),
             error: None,
@@ -88,40 +92,22 @@ pub fn overlay(
     theme: &Theme,
     layout: Layout,
     draft: &ChatCreateDraft,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let panel_width = 440.0_f32.min((layout.width - 32.0).max(300.0));
+    let appear = appear.clamp(0.0, 1.0);
+    let panel_width =
+        (440.0_f32.min((layout.width - 32.0).max(300.0)) * (0.92 + 0.08 * appear)).max(240.0);
     let backdrop = gpui::Rgba {
         r: 0.0,
         g: 0.0,
         b: 0.0,
-        a: 0.5,
+        a: 0.5 * appear,
     };
 
-    let name_focused = draft.field == ChatField::Name;
-    let description_focused = draft.field == ChatField::Description;
-    let members_focused = draft.field == ChatField::Members;
-
-    let name_placeholder = draft.name.is_empty();
-    let name_text = if name_placeholder {
-        "Chat name".to_string()
-    } else {
-        draft.name.clone()
-    };
-
-    let description_placeholder = draft.description.is_empty();
-    let description_text = if description_placeholder {
-        "Optional description".to_string()
-    } else {
-        draft.description.clone()
-    };
-
-    let members_placeholder = draft.members_raw.is_empty();
-    let members_text = if members_placeholder {
-        "username or UUID".to_string()
-    } else {
-        draft.members_raw.clone()
-    };
+    let name_focused = draft.focused && draft.field == ChatField::Name;
+    let description_focused = draft.focused && draft.field == ChatField::Description;
+    let members_focused = draft.focused && draft.field == ChatField::Members;
 
     let avatar_label = draft.avatar_path.as_ref().map(|path| {
         path.file_name()
@@ -136,27 +122,20 @@ pub fn overlay(
         .min_h(px(0.0))
         .child(label("Name", theme))
         .child(
-            field_box("chat-name", name_focused, theme)
-                .text_color(if name_placeholder {
-                    theme.colors.text_muted.rgba()
-                } else {
-                    theme.colors.text_primary.rgba()
-                })
-                .child(name_text)
-                .when(name_focused, |this| this.child(caret(theme)))
-                .on_click(cx.listener(MainView::chat_dialog_focus_name)),
+            TextField::new("chat-name", theme, draft.name.clone(), "Chat name")
+                .focused(name_focused)
+                .on_activate(cx.listener(MainView::chat_dialog_focus_name)),
         )
         .child(label("Description", theme))
         .child(
-            field_box("chat-description", description_focused, theme)
-                .text_color(if description_placeholder {
-                    theme.colors.text_muted.rgba()
-                } else {
-                    theme.colors.text_primary.rgba()
-                })
-                .child(description_text)
-                .when(description_focused, |this| this.child(caret(theme)))
-                .on_click(cx.listener(MainView::chat_dialog_focus_description)),
+            TextField::new(
+                "chat-description",
+                theme,
+                draft.description.clone(),
+                "Optional description",
+            )
+            .focused(description_focused)
+            .on_activate(cx.listener(MainView::chat_dialog_focus_description)),
         )
         .child(label("Avatar", theme))
         .child(
@@ -205,16 +184,15 @@ pub fn overlay(
                 .items_center()
                 .gap(px(theme.metrics.small_spacing))
                 .child(
-                    field_box("chat-members", members_focused, theme)
-                        .flex_1()
-                        .text_color(if members_placeholder {
-                            theme.colors.text_muted.rgba()
-                        } else {
-                            theme.colors.text_primary.rgba()
-                        })
-                        .child(members_text)
-                        .when(members_focused, |this| this.child(caret(theme)))
-                        .on_click(cx.listener(MainView::chat_dialog_focus_members)),
+                    TextField::new(
+                        "chat-members",
+                        theme,
+                        draft.members_raw.clone(),
+                        "username or UUID",
+                    )
+                    .focused(members_focused)
+                    .grow()
+                    .on_activate(cx.listener(MainView::chat_dialog_focus_members)),
                 )
                 .child(
                     action_button("chat-member-add", "Add", theme, false)
@@ -246,9 +224,15 @@ pub fn overlay(
         .justify_center()
         .bg(backdrop)
         .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(MainView::dismiss_text_input),
+        )
         .child(
             div()
                 .w(px(panel_width))
+                .opacity(appear)
+                .mt(px((1.0 - appear) * 14.0))
                 .max_h(px((layout.height - 40.0).max(240.0)))
                 .flex()
                 .flex_col()
@@ -334,32 +318,6 @@ fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
         .text_size(px(theme.metrics.small_font_size))
         .text_color(theme.colors.text_secondary.rgba())
         .child(text.into())
-}
-
-fn field_box(id: &'static str, focused: bool, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(36.0))
-        .px(px(theme.metrics.spacing))
-        .rounded(px(6.0))
-        .bg(theme.colors.input.rgba())
-        .border_1()
-        .border_color(if focused {
-            theme.colors.accent.rgba()
-        } else {
-            theme.colors.divider.rgba()
-        })
-        .text_size(px(theme.metrics.font_size))
-}
-
-fn caret(theme: &Theme) -> Div {
-    div()
-        .w(px(1.0))
-        .h(px(theme.metrics.font_size + 4.0))
-        .ml(px(1.0))
-        .bg(theme.colors.text_primary.rgba())
 }
 
 fn choice_button(

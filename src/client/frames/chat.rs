@@ -5,8 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Div, Image, ObjectFit, PathBuilder, Pixels, Rgba, ScrollHandle, StyledImage,
-    Window, canvas, div, fill, img, point, prelude::*, px, size,
+    Animation, AnimationExt, Bounds, Context, Div, ElementId, Image, ObjectFit, PathBuilder,
+    Pixels, Rgba, ScrollHandle, StyledImage, Window, canvas, div, ease_in_out, fill, img, point,
+    prelude::*, px, size,
 };
 use sha2::Digest;
 use uuid::Uuid;
@@ -17,9 +18,10 @@ use crate::client::avatar;
 use crate::client::display;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
-use crate::client::net::{ChatHistoryStatus, NetState};
+use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
+use crate::client::widgets::text_input::TextField;
 use crate::protocol::chat::{Attachments, ClientChat, ClientMessage};
 
 /// Upload progress fills towards the server-reported value smoothly instead of
@@ -212,6 +214,7 @@ pub fn render(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     draft: &str,
+    focused: bool,
     attachments: &[PendingAttachment],
     server_index: Option<usize>,
     own_uuid: Option<Uuid>,
@@ -233,6 +236,7 @@ pub fn render(
         .child(header(theme, chat, net, mobile, cx))
         .child(message_list(
             theme,
+            chat.uuid,
             messages,
             history,
             scroll,
@@ -247,6 +251,7 @@ pub fn render(
         .child(input_area(
             theme,
             draft,
+            focused,
             attachments,
             server_index,
             can_send,
@@ -365,6 +370,7 @@ fn header(
 
 fn message_list(
     theme: &Theme,
+    chat_uuid: Uuid,
     messages: &[ClientMessage],
     history: &ChatHistoryStatus,
     scroll: &ScrollHandle,
@@ -393,7 +399,14 @@ fn message_list(
     // view restores the scroll position after prepending an older page.
     list = list.child(history_control(theme, history, cx));
 
-    if messages.is_empty() {
+    let pending: Vec<PendingMessage> = server_index
+        .map(|index| net.pending_messages(index))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|message| message.chat == chat_uuid)
+        .collect();
+
+    if messages.is_empty() && pending.is_empty() {
         let text = if history.loading {
             "Загрузка истории…"
         } else if history.error.is_some() {
@@ -413,8 +426,14 @@ fn message_list(
         );
     }
 
-    for message in messages {
-        list = list.child(message_row(
+    // Only the newest received message fades in. Older rows keep their plain
+    // element, so loading a page or opening a chat does not animate the whole
+    // history at once. Own messages are skipped: while the server echo is
+    // pending the outbox row is already on screen, and animating the confirmed
+    // copy would make the bubble blink.
+    let last_index = messages.len().saturating_sub(1);
+    for (index, message) in messages.iter().enumerate() {
+        let row = message_row(
             theme,
             message,
             server_index,
@@ -424,10 +443,179 @@ fn message_list(
             slider_bounds,
             net,
             cx,
+        );
+        let animate = index == last_index && own_uuid != Some(message.uuid);
+        if animate {
+            list = list.child(fade_in_row(
+                row,
+                format!("message-{}-{}", chat_uuid, message.uuid),
+            ));
+        } else {
+            list = list.child(row);
+        }
+    }
+
+    for message in &pending {
+        let row = pending_row(
+            theme,
+            message,
+            server_index,
+            max_message_width,
+            audio_state,
+            slider_bounds,
+            net,
+            cx,
+        );
+        list = list.child(fade_in_row(
+            row,
+            format!("pending-{}-{}", chat_uuid, message.client_msg_id),
         ));
     }
 
     list
+}
+
+/// Applies the shared message entrance animation: fade in and rise a few
+/// pixels. The element ID keeps the animation from replaying on every frame.
+fn fade_in_row(row: Div, id: String) -> impl IntoElement {
+    row.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
+        |row, progress| row.opacity(progress).mt(px((1.0 - progress) * 8.0)),
+    )
+}
+
+fn pending_row(
+    theme: &Theme,
+    message: &PendingMessage,
+    server_index: Option<usize>,
+    max_message_width: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let mut bubble = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .max_w(px(max_message_width))
+        .px(px(theme.metrics.spacing))
+        .py(px(theme.metrics.small_spacing))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(theme.colors.message_own.rgba());
+
+    let attachment_width = message
+        .attachments
+        .iter()
+        .map(attachment_min_width)
+        .fold(0.0_f32, f32::max);
+    if attachment_width > 0.0 {
+        bubble = bubble.min_w(px(attachment_width + theme.metrics.spacing * 2.0));
+    }
+
+    let text = message.content.text.trim();
+    if !text.is_empty() {
+        bubble = bubble.child(
+            div()
+                .text_size(px(theme.metrics.font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(text.to_string()),
+        );
+    }
+
+    for attachment in message.attachments.iter() {
+        bubble = bubble.child(attachment_view(
+            theme,
+            attachment,
+            server_index,
+            audio_state,
+            slider_bounds,
+            net,
+            cx,
+        ));
+    }
+
+    bubble = bubble.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(pending_spinner(theme, 12.0))
+            .child(
+                div()
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .child("Отправка…"),
+            ),
+    );
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .items_end()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child("Вы"),
+        )
+        .child(bubble)
+}
+
+/// Small rotating arc shown while a message waits for the server echo.
+fn pending_spinner(theme: &Theme, size: f32) -> impl IntoElement {
+    let track = theme.colors.text_secondary.rgba();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let phase = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| (elapsed.as_millis() % 800) as f32 / 800.0)
+                .unwrap_or(0.0);
+            paint_spinner(bounds, phase, track, window);
+            window.request_animation_frame();
+        },
+    )
+    .size(px(size))
+}
+
+fn paint_spinner(bounds: Bounds<Pixels>, phase: f32, color: Rgba, window: &mut Window) {
+    let diameter = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    let thickness = 2.0;
+    let radius = (diameter - thickness) / 2.0 - 1.0;
+    if radius <= 0.0 {
+        return;
+    }
+
+    let center = bounds.center();
+    let center_x = f32::from(center.x);
+    let center_y = f32::from(center.y);
+    let radii = point(px(radius), px(radius));
+    let start_angle = -std::f32::consts::FRAC_PI_2 + phase * std::f32::consts::TAU;
+    let sweep = std::f32::consts::TAU * 0.35;
+    let end_angle = start_angle + sweep;
+
+    let mut builder = PathBuilder::stroke(px(thickness));
+    builder.move_to(point(
+        px(center_x + radius * start_angle.cos()),
+        px(center_y + radius * start_angle.sin()),
+    ));
+    builder.arc_to(
+        radii,
+        px(0.0),
+        false,
+        true,
+        point(
+            px(center_x + radius * end_angle.cos()),
+            px(center_y + radius * end_angle.sin()),
+        ),
+    );
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, with_alpha(color, 0.9));
+    }
 }
 
 fn history_control(theme: &Theme, history: &ChatHistoryStatus, cx: &mut Context<MainView>) -> Div {
@@ -1281,6 +1469,7 @@ fn size_chip(theme: &Theme, label: String) -> Div {
 fn input_area(
     theme: &Theme,
     draft: &str,
+    focused: bool,
     attachments: &[PendingAttachment],
     server_index: Option<usize>,
     can_send: bool,
@@ -1332,17 +1521,6 @@ fn input_area(
         );
     }
 
-    let field_text = if draft.is_empty() {
-        "Сообщение..."
-    } else {
-        draft
-    };
-    let field_color = if draft.is_empty() {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
-    };
-
     frame.child(
         div()
             .flex()
@@ -1368,21 +1546,13 @@ fn input_area(
                     .child("FILE"),
             )
             .child(
-                div()
-                    .id("message-input")
-                    .flex()
-                    .items_center()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .h(px(theme.metrics.message_input_height))
-                    .px(px(theme.metrics.small_spacing + 2.0))
-                    .rounded(px(theme.metrics.corner_radius))
-                    .bg(theme.colors.input.rgba())
-                    .text_size(px(theme.metrics.font_size))
-                    .text_color(field_color)
-                    .cursor_text()
-                    .on_click(cx.listener(MainView::focus_message_input))
-                    .child(div().truncate().child(field_text.to_string())),
+                TextField::new("message-input", theme, draft.to_string(), "Сообщение...")
+                    .focused(focused)
+                    .grow()
+                    .height(theme.metrics.message_input_height)
+                    .padding(theme.metrics.small_spacing + 2.0)
+                    .radius(theme.metrics.corner_radius)
+                    .on_activate(cx.listener(MainView::focus_message_input)),
             )
             .child(
                 div()

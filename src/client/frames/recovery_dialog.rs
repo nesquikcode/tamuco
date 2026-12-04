@@ -10,6 +10,7 @@ use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
 use crate::client::net::RegistrationRequest;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_input::TextField;
 
 pub fn overlay(
     theme: &Theme,
@@ -18,14 +19,18 @@ pub fn overlay(
     password: &str,
     error: Option<&str>,
     pending: bool,
+    focused: bool,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let panel_width = 420.0_f32.min((layout.width - 32.0).max(280.0));
+    let appear = appear.clamp(0.0, 1.0);
+    let panel_width =
+        (420.0_f32.min((layout.width - 32.0).max(280.0)) * (0.92 + 0.08 * appear)).max(220.0);
     let backdrop = gpui::Rgba {
         r: 0.0,
         g: 0.0,
         b: 0.0,
-        a: 0.5,
+        a: 0.5 * appear,
     };
 
     let title = if request.recovery {
@@ -49,18 +54,6 @@ pub fn overlay(
         "Setting..."
     };
 
-    let placeholder = password.is_empty();
-    let shown = if placeholder {
-        "recovery password".to_string()
-    } else {
-        "*".repeat(password.chars().count())
-    };
-    let field_color = if placeholder {
-        theme.colors.text_muted.rgba()
-    } else {
-        theme.colors.text_primary.rgba()
-    };
-
     div()
         .absolute()
         .top(px(0.0))
@@ -71,10 +64,15 @@ pub fn overlay(
         .justify_center()
         .bg(backdrop)
         .occlude()
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(MainView::focus_keys))
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(MainView::dismiss_text_input),
+        )
         .child(
             div()
                 .w(px(panel_width))
+                .opacity(appear)
+                .mt(px((1.0 - appear) * 14.0))
                 .flex()
                 .flex_col()
                 .gap(px(theme.metrics.spacing))
@@ -102,30 +100,15 @@ pub fn overlay(
                         .child(request.address.clone()),
                 )
                 .child(
-                    div()
-                        .id("recovery-input")
-                        .flex()
-                        .items_center()
-                        .h(px(36.0))
-                        .px(px(theme.metrics.spacing))
-                        .rounded(px(6.0))
-                        .bg(theme.colors.input.rgba())
-                        .border_1()
-                        .border_color(theme.colors.accent.rgba())
-                        .text_size(px(theme.metrics.font_size))
-                        .text_color(field_color)
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(MainView::toggle_recovery_keyboard),
-                        )
-                        .child(shown)
-                        .child(
-                            div()
-                                .w(px(1.0))
-                                .h(px(theme.metrics.font_size + 4.0))
-                                .ml(px(1.0))
-                                .bg(theme.colors.text_primary.rgba()),
-                        ),
+                    TextField::new(
+                        "recovery-input",
+                        theme,
+                        password.to_string(),
+                        "recovery password",
+                    )
+                    .masked()
+                    .focused(focused)
+                    .on_activate(cx.listener(MainView::focus_recovery_input)),
                 )
                 .when_some(error.map(str::to_string), |this, error| {
                     this.child(
