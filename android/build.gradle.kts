@@ -3,8 +3,8 @@
 // The Rust native library is compiled separately with cargo-ndk and placed
 // into app/src/main/jniLibs; Gradle only packages the APK around it.
 //
-//   cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs --lib --release
-//   cd android && ./gradlew assembleDebug
+//   cargo ndk -t arm64-v8a -P 34 -o app/src/main/jniLibs --lib build --release
+//   gradlew.bat assembleDebug
 
 buildscript {
     repositories {
@@ -20,17 +20,18 @@ tasks.register("clean", Delete::class) {
     delete(rootProject.layout.buildDirectory)
 }
 
-// Convenience task: build Rust (release) then the APK.
-tasks.register("buildRustRelease") {
+// One-shot: compile the Rust library (release) then assemble the APK.
+tasks.register<Exec>("buildRustRelease") {
     group = "rust"
     description = "Compile the Rust native library for arm64-v8a using cargo-ndk."
     workingDir = rootProject.projectDir.parentFile // -> project root
     commandLine(
         "cargo", "ndk",
         "-t", "arm64-v8a",
+        "-P", "34",
         "-o", "android/app/src/main/jniLibs",
         "--lib",
-        "build", "--release"
+        "build", "--release", "--features", "mobile,client"
     )
 }
 

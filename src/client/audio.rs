@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "windows")]
 const ALIAS: &str = "tamuco_chat_audio";
 
 pub struct AudioPlayer {

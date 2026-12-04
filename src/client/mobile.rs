@@ -20,7 +20,7 @@ pub fn run() {
 }
 
 #[cfg(target_os = "android")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
     gpui_mobile::android::init_logger();
     gpui_mobile::android::jni::install_panic_hook();

@@ -6,9 +6,12 @@
 //! through `gpui-mobile`, so this module never runs there.
 
 use gpui::{
-    App, Application, Bounds, Global, Pixels, TitlebarOptions, WindowBackgroundAppearance,
+    App, Bounds, Global, Pixels, TitlebarOptions, WindowBackgroundAppearance,
     WindowBounds, WindowKind, WindowOptions, prelude::*, px, size,
 };
+
+#[cfg(target_os = "windows")]
+use gpui::Application;
 
 use crate::client::config::{ClientConfig, WindowBackground};
 use crate::client::frames::main::MainView;
@@ -19,6 +22,7 @@ impl Global for ClientConfig {}
 impl Global for Theme {}
 
 /// Runs the shared client UI inside the windowed desktop GPUI app.
+#[cfg(target_os = "windows")]
 pub fn run() {
     let platform = gpui_windows::WindowsPlatform::new(false)
         .expect("failed to initialise the Windows platform");
@@ -28,6 +32,12 @@ pub fn run() {
         bootstrap(cx);
         open_main_window(cx);
     });
+}
+
+/// Non-Windows desktop builds have no platform entry yet.
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+pub fn run() -> ! {
+    panic!("tamuco desktop currently targets Windows only")
 }
 
 /// Applies the shared configuration/theme/network bootstrap to an already
