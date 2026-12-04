@@ -1306,6 +1306,10 @@ impl MainView {
                 false
             }
             None => {
+                // Window closed (password submitted or server dropped).
+                if self.recovery_server.is_some() {
+                    crate::client::keyboard::hide_keyboard();
+                }
                 self.recovery_server = None;
                 self.recovery_password.clear();
                 self.recovery_error = None;
@@ -2025,6 +2029,9 @@ impl Render for MainView {
         let net = cx.global::<NetGlobal>().net.clone();
         if self.sync_recovery(&net) {
             window.focus(&self.key_focus, cx);
+            // First-connection password popup appeared: bring up the IME so
+            // the user can type without an extra tap.
+            crate::client::keyboard::show_keyboard();
         }
 
         let server_index = self.active_server_index(&config);

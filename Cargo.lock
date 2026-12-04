@@ -4588,6 +4588,7 @@ dependencies = [
  "hmac",
  "image",
  "jiff",
+ "jni",
  "log",
  "postcard",
  "rand 0.10.4",
