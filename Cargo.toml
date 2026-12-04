@@ -63,6 +63,6 @@ log = { version = "0.4", optional = true }
 
 [features]
 desktop = ["dep:gpui", "dep:gpui-windows", "dep:image", "gpui/font-kit", "gpui/wayland", "gpui/x11", "gpui/windows-manifest"]
-mobile = ["dep:gpui", "dep:image", "dep:gpui-mobile", "dep:android-activity", "dep:android_logger", "dep:log"]
+mobile = ["dep:gpui", "dep:image", "dep:gpui-mobile", "dep:android-activity", "dep:android_logger", "dep:log", "gpui-mobile/path_provider"]
 client = ["dep:sha2"]
 server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]

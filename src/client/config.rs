@@ -178,9 +178,16 @@ impl ClientConfig {
             .trim()
             .to_string();
         self.appearance.themes_dir = if themes_dir.is_empty() {
-            PathBuf::from(DEFAULT_THEMES_DIR)
+            base.join(DEFAULT_THEMES_DIR)
         } else {
-            PathBuf::from(themes_dir)
+            let path = PathBuf::from(&themes_dir);
+            if path.is_absolute() {
+                path
+            } else {
+                // Relative themes dirs live next to the config (like avatars),
+                // so a bare `themes` on Android lands in the app data dir.
+                base.join(path)
+            }
         };
 
         let sanitized = sanitize_file_stem(&self.appearance.theme);

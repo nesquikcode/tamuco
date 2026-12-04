@@ -14,12 +14,32 @@ use gpui::{
 use gpui::Application;
 
 use crate::client::config::{ClientConfig, WindowBackground};
+#[cfg(target_os = "android")]
+use crate::client::config::DEFAULT_CONFIG_PATH;
 use crate::client::frames::main::MainView;
 use crate::client::net::{NetGlobal, NetState};
 use crate::client::theme::Theme;
 
 impl Global for ClientConfig {}
 impl Global for Theme {}
+
+/// Loads the client config. On Android the config lives in the app-private
+/// files directory (`/data/data/<pkg>/files`), which is writable, unlike the
+/// process current directory. Every relative path (themes, avatars, keys,
+/// cache) is resolved against it by [`ClientConfig::normalize`].
+#[cfg(target_os = "android")]
+fn load_config() -> ClientConfig {
+    use std::path::PathBuf;
+    let dir = gpui_mobile::packages::path_provider::documents_directory()
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    ClientConfig::load_from(dir.join(DEFAULT_CONFIG_PATH))
+}
+
+#[cfg(not(target_os = "android"))]
+fn load_config() -> ClientConfig {
+    ClientConfig::load_or_default()
+}
 
 /// Runs the shared client UI inside the windowed desktop GPUI app.
 #[cfg(target_os = "windows")]
@@ -44,7 +64,7 @@ pub fn run() -> ! {
 /// running GPUI app context. Used by both desktop and Android entry points
 /// once a window context exists.
 pub fn bootstrap(cx: &mut App) {
-    let config = ClientConfig::load_or_default();
+    let config = load_config();
     let (theme, theme_warnings) =
         Theme::load_or_create(&config.appearance.themes_dir, &config.appearance.theme);
 
