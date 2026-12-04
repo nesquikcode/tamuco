@@ -5,10 +5,10 @@ library is compiled separately with `cargo-ndk`; Gradle only packages the APK.
 
 ## Prerequisites
 
-- Rust with the Android target:
+- Rust with the Android targets:
 
   ```
-  rustup target add aarch64-linux-android
+  rustup target add aarch64-linux-android armv7-linux-androideabi
   cargo install cargo-ndk
   ```
 
@@ -25,7 +25,20 @@ library is compiled separately with `cargo-ndk`; Gradle only packages the APK.
 
 ## Build the APK
 
-From the repository root:
+The repository root has [`build.ps1`](../build.ps1), which automates all of
+the steps below (including release signing and checksums):
+
+```powershell
+# Release APKs for both ABIs + universal, signed with the release keystore
+$env:ANDROID_KEYSTORE_PASSWORD = '...'
+$env:ANDROID_KEY_PASSWORD = '...'
+.\build.ps1 -Targets mobile
+
+# Debug APK (Gradle debug key)
+.\build.ps1 -Configuration Debug -Targets mobile -Abis arm64-v8a
+```
+
+Or run the steps manually. From the repository root:
 
 ```
 # 1. Compile the native library into app/src/main/jniLibs
@@ -41,6 +54,23 @@ Or in one step from `android/` (requires `cargo-ndk` on PATH):
 ```
 gradlew.bat buildAll
 ```
+
+### Launcher icon
+
+The release artwork lives in [`assets/tamuco.png`](../assets/tamuco.png).
+`build.ps1` renders it into `app/src/main/res/mipmap-*` before Gradle runs,
+then Gradle packages the result; there is nothing to do by hand. The rendered
+resources are committed, so CI (which invokes Gradle directly) ships the same
+icon.
+
+The APK uses:
+
+* `mipmap-anydpi-v26/ic_launcher.xml` (adaptive icon, full-bleed background)
+* `mipmap-*/ic_launcher.png` (pre-API 26 launchers)
+* `mipmap-*/ic_launcher_round.png` (circle-masked round icon)
+
+Changing the icon = replace `assets/tamuco.png` and rebuild the mobile target.
+The source should stay square; the script handles all sizes.
 
 ### ABI selection
 

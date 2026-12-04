@@ -37,6 +37,42 @@ cargo build --release --features client,desktop --bin client-desktop
 cd android && ./gradlew.bat buildAll   # or the manual cargo-ndk steps
 ```
 
+### Local build script
+
+[`build.ps1`](build.ps1) wraps the commands above (PowerShell 5.1+, Windows).
+Release builds use the cargo `release` profile and sign Android APKs with the
+production keystore; debug builds use the cargo `debug` profile and Gradle's
+debug key. Artifacts are collected in `dist/<configuration>/` with a
+`SHA256SUMS.txt`. Android launcher icons are rendered from
+[`assets/tamuco.png`](assets/tamuco.png) into `android/app/src/main/res/mipmap-*`
+before Gradle runs; the rendered resources are committed so CI packages the
+same icon.
+
+```powershell
+# Release: desktop + Android APKs (both ABIs + universal)
+$env:ANDROID_KEYSTORE_PASSWORD = '...'
+$env:ANDROID_KEY_PASSWORD = '...'
+.\build.ps1                     # same as .\build-release.ps1
+
+# Debug: desktop client only
+.\build-debug.ps1 -Targets desktop
+
+# One target / one ABI
+.\build.ps1 -Targets mobile -Abis arm64-v8a
+
+# Build everything, including the server
+.\build.ps1 -Targets all -Configuration Release -Clean
+```
+
+Signing options: `-Keystore` (default `$env:ANDROID_KEYSTORE_PATH`, then
+`./tamuco-release.keystore`), `-KeystorePassword`, `-KeyPassword`,
+`-KeyAlias`. The keystore is never committed (`*.keystore` is gitignored).
+`Get-Help .\build.ps1 -Detailed` lists every option; `-DryRun` prints the
+commands without running them. Android SDK/NDK, build-tools and the JDK are
+discovered from `ANDROID_HOME` / `ANDROID_NDK_HOME` (or the default SDK
+location).
+
+
 ## Running
 
 ### Server
