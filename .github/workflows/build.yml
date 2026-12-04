@@ -11,7 +11,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: "-D warnings"
 
 jobs:
   test:
@@ -21,6 +20,10 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      # -D warnings only for the test job; release builds (esp. cargo-ndk
+      # for Android) are not run with warnings-as-errors.
+      RUSTFLAGS: "-D warnings"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -94,20 +97,27 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install SDK packages (NDK 27, build-tools 34)
         run: |
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006"
-          yes | sdkmanager --licenses
+          # Find sdkmanager wherever the runner keeps cmdline-tools
+          # (latest/ or a versioned dir like 16.0/).
+          SDKMANAGER=""
+          for d in "$ANDROID_HOME"/cmdline-tools/*/bin; do
+            if [ -x "$d/sdkmanager" ]; then SDKMANAGER="$d/sdkmanager"; break; fi
+          done
+          if [ -z "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager || true)"; fi
+          if [ -z "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager not found under $ANDROID_HOME"; exit 1
+          fi
+          echo "Using sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platforms;android-34" "build-tools;34.0.0" "ndk;27.1.12297006"
 
       - name: Compile native libraries (arm64-v8a + armeabi-v7a)
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
           cargo ndk -t arm64-v8a -P 34 -o android/app/src/main/jniLibs build --lib --release --features mobile,client
           cargo ndk -t armv7-linux-androideabi -P 34 -o android/app/src/main/jniLibs build --lib --release --features mobile,client
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
 
       - name: Drop companion cdylibs from jniLibs
         run: |
