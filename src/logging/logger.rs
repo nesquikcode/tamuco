@@ -1,4 +1,4 @@
-use chrono::prelude::Local;
+use jiff::ZonedDateTime;
 
 use std::fmt::Display;
 
@@ -49,7 +49,7 @@ impl Logger {
         if actual_loglevel >= *&self.loglevel {
             println!(
                 "[{}][{}][{}]: {}",
-                Local::now().format("%d-%m-%Y/%H:%M:%S"),
+                ZonedDateTime::now().strftime("%d-%m-%Y/%H:%M:%S"),
                 actual_loglevel,
                 &self.name,
                 message
