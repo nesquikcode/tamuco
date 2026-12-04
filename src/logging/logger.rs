@@ -1,6 +1,6 @@
-use chrono::prelude::{Local};
+use chrono::prelude::Local;
 
-use std::{fmt::Display};
+use std::fmt::Display;
 
 const DEFAULT_LOGLEVEL: LogLevel = LogLevel::INFO;
 
@@ -11,7 +11,7 @@ pub enum LogLevel {
     INFO,
     WARN,
     ERR,
-    CRIT
+    CRIT,
 }
 
 impl Display for LogLevel {
@@ -22,7 +22,7 @@ impl Display for LogLevel {
             LogLevel::DBG => "DEBUG",
             LogLevel::WARN => "WARN",
             LogLevel::ERR => "ERROR",
-            LogLevel::CRIT => "CRIT"
+            LogLevel::CRIT => "CRIT",
         };
         write!(f, "{}", levelname)
     }
@@ -30,24 +30,30 @@ impl Display for LogLevel {
 
 pub struct Logger {
     pub name: String,
-    pub loglevel: LogLevel
+    pub loglevel: LogLevel,
 }
 
 impl Logger {
     pub fn new(name: &str, loglevel: LogLevel) -> Logger {
         Logger {
             name: String::from(name),
-            loglevel: loglevel
+            loglevel: loglevel,
         }
     }
 
     pub fn log(&self, message: &str, loglevel: Option<LogLevel>) {
         let actual_loglevel: LogLevel = match loglevel {
             Some(level) => level,
-            None => DEFAULT_LOGLEVEL
+            None => DEFAULT_LOGLEVEL,
         };
         if actual_loglevel >= *&self.loglevel {
-            println!("[{}][{}][{}]: {}", Local::now().format("%d-%m-%Y/%H:%M:%S"), actual_loglevel, &self.name, message);
+            println!(
+                "[{}][{}][{}]: {}",
+                Local::now().format("%d-%m-%Y/%H:%M:%S"),
+                actual_loglevel,
+                &self.name,
+                message
+            );
         }
     }
 

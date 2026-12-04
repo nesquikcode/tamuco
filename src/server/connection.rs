@@ -10,11 +10,13 @@ use snow::{HandshakeState, TransportState, params::NoiseParams};
 use uuid::Uuid;
 
 use crate::logging::logger::Logger;
+use crate::protocol::ConnectionRole;
 use crate::protocol::PROTOVER;
 use crate::protocol::challenge::server as challenge_server;
 use crate::protocol::chat::{ServerUser, UuidPair};
 use crate::protocol::packets::packets::{Client, Server};
 use crate::protocol::packets::{ConnectionAccess, ServerMetadata};
+use crate::server::files::UploadManager;
 use crate::server::frame::{MAX_FRAME_LEN, read_frame, write_frame};
 use crate::server::handlers;
 use crate::server::keys::NOISE_PATTERN;
@@ -51,11 +53,17 @@ struct HandshakeResult {
     virtual_uuid: Uuid,
     access: ConnectionAccess,
     remote_static: Vec<u8>,
+    role: ConnectionRole,
 }
 
 /// One task per TCP connection. The task owns the socket; the router owns only
 /// the outbound `Sender<Server>`.
 pub async fn serve_connection(mut stream: TcpStream, peer: SocketAddr, ctx: ServerContext) {
+    if let Err(err) = stream.set_nodelay(true) {
+        ctx.logger
+            .warn(&format!("{peer}: failed to set TCP_NODELAY: {err}"));
+    }
+
     let client_ip = match peer.ip() {
         std::net::IpAddr::V4(ip) => ip.octets(),
         std::net::IpAddr::V6(_) => {
@@ -78,6 +86,7 @@ pub async fn serve_connection(mut stream: TcpStream, peer: SocketAddr, ctx: Serv
         virtual_uuid,
         access,
         remote_static,
+        role,
     } = match handshake {
         Ok(result) => result,
         Err(err) => {
@@ -89,6 +98,17 @@ pub async fn serve_connection(mut stream: TcpStream, peer: SocketAddr, ctx: Serv
 
     ctx.logger
         .debug(&format!("{peer}: access {:?} for uuid {real_uuid}", access));
+
+    if access == ConnectionAccess::REGISTERING {
+        if let Err(err) = registration_session(&mut stream, &transport, &ctx, auth_uuid).await {
+            ctx.logger
+                .debug(&format!("{peer}: registration session ended: {err}"));
+            return;
+        }
+
+        ctx.logger
+            .debug(&format!("{peer}: uuid {real_uuid} finished registration"));
+    }
 
     if access == ConnectionAccess::RECOVERY {
         if let Err(err) =
@@ -103,7 +123,7 @@ pub async fn serve_connection(mut stream: TcpStream, peer: SocketAddr, ctx: Serv
             .debug(&format!("{peer}: uuid {real_uuid} recovered to FULL"));
     }
 
-    full_session(stream, transport, ctx, real_uuid, virtual_uuid).await;
+    full_session(stream, transport, ctx, real_uuid, virtual_uuid, role).await;
 }
 
 async fn handshake(
@@ -166,7 +186,7 @@ async fn handshake(
     // Noise XX, server is the responder:
     //   <- e
     //   -> e, ee, s, es
-    //   <- s, se, payload(uuid)
+    //   <- s, se, payload(uuid[, role])
     let params: NoiseParams = NOISE_PATTERN
         .parse()
         .map_err(|err| format!("bad noise pattern: {err}"))?;
@@ -194,10 +214,23 @@ async fn handshake(
         .read_message(&third, &mut noise_buf)
         .map_err(|err| format!("noise message 3: {err}"))?;
 
-    if payload_len != 16 {
-        return Err(format!("noise payload must be a 16-byte uuid, got {payload_len}").into());
-    }
-    let auth_uuid = Uuid::from_slice(&noise_buf[..payload_len])?;
+    // Older clients sent only the 16-byte UUID. New ones append a role byte
+    // so bulk-transfer sockets do not replace the primary session.
+    let (uuid_len, role) = match payload_len {
+        16 => (16, ConnectionRole::Session),
+        17 => {
+            let role = ConnectionRole::from_byte(noise_buf[16])
+                .ok_or_else(|| format!("unknown connection role {}", noise_buf[16]))?;
+            (16, role)
+        }
+        other => {
+            return Err(format!(
+                "noise payload must be a 16-byte uuid and optional role, got {other}"
+            )
+            .into());
+        }
+    };
+    let auth_uuid = Uuid::from_slice(&noise_buf[..uuid_len])?;
 
     let remote_static = noise
         .get_remote_static()
@@ -225,12 +258,13 @@ async fn handshake(
         virtual_uuid,
         access,
         remote_static,
+        role,
     })
 }
 
 /// Key of the first successful connection becomes the reference key for this
-/// uuid. Unknown uuids are trusted on first use; a known uuid with a different
-/// Noise static key gets recovery-only access.
+/// uuid. Unknown uuids are trusted on first use and must set a recovery secret
+/// before getting `FULL` access.
 fn resolve_access(
     vars: &Mutex<ServerVars>,
     uuid: Uuid,
@@ -238,44 +272,114 @@ fn resolve_access(
 ) -> (ConnectionAccess, Uuid, Uuid) {
     let mut vars = vars.lock().unwrap();
 
-    match vars.users.get_mut(&uuid) {
+    let (result, changed) = match vars.users.get_mut(&uuid) {
         Some(user) => {
             if user.pubkey.is_empty() {
                 user.pubkey = remote_static.to_vec().into_boxed_slice();
+                let access = if user.secret_hash.is_empty() {
+                    ConnectionAccess::REGISTERING
+                } else {
+                    ConnectionAccess::FULL
+                };
                 (
-                    ConnectionAccess::FULL,
-                    user.uuids.real_uuid,
-                    user.uuids.virtual_uuid,
+                    (access, user.uuids.real_uuid, user.uuids.virtual_uuid),
+                    true,
                 )
             } else if constant_time_eq(&user.pubkey, remote_static) {
+                let access = if user.secret_hash.is_empty() {
+                    ConnectionAccess::REGISTERING
+                } else {
+                    ConnectionAccess::FULL
+                };
                 (
-                    ConnectionAccess::FULL,
-                    user.uuids.real_uuid,
-                    user.uuids.virtual_uuid,
+                    (access, user.uuids.real_uuid, user.uuids.virtual_uuid),
+                    false,
                 )
             } else {
                 (
-                    ConnectionAccess::RECOVERY,
-                    user.uuids.real_uuid,
-                    user.uuids.virtual_uuid,
+                    (
+                        ConnectionAccess::RECOVERY,
+                        user.uuids.real_uuid,
+                        user.uuids.virtual_uuid,
+                    ),
+                    false,
                 )
             }
         }
         None => {
+            // The virtual UUID is what other users see; it must not reveal
+            // the real (key) UUID.
+            let virtual_uuid = Uuid::new_v4();
             vars.users.insert(
                 uuid,
                 ServerUser {
                     uuids: UuidPair {
                         real_uuid: uuid,
-                        virtual_uuid: uuid,
+                        virtual_uuid,
                     },
                     pubkey: remote_static.to_vec().into_boxed_slice(),
                     secret_hash: String::new(),
+                    username: None,
+                    nickname: None,
+                    avatar_sha256: None,
+                    last_username_change: None,
                 },
             );
-            (ConnectionAccess::FULL, uuid, uuid)
+            ((ConnectionAccess::REGISTERING, uuid, virtual_uuid), true)
+        }
+    };
+
+    // Only new users and first-use key binding change persistent state.
+    if changed {
+        if let Err(err) = vars.save() {
+            eprintln!("tamuco: failed to save server data after handshake: {err}");
         }
     }
+
+    result
+}
+
+async fn registration_session(
+    stream: &mut TcpStream,
+    transport: &Mutex<TransportState>,
+    ctx: &ServerContext,
+    uuid: Uuid,
+) -> ServerResult<()> {
+    const MAX_RECOVERY_SECRET_SIZE: usize = 1024;
+
+    let secret = match read_encrypted_packet(stream, transport).await? {
+        Client::SetRecovery { secret } => secret,
+        _ => return Err("only SetRecovery is allowed in REGISTERING mode".into()),
+    };
+
+    if secret.is_empty() {
+        return Err("recovery secret is empty".into());
+    }
+    if secret.len() > MAX_RECOVERY_SECRET_SIZE {
+        return Err(
+            format!("recovery secret is longer than {MAX_RECOVERY_SECRET_SIZE} bytes").into(),
+        );
+    }
+
+    {
+        let mut vars = ctx.vars.lock().unwrap();
+        let Some(user) = vars.users.get_mut(&uuid) else {
+            return Err("unknown user".into());
+        };
+        user.secret_hash = handlers::hash_recovery_secret(&secret);
+        if let Err(err) = vars.save() {
+            eprintln!("tamuco: failed to save recovery secret: {err}");
+        }
+    }
+
+    write_encrypted_packet(
+        stream,
+        transport,
+        &Server::ConnectionAccess(ConnectionAccess::FULL),
+    )
+    .await?;
+
+    Ok(())
 }
 
 async fn recovery_session(
@@ -292,7 +396,13 @@ async fn recovery_session(
 
     let recovered = {
         let mut vars = ctx.vars.lock().unwrap();
-        handlers::try_recover_key(&mut vars, auth_uuid, &secret, remote_static)
+        let recovered = handlers::try_recover_key(&mut vars, auth_uuid, &secret, remote_static);
+        if recovered {
+            if let Err(err) = vars.save() {
+                eprintln!("tamuco: failed to save recovered key: {err}");
+            }
+        }
+        recovered
     };
 
     if !recovered {
@@ -323,9 +433,18 @@ async fn full_session(
     ctx: ServerContext,
     real_uuid: Uuid,
     virtual_uuid: Uuid,
+    role: ConnectionRole,
 ) {
     let id = ctx.router.next_id();
     let (outgoing, outgoing_rx) = smol::channel::unbounded::<Server>();
+
+    // File IO runs on the blocking executor and does not need the shared
+    // state; take the directory once so chunk handling never holds the lock.
+    // The manager is connection-local: it keeps staging files open across
+    // interleaved chunks of several uploads and closes them when the
+    // connection ends.
+    let files_dir = ctx.vars.lock().unwrap().files_dir.clone();
+    let uploads = Arc::new(Mutex::new(UploadManager::new()));
 
     ctx.router.register(Connection {
         id,
@@ -333,6 +452,7 @@ async fn full_session(
         virtual_uuid,
         access: ConnectionAccess::FULL,
         outgoing,
+        role,
     });
 
     let (mut reader, mut writer) = smol::io::split(stream);
@@ -348,9 +468,36 @@ async fn full_session(
                 }
             };
 
-            let outcome = {
-                let mut vars = ctx.vars.lock().unwrap();
-                handlers::handle_packet(&mut vars, &ctx.router, real_uuid, packet)
+            if role == ConnectionRole::FileTransfer && !matches!(packet, Client::RequestFile { .. })
+            {
+                ctx.logger.warn(&format!(
+                    "{real_uuid}: file-transfer connection sent a non-file packet"
+                ));
+                break;
+            }
+
+            let outcome = match packet {
+                Client::UploadFile { .. } | Client::RequestFile { .. } => {
+                    let files_dir = files_dir.clone();
+                    let router = ctx.router.clone();
+                    let uploads = Arc::clone(&uploads);
+                    smol::unblock(move || {
+                        let mut uploads = uploads.lock().unwrap();
+                        handlers::handle_file_packet(
+                            &files_dir,
+                            &mut uploads,
+                            &router,
+                            real_uuid,
+                            id,
+                            packet,
+                        )
+                    })
+                    .await
+                }
+                packet => {
+                    let mut vars = ctx.vars.lock().unwrap();
+                    handlers::handle_packet(&mut vars, &ctx.router, real_uuid, packet)
+                }
             };
 
             if outcome == handlers::PacketOutcome::Close {

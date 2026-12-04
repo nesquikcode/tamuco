@@ -23,6 +23,7 @@ required-features = ["client", "mobile"]
 [dependencies]
 # Desktop Client
 gpui = { version = "0.2.2", optional = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"], optional = true }
 
 # Client
 sha2 = { version = "0.11.1", optional = true }
@@ -39,9 +40,10 @@ serde_bytes = "0.11.19"
 postcard = "1.2.0"
 serde_json = "1.0.154"
 chrono = "0.4.45"
+ctrlc = { version = "3.4.7", optional = true }
 
 [features]
-desktop = ["dep:gpui"]
-mobile = ["dep:gpui"]
+desktop = ["dep:gpui", "dep:image"]
+mobile = ["dep:gpui", "dep:image"]
 client = ["dep:sha2"]
-server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2"]
+server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]

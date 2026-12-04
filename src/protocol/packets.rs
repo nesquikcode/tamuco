@@ -30,14 +30,34 @@ pub struct ServerMetadata {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ConnectionAccess {
-    RECOVERY,
-    FULL,
+    RECOVERY,    // client key not match
+    REGISTERING, // first ever client login on server (client must send SetRecovery)
+    FULL,        // all good
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CreateChatFailedReason {
+    UniqueNameAlreadyExist,
+    UuidMatchTryAgain,
+    /// The request itself is invalid: empty/oversized fields, unknown member,
+    /// malformed avatar hash, etc.
+    InvalidRequest {
+        reason: String,
+    },
 }
 
 pub mod packets {
     use serde::{Deserialize, Serialize};
+    use uuid::Uuid;
 
-    use crate::protocol::packets::{ChallengeResponse, ServerMetadata, ConnectionAccess, ServerChallenge};
+    use crate::protocol::chat::{
+        Attachments, ChatPreview, ClientChat, ClientChatMember, ClientMessage, SizedContent,
+        TextFormatting,
+    };
+    use crate::protocol::packets::{
+        ChallengeResponse, ConnectionAccess, CreateChatFailedReason, ServerChallenge,
+        ServerMetadata,
+    };
 
     // Client chunk, e.g. "requests"
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -47,10 +67,93 @@ pub mod packets {
 
         // Noise handshake initiator
         // Client UUID - client sending own uuid in 3rd noise handshake packet
-
-        KeyRecovery { secret: String }, // in recovery mode, in full access doesnt change anything
+        KeyRecovery {
+            secret: String,
+        }, // in recovery mode, in full access doesnt change anything
+        SetRecovery {
+            // client must set own recovery
+            secret: String,
+        },
 
         // normal connection
+        ClientInfo {
+            nickname: String,
+            version: String,
+        },
+
+        GetChats {
+            chats: Vec<ClientChat>,
+        },
+
+        GetUsers {
+            chat: Uuid,
+        },
+
+        GetUserByUsername {
+            username: String,
+        },
+        GetUserByUUID {
+            uuid: Uuid,
+        },
+
+        /// Loads one page of chat history, newest page when `before` is
+        /// `None`. The server returns messages with `sent_at < before`, in
+        /// ascending order, capped by `limit` and an internal byte budget.
+        GetChatHistory {
+            chat: Uuid,
+            before: Option<u64>,
+            limit: u16,
+        },
+
+        SendMessage {
+            client_msg_id: Uuid,
+            chat: Uuid,
+            content: SizedContent,
+            formatting: Vec<TextFormatting>,
+            attachments: Vec<Attachments>,
+        },
+
+        CreateChat {
+            name: String,
+            unique_name: Option<String>,
+            description: Option<String>,
+            avatar_sha256: Option<String>,
+            members: Box<[ClientChatMember]>,
+        },
+
+        // File transfer. `sha256` is the content address; `offset` is the
+        // byte offset of this chunk within the file. The final chunk carries
+        // `total_size` so the server can close and verify the upload.
+        UploadFile {
+            sha256: String,
+            offset: u64,
+            total_size: u64,
+            #[serde(with = "serde_bytes")]
+            data: Vec<u8>,
+        },
+
+        RequestFile {
+            sha256: String,
+            offset: u64,
+        },
+
+        /// Announces the avatar file digest already uploaded through the file
+        /// transfer packets. `None` clears the avatar.
+        SetUserAvatar {
+            avatar_sha256: Option<String>,
+        },
+
+        /// Sets the unique handle used to find this user by name on this
+        /// server. `None` clears it.
+        SetUsername {
+            username: Option<String>,
+        },
+
+        /// Returns the latest message for each requested chat the user belongs
+        /// to, so the chat list can show previews.
+        GetChatPreviews {
+            chats: Vec<Uuid>,
+        },
     }
 
     // Server chunks, e.g. "responses"
@@ -58,12 +161,98 @@ pub mod packets {
     pub enum Server {
         ChallengeRequest(ServerChallenge),
         ConnectionAccept(ServerMetadata),
-        ConnectionReject { reason: String },
-        
-        // Noise handshake accepter
+        ConnectionReject {
+            reason: String,
+        },
 
+        // Noise handshake accepter
         ConnectionAccess(ConnectionAccess), // if client key recognized => full access, otherwise => recovery mode / access
 
         // normal connection
+        Chat(ClientChat),
+        ChatList {
+            chats: Vec<ClientChat>,
+        },
+
+        UserList {
+            users: Vec<ClientChatMember>,
+        },
+        User(ClientChatMember),
+
+        ChatHistory {
+            chat: Uuid,
+            history: Vec<ClientMessage>,
+            /// True when messages older than the first returned one exist.
+            has_more: bool,
+        },
+
+        NewMessage {
+            // to SendMessage
+            message: ClientMessage,
+            /// `Some` only for the author's connection: the echo confirming
+            /// this exact client-side send.
+            client_msg_id: Option<Uuid>,
+        },
+
+        SendMessageRejected {
+            client_msg_id: Uuid,
+            chat: Uuid,
+            reason: String,
+        },
+
+        NewChat(ClientChat), // to CreateChat
+        ChatCreationFailed(CreateChatFailedReason),
+
+        ChatMemberInfoUpdated {
+            chat: Uuid,
+            uuid: Uuid,
+            nickname: String,
+        },
+
+        // File transfer responses.
+        FileUploaded {
+            sha256: String,
+            total_size: u64,
+        },
+        FileChunk {
+            sha256: String,
+            offset: u64,
+            more: bool,
+            #[serde(with = "serde_bytes")]
+            data: Vec<u8>,
+        },
+        FileNotFound {
+            sha256: String,
+        },
+        FileError {
+            sha256: String,
+            reason: String,
+        },
+
+        UserAvatarUpdated {
+            avatar_sha256: Option<String>,
+        },
+        ChatMemberAvatarUpdated {
+            chat: Uuid,
+            uuid: Uuid,
+            avatar_sha256: Option<String>,
+        },
+
+        /// Acknowledgement of `SetUsername`. The contained value is the
+        /// handle now stored by the server.
+        UsernameUpdated {
+            username: Option<String>,
+        },
+        UsernameRejected {
+            reason: String,
+        },
+        ChatPreviews {
+            previews: Vec<ChatPreview>,
+        },
+        ChatMemberUsernameUpdated {
+            chat: Uuid,
+            uuid: Uuid,
+            username: Option<String>,
+        },
     }
 }

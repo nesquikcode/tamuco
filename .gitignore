@@ -7,6 +7,14 @@ target
 # Server runtime secrets
 /remuco-server.key
 /remuco-server.config
+/remuco-server.data
+/files/
 
 # Client runtime secrets
 /remuco-client.key
+
+# Client runtime config and user themes
+/tamuco-client.json
+/themes/
+/keys/
+/cache/

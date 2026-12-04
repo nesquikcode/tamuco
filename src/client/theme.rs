@@ -1,0 +1,319 @@
+//! JSON themes: colors as hex strings and numeric UI metrics.
+
+use gpui::Rgba;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::client::config::{DEFAULT_THEME_NAME, sanitize_file_stem, save_json_atomic};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Theme {
+    pub name: String,
+    pub colors: ThemeColors,
+    pub metrics: ThemeMetrics,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            name: "Tamuco Dark".to_string(),
+            colors: ThemeColors::default(),
+            metrics: ThemeMetrics::default(),
+        }
+    }
+}
+
+impl Theme {
+    /// Loads `<dir>/<name>.json`, creating the default theme when needed.
+    pub fn load_or_create(dir: impl AsRef<Path>, requested_name: &str) -> (Self, Vec<String>) {
+        let dir = dir.as_ref();
+        let mut warnings = Vec::new();
+
+        if let Err(err) = fs::create_dir_all(dir) {
+            warnings.push(format!("failed to create themes directory: {err}"));
+            return (Self::default(), warnings);
+        }
+
+        let requested_name = sanitize_file_stem(requested_name);
+        let default_path = dir.join(format!("{DEFAULT_THEME_NAME}.json"));
+
+        if !default_path.exists() {
+            if let Err(err) = save_json_atomic(&default_path, &Self::default()) {
+                warnings.push(format!("failed to create default theme: {err}"));
+            }
+        }
+
+        let requested_path = dir.join(format!("{requested_name}.json"));
+        let path = if requested_path.exists() {
+            requested_path
+        } else {
+            if requested_name != DEFAULT_THEME_NAME {
+                warnings.push(format!(
+                    "theme '{requested_name}' not found in {}; using default",
+                    dir.display()
+                ));
+            }
+            default_path
+        };
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                warnings.push(format!("failed to read theme {}: {err}", path.display()));
+                return (Self::default(), warnings);
+            }
+        };
+
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(mut theme) => {
+                theme.normalize(&mut warnings);
+                (theme, warnings)
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "failed to parse theme {}: {err}; using built-in theme",
+                    path.display()
+                ));
+                (Self::default(), warnings)
+            }
+        }
+    }
+
+    pub fn path_in(&self, dir: impl AsRef<Path>) -> PathBuf {
+        dir.as_ref()
+            .join(format!("{}.json", sanitize_file_stem(&self.name)))
+    }
+
+    fn normalize(&mut self, warnings: &mut Vec<String>) {
+        self.metrics.normalize();
+
+        for (field, color) in self.colors.entries() {
+            if parse_hex_color(&color.0).is_none() {
+                warnings.push(format!(
+                    "theme color '{field}' is not valid hex: '{}'",
+                    color.0
+                ));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeColors {
+    pub window_background: HexColor,
+    pub top_bar: HexColor,
+    pub rail: HexColor,
+    pub chat_list: HexColor,
+    pub chat: HexColor,
+    pub input: HexColor,
+    /// Background of a message sent by this client.
+    pub message_own: HexColor,
+    /// Background of a message sent by anyone else.
+    pub message_other: HexColor,
+    pub text_primary: HexColor,
+    pub text_secondary: HexColor,
+    pub text_muted: HexColor,
+    pub accent: HexColor,
+    pub accent_hover: HexColor,
+    pub hover: HexColor,
+    pub selected: HexColor,
+    pub divider: HexColor,
+    pub danger: HexColor,
+    pub success: HexColor,
+    pub warning: HexColor,
+}
+
+impl Default for ThemeColors {
+    fn default() -> Self {
+        Self {
+            window_background: HexColor::new("#313338"),
+            top_bar: HexColor::new("#1e1f22"),
+            rail: HexColor::new("#1e1f22"),
+            chat_list: HexColor::new("#2b2d31"),
+            chat: HexColor::new("#313338"),
+            input: HexColor::new("#383a40"),
+            message_own: HexColor::new("#3b82f6"),
+            message_other: HexColor::new("#383a40"),
+            text_primary: HexColor::new("#f2f3f5"),
+            text_secondary: HexColor::new("#b5bac1"),
+            text_muted: HexColor::new("#949ba4"),
+            accent: HexColor::new("#5865f2"),
+            accent_hover: HexColor::new("#4752c4"),
+            hover: HexColor::new("#35373c"),
+            selected: HexColor::new("#404249"),
+            divider: HexColor::new("#26272b"),
+            danger: HexColor::new("#da373c"),
+            success: HexColor::new("#23a55a"),
+            warning: HexColor::new("#f0b232"),
+        }
+    }
+}
+
+impl ThemeColors {
+    fn entries(&self) -> [(&'static str, &HexColor); 19] {
+        [
+            ("window_background", &self.window_background),
+            ("top_bar", &self.top_bar),
+            ("rail", &self.rail),
+            ("chat_list", &self.chat_list),
+            ("chat", &self.chat),
+            ("input", &self.input),
+            ("message_own", &self.message_own),
+            ("message_other", &self.message_other),
+            ("text_primary", &self.text_primary),
+            ("text_secondary", &self.text_secondary),
+            ("text_muted", &self.text_muted),
+            ("accent", &self.accent),
+            ("accent_hover", &self.accent_hover),
+            ("hover", &self.hover),
+            ("selected", &self.selected),
+            ("divider", &self.divider),
+            ("danger", &self.danger),
+            ("success", &self.success),
+            ("warning", &self.warning),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ThemeMetrics {
+    pub top_bar_height: f32,
+    /// Height of the chat-list header that holds the account and server
+    /// buttons. Taller than the window top bar so the plates have room.
+    pub chat_header_height: f32,
+    pub status_bar_height: f32,
+    pub message_input_height: f32,
+    pub spacing: f32,
+    pub small_spacing: f32,
+    pub corner_radius: f32,
+    pub font_size: f32,
+    pub small_font_size: f32,
+    pub title_font_size: f32,
+    pub avatar_size: f32,
+}
+
+impl Default for ThemeMetrics {
+    fn default() -> Self {
+        Self {
+            top_bar_height: 36.0,
+            chat_header_height: 52.0,
+            status_bar_height: 24.0,
+            message_input_height: 44.0,
+            spacing: 10.0,
+            small_spacing: 6.0,
+            corner_radius: 8.0,
+            font_size: 14.0,
+            small_font_size: 12.0,
+            title_font_size: 16.0,
+            avatar_size: 40.0,
+        }
+    }
+}
+
+impl ThemeMetrics {
+    fn normalize(&mut self) {
+        self.top_bar_height = self.top_bar_height.clamp(24.0, 96.0);
+        self.chat_header_height = self.chat_header_height.clamp(24.0, 120.0);
+        self.status_bar_height = self.status_bar_height.clamp(16.0, 64.0);
+        self.message_input_height = self.message_input_height.clamp(28.0, 120.0);
+        self.spacing = self.spacing.clamp(2.0, 32.0);
+        self.small_spacing = self.small_spacing.clamp(1.0, 24.0);
+        self.corner_radius = self.corner_radius.clamp(0.0, 32.0);
+        self.font_size = self.font_size.clamp(10.0, 28.0);
+        self.small_font_size = self.small_font_size.clamp(8.0, 22.0);
+        self.title_font_size = self.title_font_size.clamp(12.0, 40.0);
+        self.avatar_size = self.avatar_size.clamp(20.0, 96.0);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HexColor(pub String);
+
+impl HexColor {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn rgba(&self) -> Rgba {
+        parse_hex_color(&self.0).unwrap_or(Rgba {
+            r: 1.0,
+            g: 0.0,
+            b: 1.0,
+            a: 1.0,
+        })
+    }
+}
+
+/// Accepts `#RGB`, `#RGBA`, `#RRGGBB` and `#RRGGBBAA`, with or without `#`.
+pub fn parse_hex_color(input: &str) -> Option<Rgba> {
+    let value = input.trim().trim_start_matches('#');
+
+    let (r, g, b, a) = match value.len() {
+        3 => (
+            expand_nibble(&value[0..1])?,
+            expand_nibble(&value[1..2])?,
+            expand_nibble(&value[2..3])?,
+            255,
+        ),
+        4 => (
+            expand_nibble(&value[0..1])?,
+            expand_nibble(&value[1..2])?,
+            expand_nibble(&value[2..3])?,
+            expand_nibble(&value[3..4])?,
+        ),
+        6 => (
+            parse_byte(&value[0..2])?,
+            parse_byte(&value[2..4])?,
+            parse_byte(&value[4..6])?,
+            255,
+        ),
+        8 => (
+            parse_byte(&value[0..2])?,
+            parse_byte(&value[2..4])?,
+            parse_byte(&value[4..6])?,
+            parse_byte(&value[6..8])?,
+        ),
+        _ => return None,
+    };
+
+    Some(Rgba {
+        r: r as f32 / 255.0,
+        g: g as f32 / 255.0,
+        b: b as f32 / 255.0,
+        a: a as f32 / 255.0,
+    })
+}
+
+fn parse_byte(value: &str) -> Option<u8> {
+    u8::from_str_radix(value, 16).ok()
+}
+
+fn expand_nibble(value: &str) -> Option<u8> {
+    let nibble = u8::from_str_radix(value, 16).ok()?;
+    Some(nibble * 17)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hex_colors() {
+        let color = parse_hex_color("#5865f2").unwrap();
+        assert!((color.r - 0.345).abs() < 0.01);
+        assert!((color.g - 0.396).abs() < 0.01);
+        assert!((color.b - 0.949).abs() < 0.01);
+        assert_eq!(color.a, 1.0);
+
+        assert!(parse_hex_color("#fff").is_some());
+        assert!(parse_hex_color("5865f280").is_some());
+        assert!(parse_hex_color("nope").is_none());
+    }
+}

@@ -98,6 +98,29 @@ async fn client_handshake(stream: &mut TcpStream, uuid: Uuid) -> (TransportState
     (noise.into_transport_mode().unwrap(), public)
 }
 
+/// Completes the first-connection registration: expects `REGISTERING`, sends
+/// `SetRecovery` and expects `FULL`.
+async fn register_client(stream: &mut TcpStream, transport: &mut TransportState, secret: &str) {
+    match recv_encrypted(stream, transport).await {
+        Server::ConnectionAccess(ConnectionAccess::REGISTERING) => {}
+        other => panic!("expected REGISTERING access, got {other:?}"),
+    }
+
+    send_encrypted_client(
+        stream,
+        transport,
+        &Client::SetRecovery {
+            secret: String::from(secret),
+        },
+    )
+    .await;
+
+    match recv_encrypted(stream, transport).await {
+        Server::ConnectionAccess(ConnectionAccess::FULL) => {}
+        other => panic!("expected FULL after SetRecovery, got {other:?}"),
+    }
+}
+
 fn context(vars: Arc<Mutex<ServerVars>>, router: RouterHandle) -> ServerContext {
     ServerContext {
         vars,
@@ -127,11 +150,7 @@ fn new_uuid_gets_full_access_and_receives_packets() {
         let mut client = TcpStream::connect(address).await.unwrap();
         let uuid = Uuid::new_v4();
         let (mut transport, public) = client_handshake(&mut client, uuid).await;
-
-        match recv_encrypted(&mut client, &mut transport).await {
-            Server::ConnectionAccess(ConnectionAccess::FULL) => {}
-            other => panic!("expected FULL access, got {other:?}"),
-        }
+        register_client(&mut client, &mut transport, "last-chance").await;
 
         smol::Timer::after(Duration::from_millis(50)).await;
         assert_eq!(router.connection_count(), 1);
@@ -152,7 +171,50 @@ fn new_uuid_gets_full_access_and_receives_packets() {
             let vars = vars.lock().unwrap();
             let user = vars.users.get(&uuid).expect("user must be registered");
             assert_eq!(&user.pubkey[..], &public[..]);
+            assert_eq!(user.secret_hash, hash_recovery_secret("last-chance"));
         }
+
+        client.close().await.unwrap();
+        server.await;
+    });
+}
+
+#[test]
+fn registering_client_is_closed_when_sending_normal_packets() {
+    smol::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let vars = Arc::new(Mutex::new(ServerVars::new()));
+        let router = RouterHandle::new(Arc::new(Logger::new("test-router", LogLevel::ERR)));
+        let ctx = context(Arc::clone(&vars), router);
+
+        let server = smol::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_connection(stream, peer, ctx).await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let uuid = Uuid::new_v4();
+        let (mut transport, _) = client_handshake(&mut client, uuid).await;
+
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::ConnectionAccess(ConnectionAccess::REGISTERING) => {}
+            other => panic!("expected REGISTERING access, got {other:?}"),
+        }
+
+        send_encrypted_client(
+            &mut client,
+            &mut transport,
+            &Client::ClientInfo {
+                nickname: String::from("tester"),
+                version: String::from("test"),
+            },
+        )
+        .await;
+
+        // Only SetRecovery is accepted while registering; the server closes.
+        assert!(read_frame(&mut client, MAX_FRAME_LEN).await.is_err());
 
         client.close().await.unwrap();
         server.await;
@@ -176,6 +238,10 @@ fn mismatched_key_gets_recovery_and_can_replace_it() {
                 },
                 pubkey: vec![0u8; 32].into_boxed_slice(),
                 secret_hash: hash_recovery_secret("last-chance"),
+                username: None,
+                nickname: None,
+                avatar_sha256: None,
+                last_username_change: None,
             },
         );
 
@@ -239,6 +305,10 @@ fn wrong_recovery_secret_is_rejected_and_key_is_unchanged() {
                 },
                 pubkey: vec![0u8; 32].into_boxed_slice(),
                 secret_hash: hash_recovery_secret("last-chance"),
+                username: None,
+                nickname: None,
+                avatar_sha256: None,
+                last_username_change: None,
             },
         );
 
@@ -318,6 +388,59 @@ fn invalid_challenge_mac_is_rejected() {
                 );
             }
             other => panic!("expected ConnectionReject, got {other:?}"),
+        }
+
+        client.close().await.unwrap();
+        server.await;
+    });
+}
+
+#[test]
+fn create_chat_returns_new_chat_to_creator() {
+    smol::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let vars = Arc::new(Mutex::new(ServerVars::new()));
+        let router = RouterHandle::new(Arc::new(Logger::new("test-router", LogLevel::ERR)));
+        let ctx = context(Arc::clone(&vars), router);
+
+        let server = smol::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_connection(stream, peer, ctx).await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let uuid = Uuid::new_v4();
+        let (mut transport, _) = client_handshake(&mut client, uuid).await;
+        register_client(&mut client, &mut transport, "last-chance").await;
+
+        send_encrypted_client(
+            &mut client,
+            &mut transport,
+            &Client::CreateChat {
+                name: String::from("Test chat"),
+                unique_name: Some(String::from("test-chat")),
+                description: None,
+                avatar_sha256: None,
+                members: Vec::new().into_boxed_slice(),
+            },
+        )
+        .await;
+
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::NewChat(chat) => {
+                assert_eq!(chat.name, "Test chat");
+                assert_eq!(chat.unique_name.as_deref(), Some("test-chat"));
+                assert_eq!(chat.members.len(), 1);
+                assert_eq!(chat.members[0].uuid, uuid);
+            }
+            other => panic!("expected NewChat, got {other:?}"),
+        }
+
+        {
+            let vars = vars.lock().unwrap();
+            assert_eq!(vars.chats.len(), 1);
         }
 
         client.close().await.unwrap();

@@ -20,9 +20,16 @@ pub fn main() {
             return;
         }
     };
+    let vars = match ServerVars::load_or_create(None) {
+        Ok(vars) => vars,
+        Err(err) => {
+            logger.critical(&format!("failed to load server data: {err}"));
+            return;
+        }
+    };
 
     let ctx = ServerContext {
-        vars: Arc::new(Mutex::new(ServerVars::new())),
+        vars: Arc::new(Mutex::new(vars)),
         router: RouterHandle::new(Arc::clone(&logger)),
         logger: Arc::clone(&logger),
         challenge: challenge_server::ServerConfig {
@@ -33,6 +40,15 @@ pub fn main() {
     };
 
     let address = format!("{}:{}", config.host, config.port);
+
+    // `ctrlc` invokes the handler on its own thread. A channel lets the async
+    // accept loop stop without polling an atomic flag.
+    let (shutdown_tx, shutdown_rx) = smol::channel::unbounded::<()>();
+    if let Err(err) = ctrlc::set_handler(move || {
+        let _ = shutdown_tx.try_send(());
+    }) {
+        logger.warn(&format!("failed to install Ctrl+C handler: {err}"));
+    }
 
     smol::block_on(async move {
         let listener = match TcpListener::bind(&address).await {
@@ -45,20 +61,34 @@ pub fn main() {
 
         logger.info(&format!("listening on {address}"));
 
-        loop {
-            match listener.accept().await {
-                Ok((stream, peer)) => {
-                    logger.debug(&format!("accepted connection from {peer}"));
-                    let ctx = ctx.clone();
-                    smol::spawn(async move {
-                        serve_connection(stream, peer, ctx).await;
-                    })
-                    .detach();
-                }
-                Err(err) => {
-                    logger.warn(&format!("accept failed: {err}"));
+        let accept_loop = async {
+            loop {
+                match listener.accept().await {
+                    Ok((stream, peer)) => {
+                        logger.debug(&format!("accepted connection from {peer}"));
+                        let ctx = ctx.clone();
+                        smol::spawn(async move {
+                            serve_connection(stream, peer, ctx).await;
+                        })
+                        .detach();
+                    }
+                    Err(err) => {
+                        logger.warn(&format!("accept failed: {err}"));
+                    }
                 }
             }
+        };
+        let shutdown = async {
+            let _ = shutdown_rx.recv().await;
+        };
+
+        smol::future::race(accept_loop, shutdown).await;
+        logger.info("shutting down");
+
+        // Every mutation already persists; this final save also reports a
+        // failed write on the way out instead of losing it silently.
+        if let Err(err) = ctx.vars.lock().unwrap().save() {
+            logger.critical(&format!("failed to save server data on shutdown: {err}"));
         }
     });
 }

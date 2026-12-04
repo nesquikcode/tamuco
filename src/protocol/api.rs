@@ -28,10 +28,12 @@ use uuid::Uuid;
 use crate::protocol::challenge::client::solve_challenge;
 use crate::protocol::packets::packets::{Client, Server};
 use crate::protocol::packets::{ConnectionAccess, ServerMetadata};
-use crate::protocol::{MAX_FRAME_LEN, NOISE_PATTERN};
+use crate::protocol::{ConnectionRole, MAX_FRAME_LEN, NOISE_PATTERN};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const IO_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long an idle session waits for a push before doing local work again.
+const POLL_TIMEOUT: Duration = Duration::from_millis(20);
 const CLIENT_KEY_LEN: usize = 32;
 
 pub const DEFAULT_CLIENT_KEY_PATH: &str = "./remuco-client.key";
@@ -43,6 +45,8 @@ pub enum ApiError {
     NotConnected,
     RecoveryRequired,
     NotInRecovery,
+    RegistrationRequired,
+    NotRegistering,
     ConnectionRejected(String),
     UnexpectedPacket(String),
     Protocol(String),
@@ -63,6 +67,10 @@ impl fmt::Display for ApiError {
                 f.write_str("connection is in recovery mode; call key_recovery() first")
             }
             Self::NotInRecovery => f.write_str("connection is not in recovery mode"),
+            Self::RegistrationRequired => {
+                f.write_str("connection is registering; call set_recovery() first")
+            }
+            Self::NotRegistering => f.write_str("connection is not registering"),
             Self::ConnectionRejected(reason) => write!(f, "server rejected connection: {reason}"),
             Self::UnexpectedPacket(message) => write!(f, "unexpected server packet: {message}"),
             Self::Protocol(message) => write!(f, "protocol error: {message}"),
@@ -247,7 +255,26 @@ impl Api {
     ///
     /// Returns the access level sent by the server. `RECOVERY` means that only
     /// [`Api::key_recovery`] is allowed until a key is recovered.
+    /// `REGISTERING` means that only [`Api::set_recovery`] is allowed until
+    /// the client sets its recovery secret.
     pub fn connect(&mut self, host: &str, port: u16) -> ApiResult<ConnectionAccess> {
+        self.connect_with_role(host, port, ConnectionRole::Session)
+    }
+
+    /// Opens a secondary socket that only requests stored files. The server
+    /// keeps it separate from the primary session, so pushed messages keep
+    /// arriving on the session socket while several transfers run in
+    /// parallel.
+    pub fn connect_file_transfer(&mut self, host: &str, port: u16) -> ApiResult<ConnectionAccess> {
+        self.connect_with_role(host, port, ConnectionRole::FileTransfer)
+    }
+
+    fn connect_with_role(
+        &mut self,
+        host: &str,
+        port: u16,
+        role: ConnectionRole,
+    ) -> ApiResult<ConnectionAccess> {
         self.disconnect();
 
         let mut stream = connect_tcp(host, port)?;
@@ -280,7 +307,7 @@ impl Api {
         // Noise XX initiator:
         //   -> e
         //   <- e, ee, s, es
-        //   -> s, se, payload(uuid)
+        //   -> s, se, payload(uuid, role)
         let mut noise = Builder::new(noise_params()?)
             .local_private_key(&self.noise_private)?
             .build_initiator()?;
@@ -307,7 +334,10 @@ impl Api {
             }
         }
 
-        let len = noise.write_message(self.uuid.as_bytes(), &mut buf)?;
+        let mut payload = [0u8; 17];
+        payload[..16].copy_from_slice(self.uuid.as_bytes());
+        payload[16] = role.as_byte();
+        let len = noise.write_message(&payload, &mut buf)?;
         write_frame(&mut stream, &buf[..len])?;
 
         let mut transport = noise.into_transport_mode()?;
@@ -354,13 +384,21 @@ impl Api {
         }
 
         let in_recovery = self.access == Some(ConnectionAccess::RECOVERY);
+        let in_registration = self.access == Some(ConnectionAccess::REGISTERING);
         let is_recovery_packet = matches!(&packet, Client::KeyRecovery { .. });
+        let is_registration_packet = matches!(&packet, Client::SetRecovery { .. });
 
         if in_recovery && !is_recovery_packet {
             return Err(ApiError::RecoveryRequired);
         }
+        if in_registration && !is_registration_packet {
+            return Err(ApiError::RegistrationRequired);
+        }
         if !in_recovery && is_recovery_packet {
             return Err(ApiError::NotInRecovery);
+        }
+        if !in_registration && is_registration_packet {
+            return Err(ApiError::NotRegistering);
         }
 
         let result = {
@@ -398,6 +436,144 @@ impl Api {
     /// ```
     pub fn request<R: FromServer>(&mut self, packet: Client) -> ApiResult<R> {
         R::from_server(self.send(packet)?)
+    }
+
+    /// Writes one packet without waiting for a response.
+    ///
+    /// Some protocol packets are notifications without an acknowledgement
+    /// (for example `ClientInfo`). The server may still push packets back
+    /// later; they are read by the next [`Api::send`] or [`Api::recv`].
+    pub fn notify(&mut self, packet: Client) -> ApiResult<()> {
+        if self.session.is_none() {
+            return Err(ApiError::NotConnected);
+        }
+        if self.access != Some(ConnectionAccess::FULL) {
+            return Err(ApiError::Protocol(String::from(
+                "notifications require FULL access",
+            )));
+        }
+        if matches!(
+            &packet,
+            Client::ConnectionRequest {}
+                | Client::ChallengeResponse(_)
+                | Client::SetRecovery { .. }
+                | Client::KeyRecovery { .. }
+        ) {
+            return Err(ApiError::Protocol(String::from(
+                "handshake packets cannot be sent as notifications",
+            )));
+        }
+
+        let result = {
+            let session = self.session.as_mut().expect("checked above");
+            write_encrypted(&mut session.stream, &mut session.transport, &packet)
+        };
+
+        if result.is_err() {
+            self.disconnect();
+        }
+
+        result
+    }
+
+    /// Reads one framed server packet without sending anything first.
+    ///
+    /// [`Api::send`] assumes exactly one response per request. Session workers
+    /// use [`Api::notify`] plus this method to drain server pushes that arrive
+    /// between a request and its response.
+    pub fn recv(&mut self) -> ApiResult<Server> {
+        if self.session.is_none() {
+            return Err(ApiError::NotConnected);
+        }
+
+        let result = {
+            let session = self.session.as_mut().expect("checked above");
+            read_encrypted(&mut session.stream, &mut session.transport)
+        };
+
+        if result.is_err() {
+            self.disconnect();
+        }
+
+        result
+    }
+
+    /// Reads a server push if one is already waiting, without blocking for the
+    /// usual IO timeout.
+    ///
+    /// `peek` is used so the short polling timeout never consumes a partial
+    /// frame: once any bytes are present, the normal blocking read handles the
+    /// whole packet.
+    pub fn try_recv(&mut self) -> ApiResult<Option<Server>> {
+        if self.session.is_none() {
+            return Err(ApiError::NotConnected);
+        }
+
+        let (peek, restored) = {
+            let session = self.session.as_mut().expect("checked above");
+            session.stream.set_read_timeout(Some(POLL_TIMEOUT))?;
+            let mut probe = [0u8; 4];
+            let peek = session.stream.peek(&mut probe);
+            let restored = session.stream.set_read_timeout(Some(IO_TIMEOUT));
+            (peek, restored)
+        };
+
+        if let Err(err) = restored {
+            self.disconnect();
+            return Err(err.into());
+        }
+
+        match peek {
+            Ok(0) => {
+                self.disconnect();
+                Err(ApiError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "server closed the connection",
+                )))
+            }
+            Ok(_) => self.recv().map(Some),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                Ok(None)
+            }
+            Err(err) => {
+                self.disconnect();
+                Err(err.into())
+            }
+        }
+    }
+
+    /// Sends `SetRecovery` in `REGISTERING` mode. On success the server stores
+    /// the password hash and returns `FULL`.
+    pub fn set_recovery(&mut self, secret: impl Into<String>) -> ApiResult<ConnectionAccess> {
+        if self.access != Some(ConnectionAccess::REGISTERING) {
+            return Err(ApiError::NotRegistering);
+        }
+
+        let response = self.send(Client::SetRecovery {
+            secret: secret.into(),
+        })?;
+
+        match response {
+            Server::ConnectionAccess(access) => {
+                if access == ConnectionAccess::FULL {
+                    self.access = Some(ConnectionAccess::FULL);
+                }
+                Ok(access)
+            }
+            Server::ConnectionReject { reason } => {
+                self.disconnect();
+                Err(ApiError::ConnectionRejected(reason))
+            }
+            other => {
+                self.disconnect();
+                Err(unexpected("ConnectionAccess", &other))
+            }
+        }
     }
 
     /// Sends `KeyRecovery` in `RECOVERY` mode. On success the server rebinds

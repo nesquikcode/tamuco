@@ -1,7 +1,7 @@
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-use crate::protocol::packets::{ServerChallenge, ChallengeResponse};
+use crate::protocol::packets::{ChallengeResponse, ServerChallenge};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -67,11 +67,7 @@ fn compute_mac(
     res
 }
 
-fn verify_mac(
-    secret: &[u8; 32],
-    challenge: &ChallengeResponse,
-    client_ip: &[u8; 4],
-) -> bool {
+fn verify_mac(secret: &[u8; 32], challenge: &ChallengeResponse, client_ip: &[u8; 4]) -> bool {
     let mut mac = HmacSha256::new_from_slice(secret).unwrap();
 
     mac.update(b"challenge-v1");

@@ -1,0 +1,1787 @@
+use std::cell::Cell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gpui::{
+    Bounds, Context, Div, Image, ObjectFit, PathBuilder, Pixels, Rgba, ScrollHandle, StyledImage,
+    Window, canvas, div, fill, img, point, prelude::*, px, size,
+};
+use sha2::Digest;
+use uuid::Uuid;
+
+use crate::client::animation::{AnimationSpec, Easing, Tween};
+use crate::client::audio;
+use crate::client::avatar;
+use crate::client::display;
+use crate::client::frames::chatlist;
+use crate::client::frames::main::MainView;
+use crate::client::net::{ChatHistoryStatus, NetState};
+use crate::client::theme::Theme;
+use crate::client::thumbnail;
+use crate::protocol::chat::{Attachments, ClientChat, ClientMessage};
+
+/// Upload progress fills towards the server-reported value smoothly instead of
+/// jumping once per acknowledgement.
+const UPLOAD_PROGRESS_DURATION: std::time::Duration = std::time::Duration::from_millis(420);
+
+/// Side length of an attachment thumbnail in the message input.
+const ATTACHMENT_THUMBNAIL_SIZE: f32 = 64.0;
+
+/// Side length of a generic file thumbnail in the chat message list.
+const FILE_THUMBNAIL_SIZE: f32 = 56.0;
+
+/// Longest side of a photo or video thumbnail in the chat message list.
+const MEDIA_THUMBNAIL_SIZE: f32 = 320.0;
+
+/// Fixed width of a generic file tile in the chat message list.
+const FILE_TILE_WIDTH: f32 = 340.0;
+
+/// Fixed width of an audio player tile in the chat message list.
+const AUDIO_TILE_WIDTH: f32 = 360.0;
+
+/// Shared slider geometry: `(left, width)` in window pixels, written by the
+/// slider canvas during paint and read by its click handler.
+pub type SliderBounds = Rc<Cell<(f32, f32)>>;
+
+/// Snapshot of the chat audio player for the current frame.
+#[derive(Clone, Debug)]
+pub struct AudioUiState {
+    pub server_index: usize,
+    pub sha256: String,
+    pub position: Duration,
+    pub duration: Duration,
+    pub playing: bool,
+}
+
+/// Visual preview shown for a queued attachment.
+#[derive(Clone, Debug)]
+pub enum AttachmentThumbnail {
+    /// Square-cropped photo or the first frame of a video.
+    Image(Arc<Image>),
+    /// `.PDF`-style label for files without a visual preview.
+    Extension(String),
+}
+
+/// A file picked for the next message. The upload starts immediately, and the
+/// attachment is sent once the whole file is stored on the server.
+#[derive(Clone, Debug)]
+pub struct PendingAttachment {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub attachment: Attachments,
+    pub thumbnail: AttachmentThumbnail,
+    /// Animated upload fraction in `0..=1`, updated by `MainView::render`.
+    pub upload: Tween,
+}
+
+/// Moves each attachment's displayed upload progress towards the value the
+/// server has acknowledged. Returns `true` while any animation still needs
+/// frames, so the view can request another one.
+pub fn sync_upload_animations(
+    attachments: &mut [PendingAttachment],
+    server_index: usize,
+    net: &NetState,
+    now: Instant,
+) {
+    let spec = AnimationSpec::new(UPLOAD_PROGRESS_DURATION, Easing::Linear);
+
+    for attachment in attachments {
+        let target = if net.is_uploaded(server_index, &attachment.sha256) {
+            1.0
+        } else if net.upload_error(server_index, &attachment.sha256).is_some() {
+            // Keep the ring where it stopped; the failure overlay replaces it.
+            attachment.upload.target()
+        } else {
+            net.upload_progress(server_index, &attachment.sha256)
+                .unwrap_or(0.0)
+        };
+
+        attachment.upload.animate_to_with(target, now, spec);
+    }
+}
+
+/// Reads a file and turns it into a message attachment. Decodable images use
+/// the inline `Photo` variant; videos get a first-frame thumbnail and every
+/// other file gets an extension label.
+pub fn pending_attachment(path: &Path) -> Result<PendingAttachment, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("не удалось прочитать файл: {err}"))?;
+    if bytes.is_empty() {
+        return Err("файл пуст".to_string());
+    }
+
+    let sha256 = hex_digest(&bytes);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| sha256.clone());
+    let name = name.chars().take(128).collect::<String>();
+
+    let decoded = image::load_from_memory(&bytes)
+        .ok()
+        .filter(|image| image.width() > 0 && image.height() > 0);
+
+    let size = bytes.len() as u64;
+    let (attachment, thumbnail) = match decoded {
+        Some(decoded) => {
+            let attachment = match thumbnail::photo_preview(&decoded) {
+                Some(preview) => Attachments::PhotoFile {
+                    file_sha256: sha256.clone(),
+                    name: name.clone(),
+                    size,
+                    width: preview.width,
+                    height: preview.height,
+                    preview: preview.jpeg,
+                    preview_width: preview.preview_width,
+                    preview_height: preview.preview_height,
+                },
+                None => photo_attachment(&decoded, &sha256),
+            };
+            let thumbnail = avatar::square_decoded(decoded)
+                .map(AttachmentThumbnail::Image)
+                .unwrap_or_else(|| {
+                    AttachmentThumbnail::Extension(thumbnail::extension_label(&name))
+                });
+            (attachment, thumbnail)
+        }
+        None if thumbnail::is_video(&name) => {
+            let preview = thumbnail::video_preview(path);
+            let attachment = Attachments::Video {
+                file_sha256: sha256.clone(),
+                name: name.clone(),
+                size,
+                width: preview.as_ref().map_or(0, |preview| preview.width),
+                height: preview.as_ref().map_or(0, |preview| preview.height),
+                duration_ms: thumbnail::media_duration_ms(path).unwrap_or(0),
+                preview: preview
+                    .as_ref()
+                    .map(|preview| preview.jpeg.clone())
+                    .unwrap_or_default(),
+                preview_width: preview.as_ref().map_or(0, |preview| preview.preview_width),
+                preview_height: preview.as_ref().map_or(0, |preview| preview.preview_height),
+            };
+            let thumbnail = thumbnail::video_frame(path)
+                .map(AttachmentThumbnail::Image)
+                .unwrap_or_else(|| {
+                    AttachmentThumbnail::Extension(thumbnail::extension_label(&name))
+                });
+            (attachment, thumbnail)
+        }
+        None if thumbnail::is_audio(&name) => {
+            let attachment = Attachments::Audio {
+                file_sha256: sha256.clone(),
+                name: name.clone(),
+                size,
+                duration_ms: thumbnail::media_duration_ms(path).unwrap_or(0),
+            };
+            (
+                attachment,
+                AttachmentThumbnail::Extension(thumbnail::extension_label(&name)),
+            )
+        }
+        None => {
+            let attachment = Attachments::File {
+                file_sha256: sha256.clone(),
+                name: name.clone(),
+                size,
+            };
+            (
+                attachment,
+                AttachmentThumbnail::Extension(thumbnail::extension_label(&name)),
+            )
+        }
+    };
+
+    Ok(PendingAttachment {
+        path: path.to_path_buf(),
+        sha256,
+        attachment,
+        thumbnail,
+        upload: Tween::new(0.0),
+    })
+}
+
+/// Active-chat frame: header, message list and the input row.
+pub fn render(
+    theme: &Theme,
+    chat: &ClientChat,
+    messages: &[ClientMessage],
+    history: &ChatHistoryStatus,
+    scroll: &ScrollHandle,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    draft: &str,
+    attachments: &[PendingAttachment],
+    server_index: Option<usize>,
+    own_uuid: Option<Uuid>,
+    max_message_width: f32,
+    error: Option<&str>,
+    net: &NetState,
+    mobile: bool,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let can_send = !draft.trim().is_empty() || !attachments.is_empty();
+
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_w(px(0.0))
+        .bg(theme.colors.chat.rgba())
+        .child(header(theme, chat, net, mobile, cx))
+        .child(message_list(
+            theme,
+            messages,
+            history,
+            scroll,
+            server_index,
+            own_uuid,
+            max_message_width,
+            audio_state,
+            slider_bounds,
+            net,
+            cx,
+        ))
+        .child(input_area(
+            theme,
+            draft,
+            attachments,
+            server_index,
+            can_send,
+            error,
+            net,
+            cx,
+        ))
+}
+
+/// Empty active-chat frame shown while no chat is selected.
+pub fn render_empty(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .h_full()
+        .min_w(px(0.0))
+        .bg(theme.colors.chat.rgba())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(theme.metrics.chat_header_height))
+                .px(px(theme.metrics.spacing))
+                .border_b_1()
+                .border_color(theme.colors.divider.rgba())
+                .text_color(theme.colors.text_secondary.rgba())
+                .child("No chat selected"),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .gap(px(theme.metrics.small_spacing))
+                .child(
+                    div()
+                        .text_size(px(theme.metrics.title_font_size))
+                        .text_color(theme.colors.text_primary.rgba())
+                        .child("Welcome to Tamuco"),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.metrics.small_font_size))
+                        .text_color(theme.colors.text_muted.rgba())
+                        .child("Select a chat to start messaging"),
+                ),
+        )
+}
+
+fn header(
+    theme: &Theme,
+    chat: &ClientChat,
+    net: &NetState,
+    mobile: bool,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let avatar_size = (theme.metrics.chat_header_height - 16.0).max(28.0);
+    let members = chat.members.len();
+
+    let mut header = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .gap(px(theme.metrics.spacing))
+        .h(px(theme.metrics.chat_header_height))
+        .px(px(theme.metrics.spacing))
+        .border_b_1()
+        .border_color(theme.colors.divider.rgba());
+
+    if mobile {
+        header = header.child(
+            div()
+                .id("chat-back")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .text_size(px(theme.metrics.title_font_size))
+                .text_color(theme.colors.text_secondary.rgba())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(cx.listener(MainView::back_to_chat_list))
+                .child("←"),
+        );
+    }
+
+    header
+        .child(chatlist::chat_avatar(chat, net, theme, avatar_size))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme.metrics.title_font_size))
+                        .text_color(theme.colors.text_primary.rgba())
+                        .child(chat.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.metrics.small_font_size))
+                        .text_color(theme.colors.text_muted.rgba())
+                        .child(members_label(members)),
+                ),
+        )
+}
+
+fn message_list(
+    theme: &Theme,
+    messages: &[ClientMessage],
+    history: &ChatHistoryStatus,
+    scroll: &ScrollHandle,
+    server_index: Option<usize>,
+    own_uuid: Option<Uuid>,
+    max_message_width: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> gpui::Stateful<Div> {
+    let mut list = div()
+        .id("message-scroll")
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h(px(0.0))
+        .overflow_y_scroll()
+        .track_scroll(scroll)
+        .on_scroll_wheel(cx.listener(MainView::message_scrolled))
+        .gap(px(theme.metrics.small_spacing))
+        .px(px(theme.metrics.spacing))
+        .py(px(theme.metrics.small_spacing));
+
+    // Always the first child: message rows are offset by one index when the
+    // view restores the scroll position after prepending an older page.
+    list = list.child(history_control(theme, history, cx));
+
+    if messages.is_empty() {
+        let text = if history.loading {
+            "Загрузка истории…"
+        } else if history.error.is_some() {
+            "Не удалось загрузить историю"
+        } else {
+            "Пока нет сообщений"
+        };
+        return list.child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child(text),
+        );
+    }
+
+    for message in messages {
+        list = list.child(message_row(
+            theme,
+            message,
+            server_index,
+            own_uuid,
+            max_message_width,
+            audio_state,
+            slider_bounds,
+            net,
+            cx,
+        ));
+    }
+
+    list
+}
+
+fn history_control(theme: &Theme, history: &ChatHistoryStatus, cx: &mut Context<MainView>) -> Div {
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(theme.metrics.small_spacing))
+        .min_h(px(24.0))
+        .text_size(px(theme.metrics.small_font_size))
+        .text_color(theme.colors.text_muted.rgba());
+
+    if history.loading {
+        return row.child("Загрузка истории…");
+    }
+    if history.error.is_some() {
+        return row.child("История не загрузилась").child(
+            div()
+                .id("history-retry")
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme.colors.input.rgba())
+                .text_color(theme.colors.text_secondary.rgba())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(cx.listener(|view, _: &gpui::ClickEvent, _, cx| {
+                    view.retry_history(cx);
+                }))
+                .child("Повторить"),
+        );
+    }
+    if history.has_more {
+        return row.child(
+            div()
+                .id("history-older")
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(theme.metrics.corner_radius))
+                .bg(theme.colors.input.rgba())
+                .text_color(theme.colors.text_secondary.rgba())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(cx.listener(|view, _: &gpui::ClickEvent, _, cx| {
+                    view.load_older_history(cx);
+                }))
+                .child("Загрузить ещё"),
+        );
+    }
+    if history.loaded {
+        return row.child("Начало истории");
+    }
+
+    div().h(px(0.0))
+}
+
+fn message_row(
+    theme: &Theme,
+    message: &ClientMessage,
+    server_index: Option<usize>,
+    own_uuid: Option<Uuid>,
+    max_message_width: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let author = display::user_name(Some(&message.author.text), message.uuid);
+    let own = own_uuid == Some(message.uuid);
+
+    let mut bubble = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .max_w(px(max_message_width))
+        .px(px(theme.metrics.spacing))
+        .py(px(theme.metrics.small_spacing))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(if own {
+            theme.colors.message_own.rgba()
+        } else {
+            theme.colors.message_other.rgba()
+        });
+
+    // Attachment frames have fixed widths and must not be squeezed by the
+    // normal text width cap. The bubble is at least as wide as its widest
+    // attachment (plus its own padding), even when that exceeds the cap.
+    let attachment_width = message
+        .attachments
+        .iter()
+        .map(attachment_min_width)
+        .fold(0.0_f32, f32::max);
+    if attachment_width > 0.0 {
+        bubble = bubble.min_w(px(attachment_width + theme.metrics.spacing * 2.0));
+    }
+
+    let text = message.content.text.trim();
+    if !text.is_empty() {
+        bubble = bubble.child(
+            div()
+                .text_size(px(theme.metrics.font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(text.to_string()),
+        );
+    }
+
+    for attachment in message.attachments.iter() {
+        bubble = bubble.child(attachment_view(
+            theme,
+            attachment,
+            server_index,
+            audio_state,
+            slider_bounds,
+            net,
+            cx,
+        ));
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .w_full()
+        .gap(px(2.0))
+        .when(own, |row| row.items_end())
+        .when(!own, |row| row.items_start())
+        .child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child(author),
+        )
+        .child(bubble)
+}
+
+fn attachment_min_width(attachment: &Attachments) -> f32 {
+    match attachment {
+        Attachments::Photo { width, height, .. }
+        | Attachments::PhotoFile { width, height, .. }
+        | Attachments::Video { width, height, .. } => media_dimensions(*width, *height).0,
+        Attachments::Audio { .. } => AUDIO_TILE_WIDTH,
+        Attachments::File { .. } => FILE_TILE_WIDTH,
+        Attachments::PhotoUrl { .. } => 0.0,
+    }
+}
+
+fn attachment_view(
+    theme: &Theme,
+    attachment: &Attachments,
+    server_index: Option<usize>,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
+    let element = match attachment {
+        Attachments::Photo {
+            photo_sha256,
+            width,
+            height,
+            preview,
+            preview_width,
+            preview_height,
+        } => media_tile(
+            theme,
+            MediaTile {
+                sha256: photo_sha256,
+                name: "Фотография",
+                size: None,
+                width: *width,
+                height: *height,
+                image: thumbnail::raw_preview(
+                    photo_sha256,
+                    &preview[..],
+                    *preview_width,
+                    *preview_height,
+                ),
+                video: false,
+                duration_ms: 0,
+            },
+            server_index,
+            net,
+            cx,
+        ),
+        Attachments::PhotoFile {
+            file_sha256,
+            name,
+            size,
+            width,
+            height,
+            preview,
+            ..
+        } => media_tile(
+            theme,
+            MediaTile {
+                sha256: file_sha256,
+                name,
+                size: Some(*size),
+                width: *width,
+                height: *height,
+                image: thumbnail::jpeg_preview(file_sha256, preview),
+                video: false,
+                duration_ms: 0,
+            },
+            server_index,
+            net,
+            cx,
+        ),
+        Attachments::Video {
+            file_sha256,
+            name,
+            size,
+            width,
+            height,
+            duration_ms,
+            preview,
+            ..
+        } => media_tile(
+            theme,
+            MediaTile {
+                sha256: file_sha256,
+                name,
+                size: Some(*size),
+                width: *width,
+                height: *height,
+                image: if preview.is_empty() {
+                    None
+                } else {
+                    thumbnail::jpeg_preview(file_sha256, preview)
+                },
+                video: true,
+                duration_ms: *duration_ms,
+            },
+            server_index,
+            net,
+            cx,
+        ),
+        Attachments::Audio {
+            file_sha256,
+            name,
+            size,
+            duration_ms,
+        } => audio_tile(
+            theme,
+            file_sha256,
+            name,
+            *size,
+            *duration_ms,
+            server_index,
+            audio_state,
+            slider_bounds,
+            net,
+            cx,
+        ),
+        Attachments::File {
+            file_sha256,
+            name,
+            size,
+        } => file_tile(theme, file_sha256, name, *size, server_index, net, cx),
+        Attachments::PhotoUrl { .. } => attachment_label_chip(theme, "Фотография"),
+    };
+
+    // A failed download stays visible until the user retries: the reason is
+    // shown under the tile instead of only in the transient status line.
+    let error = attachment
+        .file_sha256()
+        .zip(server_index)
+        .and_then(|(sha256, server)| {
+            if net.cached_file(sha256).is_some() {
+                None
+            } else {
+                net.download_error(server, sha256)
+            }
+        });
+    if let Some(error) = error {
+        return div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(element)
+            .child(
+                div()
+                    .max_w(px(360.0))
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.danger.rgba())
+                    .child(format!("Не удалось скачать: {error}")),
+            )
+            .into_any_element();
+    }
+
+    element
+}
+
+fn attachment_label_chip(theme: &Theme, label: &str) -> gpui::AnyElement {
+    div()
+        .px(px(theme.metrics.small_spacing))
+        .py(px(2.0))
+        .rounded(px(4.0))
+        .bg(theme.colors.selected.rgba())
+        .text_size(px(theme.metrics.small_font_size))
+        .text_color(theme.colors.text_secondary.rgba())
+        .child(label.to_string())
+        .into_any_element()
+}
+
+struct MediaTile<'a> {
+    sha256: &'a str,
+    name: &'a str,
+    size: Option<u64>,
+    width: u16,
+    height: u16,
+    image: Option<Arc<Image>>,
+    video: bool,
+    duration_ms: u64,
+}
+
+fn media_tile(
+    theme: &Theme,
+    media: MediaTile<'_>,
+    server_index: Option<usize>,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
+    let cached = server_index.is_some_and(|_| net.cached_file(media.sha256).is_some());
+    let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
+    let progress = server_index.and_then(|server| net.download_progress(server, media.sha256));
+
+    let (width, height) = media_dimensions(media.width, media.height);
+    let mut tile = div()
+        .id(("media-tile", attachment_id(media.sha256)))
+        .relative()
+        .w(px(width))
+        .h(px(height))
+        .rounded(px(theme.metrics.corner_radius))
+        .overflow_hidden()
+        .bg(theme.colors.input.rgba())
+        .cursor_pointer();
+
+    let cached_path = server_index.and_then(|_| net.cached_file(media.sha256));
+    if let Some(path) = cached_path {
+        tile = tile.child(
+            img(path)
+                .object_fit(ObjectFit::Cover)
+                .size_full()
+                .rounded(px(theme.metrics.corner_radius)),
+        );
+    } else if let Some(image) = media.image.as_ref() {
+        tile = tile.child(
+            img(Arc::clone(image))
+                .object_fit(ObjectFit::Cover)
+                .size_full()
+                .rounded(px(theme.metrics.corner_radius)),
+        );
+    } else {
+        tile = tile
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(theme.metrics.title_font_size))
+            .text_color(theme.colors.text_secondary.rgba())
+            .child(thumbnail::extension_label(media.name));
+    }
+
+    if media.video && cached {
+        tile = tile.child(video_play_badge(theme));
+    }
+
+    if !cached {
+        if downloading {
+            tile = tile.child(download_progress_overlay(theme, progress));
+        } else {
+            tile = tile.child(download_badge(theme));
+        }
+    }
+
+    if let Some(size) = media.size {
+        tile = tile.child(
+            size_chip(theme, format_size(size))
+                .absolute()
+                .left(px(6.0))
+                .bottom(px(6.0)),
+        );
+    }
+    if media.video && media.duration_ms > 0 {
+        tile = tile.child(
+            size_chip(
+                theme,
+                audio::format_time(Duration::from_millis(media.duration_ms)),
+            )
+            .absolute()
+            .right(px(6.0))
+            .bottom(px(6.0)),
+        );
+    }
+
+    let sha256 = media.sha256.to_string();
+    let size = media.size;
+    tile.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
+        view.attachment_clicked(server_index, &sha256, size, cx);
+    }))
+    .into_any_element()
+}
+
+fn media_dimensions(width: u16, height: u16) -> (f32, f32) {
+    let source_width = f32::from(width.max(1));
+    let source_height = f32::from(height.max(1));
+    let scale = (MEDIA_THUMBNAIL_SIZE / source_width).min(MEDIA_THUMBNAIL_SIZE / source_height);
+    let width = (source_width * scale).clamp(120.0, MEDIA_THUMBNAIL_SIZE);
+    let height = (source_height * scale).clamp(80.0, MEDIA_THUMBNAIL_SIZE);
+    (width, height)
+}
+
+fn video_play_badge(theme: &Theme) -> Div {
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(48.0))
+                .rounded_full()
+                .bg(with_alpha(gpui::black().into(), 0.55))
+                .text_size(px(22.0))
+                .text_color(theme.colors.text_primary.rgba())
+                .child("▶"),
+        )
+}
+
+fn file_tile(
+    theme: &Theme,
+    sha256: &str,
+    name: &str,
+    size: u64,
+    server_index: Option<usize>,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
+    let cached = server_index.is_some_and(|_| net.cached_file(sha256).is_some());
+    let downloading = server_index.is_some_and(|server| net.is_downloading(server, sha256));
+    let progress = server_index.and_then(|server| net.download_progress(server, sha256));
+
+    let mut thumbnail_tile = div()
+        .relative()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(FILE_THUMBNAIL_SIZE))
+        .rounded(px(theme.metrics.corner_radius))
+        .overflow_hidden()
+        .bg(theme.colors.selected.rgba())
+        .text_size(px(theme.metrics.small_font_size))
+        .text_color(theme.colors.text_secondary.rgba())
+        .child(
+            div()
+                .max_w(px(FILE_THUMBNAIL_SIZE - 8.0))
+                .truncate()
+                .child(thumbnail::extension_label(name)),
+        );
+
+    if !cached {
+        if downloading {
+            thumbnail_tile = thumbnail_tile.child(download_progress_overlay(theme, progress));
+        } else {
+            thumbnail_tile = thumbnail_tile.child(download_badge(theme));
+        }
+    }
+
+    let display_name = if name.trim().is_empty() {
+        "Файл".to_string()
+    } else {
+        name.to_string()
+    };
+
+    let mut row = div()
+        .id(("file-tile", attachment_id(sha256)))
+        .flex()
+        .items_center()
+        .gap(px(theme.metrics.small_spacing))
+        .w(px(FILE_TILE_WIDTH))
+        .p(px(6.0))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(theme.colors.input.rgba())
+        .cursor_pointer()
+        .child(thumbnail_tile)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(1.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme.metrics.font_size))
+                        .text_color(theme.colors.text_primary.rgba())
+                        .child(display_name),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.metrics.small_font_size))
+                        .text_color(theme.colors.text_muted.rgba())
+                        .child(format_size(size)),
+                ),
+        );
+
+    if cached {
+        row = row.child(
+            div()
+                .flex_shrink_0()
+                .px(px(8.0))
+                .py(px(4.0))
+                .rounded(px(4.0))
+                .bg(theme.colors.selected.rgba())
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_secondary.rgba())
+                .child("Открыть"),
+        );
+    }
+
+    let sha256 = sha256.to_string();
+    row.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
+        view.attachment_clicked(server_index, &sha256, Some(size), cx);
+    }))
+    .into_any_element()
+}
+
+fn audio_tile(
+    theme: &Theme,
+    sha256: &str,
+    name: &str,
+    size: u64,
+    duration_ms: u64,
+    server_index: Option<usize>,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
+    let cached = server_index.is_some_and(|_| net.cached_file(sha256).is_some());
+    let downloading = server_index.is_some_and(|server| net.is_downloading(server, sha256));
+    let progress = server_index.and_then(|server| net.download_progress(server, sha256));
+    let active = audio_state
+        .filter(|state| Some(state.server_index) == server_index && state.sha256 == sha256);
+
+    let fallback = Duration::from_millis(duration_ms);
+    let duration = active
+        .map(|state| state.duration)
+        .filter(|duration| !duration.is_zero())
+        .unwrap_or(fallback);
+    let position = active.map(|state| state.position).unwrap_or(Duration::ZERO);
+    let playing = active.is_some_and(|state| state.playing);
+    let fraction = if duration.is_zero() {
+        0.0
+    } else {
+        (position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
+    };
+
+    let upload_name = name.to_string();
+    let mut play = div()
+        .id(("audio-play", attachment_id(sha256)))
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .size(px(36.0))
+        .rounded_full()
+        .bg(if cached {
+            theme.colors.accent.rgba()
+        } else {
+            theme.colors.selected.rgba()
+        })
+        .text_size(px(16.0))
+        .text_color(if cached {
+            theme.colors.text_primary.rgba()
+        } else {
+            theme.colors.text_muted.rgba()
+        })
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+        .child(if playing { "⏸" } else { "▶" });
+
+    if downloading {
+        play = play.child(download_progress_overlay(theme, progress));
+    }
+
+    let play_sha = sha256.to_string();
+    play = play.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
+        cx.stop_propagation();
+        view.play_audio(server_index, &play_sha, &upload_name, duration_ms, cx);
+    }));
+
+    let slider = audio_slider(
+        theme,
+        sha256,
+        fraction,
+        active.is_some(),
+        server_index,
+        slider_bounds,
+        cx,
+    );
+
+    let mut row = div()
+        .id(("audio-row", attachment_id(sha256)))
+        .flex()
+        .items_center()
+        .gap(px(theme.metrics.small_spacing))
+        .w(px(AUDIO_TILE_WIDTH))
+        .p(px(8.0))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(theme.colors.input.rgba())
+        .cursor_pointer()
+        .child(play)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .child(slider)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(theme.metrics.small_font_size))
+                        .text_color(theme.colors.text_muted.rgba())
+                        .child(audio::format_time(position))
+                        .child(audio::format_time(duration)),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .items_end()
+                .gap(px(1.0))
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child(format_size(size))
+                .child(div().max_w(px(100.0)).truncate().child(name.to_string())),
+        );
+
+    if !cached && !downloading {
+        row = row.child(download_button(theme));
+    }
+
+    let sha256 = sha256.to_string();
+    row.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
+        view.attachment_clicked(server_index, &sha256, Some(size), cx);
+    }))
+    .into_any_element()
+}
+
+fn audio_slider(
+    theme: &Theme,
+    sha256: &str,
+    fraction: f32,
+    enabled: bool,
+    server_index: Option<usize>,
+    slider_bounds: &SliderBounds,
+    cx: &mut Context<MainView>,
+) -> gpui::Stateful<Div> {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let bounds = Rc::clone(slider_bounds);
+    let paint_bounds = Rc::clone(slider_bounds);
+    let track = with_alpha(
+        theme.colors.text_primary.rgba(),
+        if enabled { 0.28 } else { 0.14 },
+    );
+    let fill_color = if enabled {
+        theme.colors.accent.rgba()
+    } else {
+        theme.colors.text_muted.rgba()
+    };
+
+    div()
+        .id(("audio-slider", attachment_id(sha256)))
+        .h(px(18.0))
+        .w_full()
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
+            cx.stop_propagation();
+            let (left, width) = bounds.get();
+            if enabled && width > 0.0 {
+                let fraction = ((f32::from(event.position().x) - left) / width).clamp(0.0, 1.0);
+                view.seek_audio(server_index, fraction, cx);
+            }
+        }))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |element_bounds, _, window, _| {
+                    paint_bounds.set((
+                        f32::from(element_bounds.left()),
+                        f32::from(element_bounds.size.width),
+                    ));
+                    paint_slider(element_bounds, fraction, track, fill_color, window);
+                },
+            )
+            .size_full(),
+        )
+}
+
+fn paint_slider(
+    bounds: Bounds<Pixels>,
+    fraction: f32,
+    track: Rgba,
+    fill_color: Rgba,
+    window: &mut Window,
+) {
+    let width = f32::from(bounds.size.width);
+    if width <= 0.0 {
+        return;
+    }
+    let y = f32::from(bounds.center().y);
+    let height = 4.0;
+    let track_bounds = Bounds::new(
+        point(px(f32::from(bounds.left())), px(y - height / 2.0)),
+        size(px(width), px(height)),
+    );
+    window.paint_quad(fill(track_bounds, track).corner_radii(px(height / 2.0)));
+
+    let filled = (width * fraction).max(0.0);
+    if filled > 0.0 {
+        let filled_bounds = Bounds::new(
+            point(px(f32::from(bounds.left())), px(y - height / 2.0)),
+            size(px(filled), px(height)),
+        );
+        window.paint_quad(fill(filled_bounds, fill_color).corner_radii(px(height / 2.0)));
+    }
+
+    let knob = 10.0;
+    let knob_x = f32::from(bounds.left()) + width * fraction - knob / 2.0;
+    let knob_bounds = Bounds::new(
+        point(px(knob_x), px(y - knob / 2.0)),
+        size(px(knob), px(knob)),
+    );
+    window.paint_quad(fill(knob_bounds, fill_color).corner_radii(px(knob / 2.0)));
+}
+
+fn download_badge(theme: &Theme) -> Div {
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(40.0))
+                .rounded_full()
+                .bg(with_alpha(gpui::black().into(), 0.6))
+                .text_size(px(18.0))
+                .text_color(theme.colors.text_primary.rgba())
+                .child("↓"),
+        )
+}
+
+fn download_button(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(32.0))
+        .rounded_full()
+        .bg(theme.colors.selected.rgba())
+        .text_size(px(16.0))
+        .text_color(theme.colors.text_primary.rgba())
+        .child("↓")
+}
+
+fn download_progress_overlay(theme: &Theme, progress: Option<f32>) -> Div {
+    let progress = progress.unwrap_or(0.0).clamp(0.0, 1.0);
+    let percent = (progress * 100.0).round() as u32;
+    let label = if progress > 0.0 {
+        format!("{percent}%")
+    } else {
+        "…".to_string()
+    };
+    let track = with_alpha(theme.colors.text_primary.rgba(), 0.28);
+    let fill_color = theme.colors.accent.rgba();
+    let text_color = theme.colors.text_primary.rgba();
+
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(with_alpha(gpui::black().into(), 0.45))
+        .child(
+            div()
+                .relative()
+                .size(px(40.0))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            paint_progress_ring(bounds, progress, track, fill_color, window);
+                        },
+                    )
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(text_color)
+                        .child(label),
+                ),
+        )
+}
+
+fn size_chip(theme: &Theme, label: String) -> Div {
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded(px(3.0))
+        .bg(with_alpha(gpui::black().into(), 0.6))
+        .text_size(px(10.0))
+        .text_color(theme.colors.text_primary.rgba())
+        .child(label)
+}
+
+fn input_area(
+    theme: &Theme,
+    draft: &str,
+    attachments: &[PendingAttachment],
+    server_index: Option<usize>,
+    can_send: bool,
+    error: Option<&str>,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let mut frame = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.colors.divider.rgba())
+        .bg(theme.colors.chat_list.rgba());
+
+    if !attachments.is_empty() {
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme.metrics.small_spacing))
+            .px(px(theme.metrics.spacing))
+            .pt(px(theme.metrics.small_spacing))
+            .overflow_hidden();
+
+        for (index, attachment) in attachments.iter().enumerate() {
+            chips = chips.child(attachment_chip(
+                theme,
+                index,
+                attachment,
+                server_index,
+                net,
+                cx,
+            ));
+        }
+
+        frame = frame.child(chips);
+    }
+
+    if let Some(error) = error {
+        frame = frame.child(
+            div()
+                .px(px(theme.metrics.spacing))
+                .pt(px(4.0))
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.danger.rgba())
+                .child(error.to_string()),
+        );
+    }
+
+    let field_text = if draft.is_empty() {
+        "Сообщение..."
+    } else {
+        draft
+    };
+    let field_color = if draft.is_empty() {
+        theme.colors.text_muted.rgba()
+    } else {
+        theme.colors.text_primary.rgba()
+    };
+
+    frame.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme.metrics.small_spacing))
+            .px(px(theme.metrics.spacing))
+            .py(px(theme.metrics.small_spacing))
+            .child(
+                div()
+                    .id("attach-file")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(theme.metrics.message_input_height))
+                    .px(px(theme.metrics.small_spacing + 2.0))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(theme.colors.input.rgba())
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.colors.hover.rgba()))
+                    .on_click(cx.listener(MainView::attach_message_file))
+                    .child("FILE"),
+            )
+            .child(
+                div()
+                    .id("message-input")
+                    .flex()
+                    .items_center()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .h(px(theme.metrics.message_input_height))
+                    .px(px(theme.metrics.small_spacing + 2.0))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(theme.colors.input.rgba())
+                    .text_size(px(theme.metrics.font_size))
+                    .text_color(field_color)
+                    .cursor_text()
+                    .on_click(cx.listener(MainView::focus_message_input))
+                    .child(div().truncate().child(field_text.to_string())),
+            )
+            .child(
+                div()
+                    .id("sticker-menu")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(theme.metrics.message_input_height))
+                    .px(px(theme.metrics.small_spacing + 2.0))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(theme.colors.input.rgba())
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.colors.hover.rgba()))
+                    .child("GIF"),
+            )
+            .child(
+                div()
+                    .id("send-message")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(theme.metrics.message_input_height))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(if can_send {
+                        theme.colors.accent.rgba()
+                    } else {
+                        theme.colors.input.rgba()
+                    })
+                    .text_size(px(theme.metrics.title_font_size))
+                    .text_color(if can_send {
+                        theme.colors.text_primary.rgba()
+                    } else {
+                        theme.colors.text_muted.rgba()
+                    })
+                    .cursor_pointer()
+                    .when(can_send, |this| {
+                        this.hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+                    })
+                    .on_click(cx.listener(MainView::send_message))
+                    .child("→"),
+            ),
+    )
+}
+
+fn attachment_chip(
+    theme: &Theme,
+    index: usize,
+    attachment: &PendingAttachment,
+    server_index: Option<usize>,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let uploaded = server_index.is_some_and(|server| net.is_uploaded(server, &attachment.sha256));
+    let failed = server_index
+        .and_then(|server| net.upload_error(server, &attachment.sha256))
+        .is_some();
+    let now = Instant::now();
+    let progress = attachment.upload.value(now);
+    let animating = attachment.upload.is_animating(now);
+
+    let mut tile = div()
+        .relative()
+        .size(px(ATTACHMENT_THUMBNAIL_SIZE))
+        .rounded(px(theme.metrics.corner_radius))
+        .overflow_hidden()
+        .bg(theme.colors.input.rgba());
+
+    tile = match &attachment.thumbnail {
+        AttachmentThumbnail::Image(image) => tile.child(
+            img(Arc::clone(image))
+                .object_fit(ObjectFit::Fill)
+                .size_full()
+                .rounded(px(theme.metrics.corner_radius)),
+        ),
+        AttachmentThumbnail::Extension(label) => tile
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(theme.metrics.small_font_size))
+            .text_color(theme.colors.text_secondary.rgba())
+            .child(div().max_w(px(56.0)).truncate().child(label.clone())),
+    };
+
+    if failed {
+        tile = tile.child(attachment_status_overlay(theme, "!", true));
+    } else if !uploaded {
+        tile = tile.child(upload_progress_overlay(theme, progress, animating));
+    }
+
+    if let Some(size) = attachment.attachment.size() {
+        tile = tile.child(
+            size_chip(theme, format_size(size))
+                .absolute()
+                .left(px(4.0))
+                .bottom(px(4.0)),
+        );
+    }
+
+    tile.child(
+        remove_attachment_button(index, cx)
+            .absolute()
+            .top(px(2.0))
+            .right(px(2.0))
+            .size(px(16.0))
+            .rounded_full()
+            .bg(with_alpha(gpui::black().into(), 0.55))
+            .text_size(px(10.0))
+            .text_color(theme.colors.text_primary.rgba())
+            .hover(|style| style.bg(theme.colors.danger.rgba())),
+    )
+}
+
+fn remove_attachment_button(index: usize, cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
+    div()
+        .id(("remove-attachment", index))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
+            view.remove_message_attachment(index, cx);
+        }))
+        .child("×")
+}
+
+fn attachment_status_overlay(theme: &Theme, glyph: &str, danger: bool) -> Div {
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(with_alpha(gpui::black().into(), 0.55))
+        .text_size(px(theme.metrics.title_font_size))
+        .text_color(if danger {
+            theme.colors.danger.rgba()
+        } else {
+            theme.colors.text_primary.rgba()
+        })
+        .child(glyph.to_string())
+}
+
+fn upload_progress_overlay(theme: &Theme, progress: f32, animating: bool) -> Div {
+    let progress = progress.clamp(0.0, 1.0);
+    let percent = (progress * 100.0).round() as u32;
+    let track = with_alpha(theme.colors.text_primary.rgba(), 0.28);
+    let fill = theme.colors.accent.rgba();
+    let text_color = theme.colors.text_primary.rgba();
+
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(with_alpha(gpui::black().into(), 0.45))
+        .child(
+            div()
+                .relative()
+                .size(px(40.0))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            paint_progress_ring(bounds, progress, track, fill, window);
+                            if animating {
+                                window.request_animation_frame();
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(text_color)
+                        .child(format!("{percent}%")),
+                ),
+        )
+}
+
+fn paint_progress_ring(
+    bounds: Bounds<Pixels>,
+    progress: f32,
+    track: Rgba,
+    fill: Rgba,
+    window: &mut Window,
+) {
+    let diameter = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    let thickness = 3.0;
+    let radius = (diameter - thickness) / 2.0 - 1.0;
+    if radius <= 0.0 {
+        return;
+    }
+
+    let center = bounds.center();
+    let center_x = f32::from(center.x);
+    let center_y = f32::from(center.y);
+    let radii = point(px(radius), px(radius));
+    let top = point(px(center_x), px(center_y - radius));
+    let bottom = point(px(center_x), px(center_y + radius));
+
+    let mut track_builder = PathBuilder::stroke(px(thickness));
+    track_builder.move_to(top);
+    track_builder.arc_to(radii, px(0.0), false, true, bottom);
+    track_builder.arc_to(radii, px(0.0), false, true, top);
+    if let Ok(path) = track_builder.build() {
+        window.paint_path(path, track);
+    }
+
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.001 {
+        return;
+    }
+
+    let start = -std::f32::consts::FRAC_PI_2;
+    let start_point = point(
+        px(center_x + radius * start.cos()),
+        px(center_y + radius * start.sin()),
+    );
+    let mut builder = PathBuilder::stroke(px(thickness));
+    builder.move_to(start_point);
+
+    if progress >= 0.999 {
+        // A 360° SVG arc is degenerate; two half circles draw the full ring.
+        builder.arc_to(radii, px(0.0), false, true, bottom);
+        builder.arc_to(radii, px(0.0), false, true, top);
+    } else {
+        let sweep = progress * std::f32::consts::TAU;
+        let end = start + sweep;
+        let end_point = point(
+            px(center_x + radius * end.cos()),
+            px(center_y + radius * end.sin()),
+        );
+        builder.arc_to(
+            radii,
+            px(0.0),
+            sweep > std::f32::consts::PI,
+            true,
+            end_point,
+        );
+    }
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, fill);
+    }
+}
+
+fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
+    color.a = alpha;
+    color
+}
+
+fn attachment_id(sha256: &str) -> u64 {
+    u64::from_str_radix(sha256.get(..16).unwrap_or(sha256), 16).unwrap_or(0)
+}
+
+fn format_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    const MB: u64 = KB * 1024;
+    const GB: u64 = MB * 1024;
+
+    if bytes >= GB {
+        format!("{:.1} ГБ", bytes as f64 / GB as f64)
+    } else if bytes >= MB {
+        format!("{:.1} МБ", bytes as f64 / MB as f64)
+    } else if bytes >= KB {
+        format!("{:.1} КБ", bytes as f64 / KB as f64)
+    } else {
+        format!("{bytes} Б")
+    }
+}
+
+fn members_label(count: usize) -> String {
+    let word = match (count % 10, count % 100) {
+        (1, n) if n != 11 => "участник",
+        (2..=4, n) if !(12..=14).contains(&n) => "участника",
+        _ => "участников",
+    };
+    format!("{count} {word}")
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let digest = sha2::Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Builds a 32×32 RGBA preview and the original dimensions.
+fn photo_attachment(decoded: &image::DynamicImage, sha256: &str) -> Attachments {
+    let (width, height) = (decoded.width(), decoded.height());
+
+    let thumbnail = decoded.thumbnail(32, 32).to_rgba8();
+    let mut preview = [0u8; 4096];
+    for (index, pixel) in thumbnail.pixels().enumerate().take(32 * 32) {
+        let offset = index * 4;
+        preview[offset..offset + 4].copy_from_slice(&pixel.0);
+    }
+
+    Attachments::Photo {
+        photo_sha256: sha256.to_string(),
+        width: width.min(u16::MAX as u32) as u16,
+        height: height.min(u16::MAX as u32) as u16,
+        preview,
+        preview_width: thumbnail.width() as u16,
+        preview_height: thumbnail.height() as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn member_label_uses_russian_plurals() {
+        assert_eq!(members_label(1), "1 участник");
+        assert_eq!(members_label(2), "2 участника");
+        assert_eq!(members_label(5), "5 участников");
+        assert_eq!(members_label(11), "11 участников");
+        assert_eq!(members_label(21), "21 участник");
+    }
+
+    #[test]
+    fn image_files_become_photo_attachments_with_a_preview() {
+        let path =
+            std::env::temp_dir().join(format!("tamuco-attachment-{}.png", uuid::Uuid::new_v4()));
+        image::RgbaImage::from_pixel(64, 32, image::Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .unwrap();
+
+        let attachment = pending_attachment(&path).expect("image should be attached");
+        let file_size = std::fs::metadata(&path).unwrap().len();
+        match attachment.attachment {
+            Attachments::PhotoFile {
+                width,
+                height,
+                preview,
+                name,
+                size,
+                ..
+            } => {
+                assert_eq!((width, height), (64, 32));
+                assert!(name.ends_with(".png"));
+                assert_eq!(size, file_size);
+                assert!(!preview.is_empty());
+                assert!(preview.len() <= 4096);
+            }
+            other => panic!("unexpected attachment: {other:?}"),
+        }
+        assert!(matches!(
+            attachment.thumbnail,
+            AttachmentThumbnail::Image(_)
+        ));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn other_files_become_generic_file_attachments() {
+        let path =
+            std::env::temp_dir().join(format!("tamuco-attachment-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&path, b"not an image").unwrap();
+
+        let attachment = pending_attachment(&path).expect("file should be attached");
+        match attachment.attachment {
+            Attachments::File { name, size, .. } => {
+                assert!(name.ends_with(".bin"));
+                assert_eq!(size, 12);
+            }
+            other => panic!("unexpected attachment: {other:?}"),
+        }
+        assert!(matches!(
+            attachment.thumbnail,
+            AttachmentThumbnail::Extension(label) if label == ".BIN"
+        ));
+
+        let _ = std::fs::remove_file(path);
+    }
+}
