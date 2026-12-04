@@ -125,34 +125,73 @@ fn panel(
         );
 
     let server_button = {
-        let mut button = div()
-            .id("active-server-settings")
+        // The name plate: switch server (mobile) or open server settings
+        // (desktop). Enlarged on touch-first layouts.
+        let mut name_part = div()
+            .id("active-server-name")
             .flex()
             .items_center()
             .gap(px(6.0))
             .max_w(px((width * 0.45).max(100.0)))
-            .px(px(theme.metrics.small_spacing + 2.0))
-            .py(px(3.0))
-            .rounded(px(4.0))
-            .bg(if menu_open {
-                theme.colors.selected.rgba()
+            .px(px(theme.metrics.small_spacing + 4.0))
+            .py(px(if !desktop { 8.0 } else { 3.0 }))
+            .text_size(px(if !desktop {
+                theme.metrics.font_size
             } else {
-                theme.colors.input.rgba()
-            })
-            .text_size(px(theme.metrics.small_font_size))
+                theme.metrics.small_font_size
+            }))
             .text_color(theme.colors.text_secondary.rgba())
             .hover(|style| style.bg(theme.colors.hover.rgba()))
             .child(div().truncate().child(active_name));
         if desktop {
             if let Some(index) = server_index {
-                button = button.on_click(cx.listener(
+                name_part = name_part.on_click(cx.listener(
                     move |view, _: &gpui::ClickEvent, window: &mut gpui::Window, cx| {
                         view.open_server_edit(index, window, cx);
                     },
                 ));
             }
         } else {
-            button = button.on_click(cx.listener(MainView::toggle_server_menu));
+            name_part = name_part.on_click(cx.listener(MainView::toggle_server_menu));
+        }
+
+        // One plate, two buttons: the name opens the server menu, the "+"
+        // adds a server (the mobile chat list has no server rail to hold a
+        // dedicated add button). A dark divider separates the halves.
+        let mut button = div()
+            .id("active-server-settings")
+            .flex()
+            .items_center()
+            .rounded(px(4.0))
+            .bg(if menu_open {
+                theme.colors.selected.rgba()
+            } else {
+                theme.colors.input.rgba()
+            })
+            .overflow_hidden()
+            .child(name_part);
+        if !desktop {
+            button = button
+                .child(
+                    div()
+                        .self_stretch()
+                        .w(px(1.0))
+                        .bg(theme.colors.divider.rgba()),
+                )
+                .child(
+                    div()
+                        .id("add-server-mobile")
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .px(px(theme.metrics.spacing))
+                        .py(px(8.0))
+                        .text_size(px(theme.metrics.title_font_size))
+                        .text_color(theme.colors.text_secondary.rgba())
+                        .hover(|style| style.bg(theme.colors.hover.rgba()))
+                        .on_click(cx.listener(MainView::open_server_dialog))
+                        .child("+"),
+                );
         }
         button
     };
