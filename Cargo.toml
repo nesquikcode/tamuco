@@ -70,3 +70,9 @@ desktop = ["dep:gpui", "dep:gpui-windows", "dep:image", "gpui/font-kit", "gpui/w
 mobile = ["dep:gpui", "dep:image", "dep:gpui-mobile", "dep:android-activity", "dep:android_logger", "dep:log", "dep:jni", "gpui-mobile/path_provider"]
 client = ["dep:sha2"]
 server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]
+
+# Vendored copy of gpui-pre-wgpu 0.3.12 with a configurable path rasterization
+# path (no full-window MSAA intermediate on Android). See
+# `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` for the exact diff.
+[patch.crates-io]
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
