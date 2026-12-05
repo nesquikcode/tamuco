@@ -1,4 +1,7 @@
-use gpui::{App, ClickEvent, Context, IntoElement, Window, div, prelude::*, px};
+use gpui::{
+    App, ClickEvent, Context, IntoElement, PathBuilder, Rgba, Window, canvas, div, point,
+    prelude::*, px,
+};
 
 use crate::client::config::{ClientConfig, ServerConfig};
 use crate::client::frames::main::MainView;
@@ -248,7 +251,7 @@ fn server_menu_row(
                         view.open_server_edit(index, window, cx);
                     });
                 })
-                .child("✎"),
+                .child(pencil_icon(theme.colors.text_muted.rgba(), 14.0)),
         )
 }
 
@@ -336,4 +339,34 @@ fn server_badge(
                 .border_2()
                 .border_color(dot_border),
         )
+}
+
+/// Hand-drawn pencil for the mobile server edit action. Android's system font
+/// does not include the Unicode pencil glyph, which rendered as tofu.
+fn pencil_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
+            let thickness = px((size * 0.16).max(1.4));
+
+            let mut pencil = PathBuilder::stroke(thickness);
+            pencil.move_to(point(px(left + width * 0.20), px(top + height * 0.80)));
+            pencil.line_to(point(px(left + width * 0.76), px(top + height * 0.24)));
+            if let Ok(path) = pencil.build() {
+                window.paint_path(path, color);
+            }
+
+            let mut underline = PathBuilder::stroke(thickness);
+            underline.move_to(point(px(left + width * 0.22), px(top + height * 0.90)));
+            underline.line_to(point(px(left + width * 0.78), px(top + height * 0.90)));
+            if let Ok(path) = underline.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
 }

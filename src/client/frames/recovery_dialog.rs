@@ -6,7 +6,9 @@
 
 use gpui::{Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
 
-use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
 use crate::client::layout::Layout;
 use crate::client::net::RegistrationRequest;
 use crate::client::theme::Theme;
@@ -112,6 +114,7 @@ pub fn overlay(
                     .focused(focused)
                     .editing(cursor)
                     .on_activate(field_activate(cx, EditTarget::Recovery))
+                    .on_drag(field_drag(cx, EditTarget::Recovery))
                     .on_context(field_context(cx, EditTarget::Recovery)),
                 )
                 .when_some(error.map(str::to_string), |this, error| {

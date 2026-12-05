@@ -13,7 +13,9 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::TextCursor;
@@ -130,6 +132,7 @@ pub fn overlay(
                 .focused(name_focused)
                 .editing(draft.edit)
                 .on_activate(field_activate(cx, EditTarget::Chat(ChatField::Name)))
+                .on_drag(field_drag(cx, EditTarget::Chat(ChatField::Name)))
                 .on_context(field_context(cx, EditTarget::Chat(ChatField::Name))),
         )
         .child(label("Description", theme))
@@ -143,6 +146,7 @@ pub fn overlay(
             .focused(description_focused)
             .editing(draft.edit)
             .on_activate(field_activate(cx, EditTarget::Chat(ChatField::Description)))
+            .on_drag(field_drag(cx, EditTarget::Chat(ChatField::Description)))
             .on_context(field_context(cx, EditTarget::Chat(ChatField::Description))),
         )
         .child(label("Avatar", theme))
@@ -202,6 +206,7 @@ pub fn overlay(
                     .editing(draft.edit)
                     .grow()
                     .on_activate(field_activate(cx, EditTarget::Chat(ChatField::Members)))
+                    .on_drag(field_drag(cx, EditTarget::Chat(ChatField::Members)))
                     .on_context(field_context(cx, EditTarget::Chat(ChatField::Members))),
                 )
                 .child(

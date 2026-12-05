@@ -807,10 +807,11 @@ impl MainView {
                 self.submit_message(window, cx);
                 return;
             }
-            // The soft keyboard's "done" action is delivered as Escape; treat
-            // it like Enter so the IME can submit without a dedicated key.
+            // The soft keyboard's action key is delivered as Escape. Sending
+            // on Android happens only through the button, so this just closes
+            // the keyboard.
             "escape" if cfg!(target_os = "android") => {
-                self.submit_message(window, cx);
+                crate::client::keyboard::hide_keyboard();
                 return;
             }
             "space" => self.push_message_char(' '),
@@ -1638,7 +1639,7 @@ impl MainView {
                 &mut self.message_draft,
                 &mut self.message_cursor,
                 TextLimit::bytes(crate::protocol::MAX_CHATMESSAGE_SIZE),
-                text_edit::any_char,
+                text_edit::multiline_char,
             ),
         };
         cursor.clamp(text);
@@ -1701,6 +1702,30 @@ impl MainView {
         self.focus_field(target);
         self.set_target_cursor(target, index);
         self.focus_text_input(window, cx);
+    }
+
+    /// Pointer moved while the left button is held inside the focused field:
+    /// keep the click anchor and move the caret, which grows the selection.
+    fn field_dragged(
+        &mut self,
+        target: EditTarget,
+        index: usize,
+        _event: &gpui::MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.edit_target != Some(target) {
+            return;
+        }
+        let Some((text, cursor, _, _)) = self.edit_field(target) else {
+            return;
+        };
+        let len = text.chars().count();
+        let next = index.min(len);
+        if cursor.cursor != next {
+            cursor.cursor = next;
+            cx.notify();
+        }
     }
 
     /// Right click inside a field: keep a selection if there is one, otherwise
@@ -1841,7 +1866,21 @@ impl MainView {
                         text_edit::delete_forward(text, cursor)
                     });
                 }
-                "enter" | "return" | "tab" | "escape" => changed = false,
+                "enter" | "return" => {
+                    // The message input is multi-line: Shift+Enter on desktop
+                    // and Enter from the Android IME insert a line break.
+                    // Sending on Android happens only through the button.
+                    let newline = target == EditTarget::Message
+                        && (cfg!(target_os = "android") || keystroke.modifiers.shift);
+                    if newline {
+                        let _ = self.with_edit(target, |text, cursor, limit, accept| {
+                            text_edit::insert(text, cursor, "\n", accept, limit)
+                        });
+                    } else {
+                        changed = false;
+                    }
+                }
+                "tab" | "escape" => changed = false,
                 _ => {
                     let input = if key == "space" {
                         " "
@@ -2741,6 +2780,20 @@ pub(crate) fn field_context(
     move |index, event, window, cx| {
         let _ = view.update(cx, |view, cx| {
             view.field_context(target, index, event, window, cx);
+        });
+    }
+}
+
+/// Builds the drag handler stored by a [`TextField`]; it extends the selection
+/// from the click anchor while the left button is held.
+pub(crate) fn field_drag(
+    cx: &mut Context<MainView>,
+    target: EditTarget,
+) -> impl Fn(usize, &gpui::MouseMoveEvent, &mut Window, &mut gpui::App) + 'static {
+    let view = cx.entity();
+    move |index, event, window, cx| {
+        let _ = view.update(cx, |view, cx| {
+            view.field_dragged(target, index, event, window, cx);
         });
     }
 }

@@ -95,6 +95,11 @@ pub fn any_char(ch: char) -> bool {
     !ch.is_control()
 }
 
+/// Message text: printable characters plus manual line breaks.
+pub fn multiline_char(ch: char) -> bool {
+    ch == '\n' || !ch.is_control()
+}
+
 /// Hostnames, IPv4/IPv6 literals and ports.
 pub fn address_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '.' | ':' | '-' | '_' | '[' | ']')
@@ -146,7 +151,7 @@ pub fn insert(
 ) {
     delete_selection(text, cursor);
     for ch in input.chars() {
-        if ch.is_control() || !accept(ch) || !limit.allows(text, ch) {
+        if !accept(ch) || !limit.allows(text, ch) {
             continue;
         }
         let at = byte_index(text, cursor.cursor);
@@ -310,6 +315,33 @@ mod tests {
             TextLimit::chars(2),
         );
         assert_eq!(text, "a:");
+        assert_eq!(cursor, cursor_at(2));
+    }
+
+    #[test]
+    fn multiline_accepts_newlines_but_plain_text_does_not() {
+        let mut text = String::new();
+        let mut cursor = TextCursor::default();
+        insert(
+            &mut text,
+            &mut cursor,
+            "a\nb",
+            multiline_char,
+            TextLimit::default(),
+        );
+        assert_eq!(text, "a\nb");
+        assert_eq!(cursor, cursor_at(3));
+
+        let mut text = String::new();
+        let mut cursor = TextCursor::default();
+        insert(
+            &mut text,
+            &mut cursor,
+            "a\nb",
+            any_char,
+            TextLimit::default(),
+        );
+        assert_eq!(text, "ab");
         assert_eq!(cursor, cursor_at(2));
     }
 

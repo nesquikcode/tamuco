@@ -1,24 +1,32 @@
-//! Reusable single-line text field.
+//! Reusable text field.
 //!
 //! The field owns only presentation. It reports the character index under the
-//! pointer through `on_activate` (left click) and `on_context` (right click),
-//! while the owning view stores the editable [`TextCursor`] and applies the
-//! editing commands. Taps never toggle the IME: a field that is already
-//! focused must not close the keyboard when it is tapped again.
+//! pointer through `on_activate` (left click), `on_drag` (selection drag) and
+//! `on_context` (right click), while the owning view stores the editable
+//! [`TextCursor`] and applies the editing commands. Taps never toggle the IME:
+//! a field that is already focused must not close the keyboard when it is
+//! tapped again.
+//!
+//! Multi-line fields split the value on `\n` and render one row per line, so
+//! manual line breaks (Shift+Enter on desktop, IME Enter on Android) stay
+//! visible and selectable.
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, App, Bounds, ElementId, IntoElement, MouseButton, MouseDownEvent,
-    Pixels, RenderOnce, SharedString, Window, canvas, div, prelude::*, px,
+    MouseMoveEvent, Pixels, Point, RenderOnce, Rgba, SharedString, Window, canvas, div, prelude::*,
+    px,
 };
 
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::TextCursor;
 
 type FieldHandler = Box<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static>;
+type DragHandler = Box<dyn Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static>;
 
 /// Content kinds a field accepts. Used by the view when routing a paste and by
 /// the widget to pick the pointer cursor.
@@ -48,7 +56,7 @@ impl Default for ContentTypes {
 #[derive(IntoElement)]
 pub struct TextField {
     id: ElementId,
-    caret_id: ElementId,
+    caret_prefix: SharedString,
     theme: Theme,
     value: SharedString,
     placeholder: SharedString,
@@ -57,11 +65,14 @@ pub struct TextField {
     editing: Option<TextCursor>,
     content_types: ContentTypes,
     height: f32,
+    max_height: Option<f32>,
     font_size: f32,
     padding: f32,
     radius: f32,
     grow: bool,
+    multiline: bool,
     on_activate: Option<FieldHandler>,
+    on_drag: Option<DragHandler>,
     on_context: Option<FieldHandler>,
 }
 
@@ -75,7 +86,7 @@ impl TextField {
     ) -> Self {
         Self {
             id: ElementId::Name(id.into()),
-            caret_id: ElementId::Name(format!("{id}-caret").into()),
+            caret_prefix: format!("{id}-caret").into(),
             theme: theme.clone(),
             value: value.into(),
             placeholder: placeholder.into(),
@@ -84,11 +95,14 @@ impl TextField {
             editing: None,
             content_types: ContentTypes::default(),
             height: 36.0,
+            max_height: None,
             font_size: theme.metrics.font_size,
             padding: theme.metrics.spacing,
             radius: 6.0,
             grow: false,
+            multiline: false,
             on_activate: None,
+            on_drag: None,
             on_context: None,
         }
     }
@@ -117,8 +131,16 @@ impl TextField {
         self
     }
 
+    /// Fixed height of a single-line field; minimum height when multi-line.
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    /// Caps the growing height of a multi-line field (content is clipped when
+    /// it is exceeded).
+    pub fn max_height(mut self, max_height: f32) -> Self {
+        self.max_height = Some(max_height);
         self
     }
 
@@ -143,12 +165,28 @@ impl TextField {
         self
     }
 
+    /// Allows several visual lines; `\n` starts a new one.
+    pub fn multiline(mut self) -> Self {
+        self.multiline = true;
+        self
+    }
+
     /// Called on a left mouse-down with the character index under the pointer.
     pub fn on_activate<F>(mut self, handler: F) -> Self
     where
         F: Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
     {
         self.on_activate = Some(Box::new(handler));
+        self
+    }
+
+    /// Called while the left button is held and the pointer moves over the
+    /// field. The view extends the selection from the click anchor.
+    pub fn on_drag<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static,
+    {
+        self.on_drag = Some(Box::new(handler));
         self
     }
 
@@ -166,7 +204,7 @@ impl RenderOnce for TextField {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let Self {
             id,
-            caret_id,
+            caret_prefix,
             theme,
             value,
             placeholder,
@@ -175,11 +213,14 @@ impl RenderOnce for TextField {
             editing,
             content_types,
             height,
+            max_height,
             font_size,
             padding,
             radius,
             grow,
+            multiline,
             on_activate,
+            on_drag,
             on_context,
         } = self;
 
@@ -191,12 +232,11 @@ impl RenderOnce for TextField {
             theme.colors.text_primary.rgba()
         };
         let selection_color = theme.colors.selected.rgba();
+        let line_height = font_size + 4.0;
 
         let mut field = div()
             .id(id)
             .flex()
-            .items_center()
-            .h(px(height))
             .px(px(padding))
             .rounded(px(radius))
             .bg(theme.colors.input.rgba())
@@ -216,21 +256,34 @@ impl RenderOnce for TextField {
                 field.cursor_pointer()
             });
 
+        if multiline {
+            field = field.items_start().flex_col().min_h(px(height)).py(px(2.0));
+            if let Some(max_height) = max_height {
+                field = field.max_h(px(max_height));
+            }
+        } else {
+            field = field.items_center().h(px(height));
+        }
+
         if grow {
             field = field.flex_1().min_w(px(0.0));
         }
 
-        let mut row = div()
+        let mut area = div()
             .relative()
             .flex()
-            .items_center()
+            .flex_1()
             .min_w(px(0.0))
-            .overflow_hidden()
-            .whitespace_nowrap();
+            .overflow_hidden();
+        if multiline {
+            area = area.flex_col();
+        } else {
+            area = area.items_center();
+        }
 
         let text_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::new(Cell::new(Bounds::default()));
         let paint_bounds = text_bounds.clone();
-        row = row.child(
+        area = area.child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, _, _| paint_bounds.set(bounds),
@@ -242,62 +295,114 @@ impl RenderOnce for TextField {
         );
 
         if empty {
+            let mut row = div()
+                .flex()
+                .items_center()
+                .flex_shrink_0()
+                .h(px(line_height))
+                .min_w(px(0.0))
+                .whitespace_nowrap();
             if focused {
-                row = row.child(caret(&theme, font_size, caret_id));
+                row = row.child(caret(&theme, font_size, caret_id(&caret_prefix, 0)));
             }
             row = row.child(div().min_w(px(0.0)).whitespace_nowrap().child(placeholder));
+            area = area.child(row);
         } else {
             let mut cursor = editing.unwrap_or_else(|| TextCursor::at_end(&value));
             cursor.clamp(&value);
-            let chars: Vec<char> = value.chars().collect();
             let range = cursor.range();
-            let before: String = chars[..range.start].iter().collect();
-            let selected: String = chars[range.start..range.end].iter().collect();
-            let after: String = chars[range.end..].iter().collect();
+            let chars: Vec<char> = value.chars().collect();
 
-            if !before.is_empty() {
-                row = row.child(plain_segment(masked, &before, text_color));
-            }
-            if focused && cursor.cursor == range.start {
-                row = row.child(caret(&theme, font_size, caret_id.clone()));
-            }
-            if !selected.is_empty() {
-                row = row.child(
-                    plain_segment(masked, &selected, text_color)
-                        .rounded(px(2.0))
-                        .bg(selection_color),
-                );
-            }
-            if focused && range.end > range.start && cursor.cursor == range.end {
-                row = row.child(caret(&theme, font_size, caret_id));
-            }
-            if !after.is_empty() {
-                row = row.child(plain_segment(masked, &after, text_color));
+            if multiline {
+                for (line_ix, line) in line_ranges(&chars).into_iter().enumerate() {
+                    let caret_at = (focused && cursor.cursor >= line.0 && cursor.cursor <= line.1)
+                        .then_some(cursor.cursor);
+                    area = area.child(text_line(
+                        &theme,
+                        font_size,
+                        caret_id(&caret_prefix, line_ix),
+                        masked,
+                        text_color,
+                        selection_color,
+                        &chars,
+                        line,
+                        range.clone(),
+                        caret_at,
+                    ));
+                }
+            } else {
+                let caret_at = focused.then_some(cursor.cursor);
+                area = area.child(text_line(
+                    &theme,
+                    font_size,
+                    caret_id(&caret_prefix, 0),
+                    masked,
+                    text_color,
+                    selection_color,
+                    &chars,
+                    (0, chars.len()),
+                    range,
+                    caret_at,
+                ));
             }
         }
 
-        field = field.child(row);
+        field = field.child(area);
 
         if let Some(on_activate) = on_activate {
             let value = value.clone();
-            let masked = masked;
             let bounds = text_bounds.clone();
             field = field.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 // Keep the dialog backdrop or chat pane from treating this as a
                 // tap outside the field.
                 cx.stop_propagation();
-                let index = cursor_index(window, &value, masked, font_size, bounds.get(), event);
+                let index = cursor_index(
+                    window,
+                    &value,
+                    masked,
+                    font_size,
+                    multiline,
+                    bounds.get(),
+                    event.position,
+                );
                 on_activate(index, event, window, cx);
+            });
+        }
+
+        if let Some(on_drag) = on_drag {
+            let value = value.clone();
+            let bounds = text_bounds.clone();
+            field = field.on_mouse_move(move |event, window, cx| {
+                if !event.dragging() {
+                    return;
+                }
+                let index = cursor_index(
+                    window,
+                    &value,
+                    masked,
+                    font_size,
+                    multiline,
+                    bounds.get(),
+                    event.position,
+                );
+                on_drag(index, event, window, cx);
             });
         }
 
         if let Some(on_context) = on_context {
             let value = value.clone();
-            let masked = masked;
             let bounds = text_bounds;
             field = field.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                let index = cursor_index(window, &value, masked, font_size, bounds.get(), event);
+                let index = cursor_index(
+                    window,
+                    &value,
+                    masked,
+                    font_size,
+                    multiline,
+                    bounds.get(),
+                    event.position,
+                );
                 on_context(index, event, window, cx);
             });
         }
@@ -306,52 +411,133 @@ impl RenderOnce for TextField {
     }
 }
 
-fn plain_segment(masked: bool, text: &str, color: gpui::Rgba) -> gpui::Div {
+/// The value sliced into `(start, end)` character ranges, excluding the `\n`
+/// separators. A trailing newline produces a final empty line.
+fn line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut lines = Vec::new();
+    let mut start = 0;
+    for (index, ch) in chars.iter().enumerate() {
+        if *ch == '\n' {
+            lines.push((start, index));
+            start = index + 1;
+        }
+    }
+    lines.push((start, chars.len()));
+    lines
+}
+
+/// Renders one visual line with its share of the selection and the caret.
+#[allow(clippy::too_many_arguments)]
+fn text_line(
+    theme: &Theme,
+    font_size: f32,
+    caret_id: ElementId,
+    masked: bool,
+    text_color: Rgba,
+    selection_color: Rgba,
+    chars: &[char],
+    line: (usize, usize),
+    range: Range<usize>,
+    caret_at: Option<usize>,
+) -> gpui::Div {
+    let (start, end) = line;
+    let sel_start = range.start.clamp(start, end);
+    let sel_end = range.end.clamp(start, end);
+
+    let mut row = div()
+        .flex()
+        .items_center()
+        .flex_shrink_0()
+        .h(px(font_size + 4.0))
+        .min_w(px(0.0))
+        .whitespace_nowrap();
+
+    if sel_start > start {
+        row = row.child(plain_segment(masked, &chars[start..sel_start], text_color));
+    }
+    if caret_at == Some(sel_start) {
+        row = row.child(caret(theme, font_size, caret_id.clone()));
+    }
+    if sel_end > sel_start {
+        row = row.child(
+            plain_segment(masked, &chars[sel_start..sel_end], text_color)
+                .rounded(px(2.0))
+                .bg(selection_color),
+        );
+    }
+    if sel_end > sel_start && caret_at == Some(sel_end) {
+        row = row.child(caret(theme, font_size, caret_id));
+    }
+    if end > sel_end {
+        row = row.child(plain_segment(masked, &chars[sel_end..end], text_color));
+    }
+
+    row
+}
+
+fn plain_segment(masked: bool, text: &[char], color: Rgba) -> gpui::Div {
     let shown: SharedString = if masked {
-        "*".repeat(text.chars().count()).into()
+        "*".repeat(text.len()).into()
     } else {
-        text.to_string().into()
+        text.iter().collect::<String>().into()
     };
     div().whitespace_nowrap().text_color(color).child(shown)
 }
 
-/// Approximates the character index under `event` using the measured advance
+fn caret_id(prefix: &SharedString, line: usize) -> ElementId {
+    ElementId::Name(format!("{prefix}-{line}").into())
+}
+
+/// Approximates the character index under `position` using the measured advance
 /// of each glyph. Always returns an index inside the value.
 fn cursor_index(
     window: &mut Window,
     value: &str,
     masked: bool,
     font_size: f32,
+    multiline: bool,
     bounds: Bounds<Pixels>,
-    event: &MouseDownEvent,
+    position: Point<Pixels>,
 ) -> usize {
     let chars: Vec<char> = value.chars().collect();
     if chars.is_empty() || bounds.size.width <= px(0.0) {
         return 0;
     }
+
+    let (start, end) = if multiline {
+        let lines = line_ranges(&chars);
+        let line_height = font_size + 4.0;
+        let y = (f32::from(position.y) - f32::from(bounds.top())).max(0.0);
+        let line_ix = ((y / line_height).floor() as usize).min(lines.len() - 1);
+        lines[line_ix]
+    } else {
+        (0, chars.len())
+    };
+
+    let pointer = f32::from(position.x) - f32::from(bounds.left());
+    if pointer <= 0.0 {
+        return start;
+    }
+
     let style = window.text_style();
     let font_id = window.text_system().resolve_font(&style.font());
     let system = window.text_system();
-    let pointer = f32::from(event.position.x) - f32::from(bounds.left());
-    if pointer <= 0.0 {
-        return 0;
-    }
     let mut width = 0.0;
-    for (index, ch) in chars.iter().enumerate() {
+    for (index, ch) in chars[start..end].iter().enumerate() {
         let shown = if masked { '*' } else { *ch };
         let advance = system
             .advance(font_id, px(font_size), shown)
             .map(|size| f32::from(size.width))
             .unwrap_or(font_size * 0.6);
         if pointer < width + advance / 2.0 {
-            return index;
+            return start + index;
         }
         width += advance;
         if pointer < width {
-            return index + 1;
+            return start + index + 1;
         }
     }
-    chars.len()
+    end
 }
 
 fn caret(theme: &Theme, font_size: f32, id: ElementId) -> impl IntoElement {

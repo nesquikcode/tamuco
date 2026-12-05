@@ -17,7 +17,9 @@ use crate::client::audio;
 use crate::client::avatar;
 use crate::client::display;
 use crate::client::frames::chatlist;
-use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
@@ -1555,10 +1557,13 @@ fn input_area(
                     .editing(cursor)
                     .content_types(EditTarget::Message.content_types())
                     .grow()
+                    .multiline()
                     .height(theme.metrics.message_input_height)
+                    .max_height(theme.metrics.message_input_height * 4.5)
                     .padding(theme.metrics.small_spacing + 2.0)
                     .radius(theme.metrics.corner_radius)
                     .on_activate(field_activate(cx, EditTarget::Message))
+                    .on_drag(field_drag(cx, EditTarget::Message))
                     .on_context(field_context(cx, EditTarget::Message)),
             )
             .child(

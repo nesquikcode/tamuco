@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use gpui::{Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
 
 use crate::client::config::ProfileConfig;
-use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::TextCursor;
@@ -91,6 +93,7 @@ pub fn overlay(
             .focused(draft.focused)
             .editing(draft.edit)
             .on_activate(field_activate(cx, EditTarget::Account))
+            .on_drag(field_drag(cx, EditTarget::Account))
             .on_context(field_context(cx, EditTarget::Account)),
         )
         .child(label("Avatar", theme))

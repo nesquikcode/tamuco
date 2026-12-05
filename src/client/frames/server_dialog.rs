@@ -12,7 +12,9 @@ use gpui::{
 };
 
 use crate::client::config::{ClientConfig, ProfileConfig, ServerConfig};
-use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::TextCursor;
@@ -278,6 +280,7 @@ pub fn overlay(
                 .focused(name_focused)
                 .editing(draft.edit)
                 .on_activate(field_activate(cx, EditTarget::Server(DialogField::Name)))
+                .on_drag(field_drag(cx, EditTarget::Server(DialogField::Name)))
                 .on_context(field_context(cx, EditTarget::Server(DialogField::Name))),
         )
         .child(label("Address", theme))
@@ -291,6 +294,7 @@ pub fn overlay(
             .focused(host_focused)
             .editing(draft.edit)
             .on_activate(field_activate(cx, EditTarget::Server(DialogField::Address)))
+            .on_drag(field_drag(cx, EditTarget::Server(DialogField::Address)))
             .on_context(field_context(cx, EditTarget::Server(DialogField::Address))),
         )
         .child(label("Username", theme))
@@ -302,6 +306,7 @@ pub fn overlay(
                     cx,
                     EditTarget::Server(DialogField::Username),
                 ))
+                .on_drag(field_drag(cx, EditTarget::Server(DialogField::Username)))
                 .on_context(field_context(cx, EditTarget::Server(DialogField::Username))),
         )
         .child(
@@ -362,6 +367,10 @@ pub fn overlay(
                     .focused(profile_nickname_focused)
                     .editing(draft.edit)
                     .on_activate(field_activate(
+                        cx,
+                        EditTarget::Server(DialogField::ProfileNickname),
+                    ))
+                    .on_drag(field_drag(
                         cx,
                         EditTarget::Server(DialogField::ProfileNickname),
                     ))
