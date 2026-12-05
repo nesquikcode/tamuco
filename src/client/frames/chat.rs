@@ -546,7 +546,11 @@ fn pending_row(
             .flex()
             .items_center()
             .gap(px(6.0))
-            .child(pending_spinner(theme, 12.0))
+            .child(pending_spinner(
+                theme,
+                12.0,
+                format!("pending-spinner-{}", message.client_msg_id),
+            ))
             .child(
                 div()
                     .text_size(px(theme.metrics.small_font_size))
@@ -571,9 +575,15 @@ fn pending_row(
 }
 
 /// Small rotating arc shown while a message waits for the server echo.
-fn pending_spinner(theme: &Theme, size: f32) -> impl IntoElement {
+///
+/// The rotation is driven by an animation with an fps cap rather than by
+/// `request_animation_frame` on every paint: an unconfirmed message can stay in
+/// the outbox for as long as the server is unreachable, and an uncapped
+/// spinner would then repaint the whole view at the display refresh rate
+/// forever.
+fn pending_spinner(theme: &Theme, size: f32, id: String) -> impl IntoElement {
     let track = theme.colors.text_secondary.rgba();
-    canvas(
+    let spinner = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let phase = std::time::SystemTime::now()
@@ -581,10 +591,17 @@ fn pending_spinner(theme: &Theme, size: f32) -> impl IntoElement {
                 .map(|elapsed| (elapsed.as_millis() % 800) as f32 / 800.0)
                 .unwrap_or(0.0);
             paint_spinner(bounds, phase, track, window);
-            window.request_animation_frame();
         },
     )
-    .size(px(size))
+    .size(px(size));
+
+    spinner.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(Duration::from_millis(800))
+            .repeat()
+            .with_max_fps(20.0),
+        |spinner, _| spinner,
+    )
 }
 
 fn paint_spinner(bounds: Bounds<Pixels>, phase: f32, color: Rgba, window: &mut Window) {
