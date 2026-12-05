@@ -50,6 +50,19 @@ pub fn take_ime_text() -> Vec<String> {
     std::mem::take(&mut *queue).into_iter().collect()
 }
 
+/// Height of the software keyboard in logical points, pushed by
+/// `GpuiInputActivity`'s layout listener. gpui-mobile uses it to schedule a
+/// frame, and the root shrinks by this amount so nothing hides behind the IME.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeKeyboardHeight(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    height: f32,
+) {
+    gpui_mobile::set_keyboard_height(height.max(0.0));
+}
+
 /// Reachable user directory for configuration and themes:
 /// `/storage/emulated/0/Android/data/<pkg>/files`. The user can edit the
 /// config and themes here with a file manager; it does not need

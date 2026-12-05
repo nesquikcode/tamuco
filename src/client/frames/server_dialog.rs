@@ -12,13 +12,14 @@ use gpui::{
 };
 
 use crate::client::config::{ClientConfig, ProfileConfig, ServerConfig};
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 
 /// Which text field of the server dialog receives typing.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DialogField {
     Name,
     Address,
@@ -42,6 +43,8 @@ pub struct ServerDialogDraft {
     pub field: DialogField,
     /// Whether one of the text fields owns keyboard focus.
     pub focused: bool,
+    /// Caret and selection of the focused field.
+    pub edit: TextCursor,
     /// `None` = generate a new UUID, `Some(i)` = reuse server `i`'s UUID.
     pub uuid_reuse: Option<usize>,
     /// `None` = new client key, `Some(i)` = pin server `i`'s pinned key.
@@ -66,6 +69,7 @@ impl Default for ServerDialogDraft {
             profile_avatar: None,
             field: DialogField::Address,
             focused: false,
+            edit: TextCursor::default(),
             uuid_reuse: None,
             key_pin: None,
             clear_pin: false,
@@ -96,6 +100,7 @@ impl ServerDialogDraft {
             profile_avatar: profile.and_then(|profile| profile.avatar),
             field: DialogField::Name,
             focused: false,
+            edit: TextCursor::default(),
             uuid_reuse: None,
             key_pin: None,
             clear_pin: false,
@@ -271,7 +276,9 @@ pub fn overlay(
         .child(
             TextField::new("dialog-name", theme, draft.name.clone(), "My server")
                 .focused(name_focused)
-                .on_activate(cx.listener(MainView::dialog_focus_name)),
+                .editing(draft.edit)
+                .on_activate(field_activate(cx, EditTarget::Server(DialogField::Name)))
+                .on_context(field_context(cx, EditTarget::Server(DialogField::Name))),
         )
         .child(label("Address", theme))
         .child(
@@ -282,13 +289,20 @@ pub fn overlay(
                 "127.0.0.1:8080",
             )
             .focused(host_focused)
-            .on_activate(cx.listener(MainView::dialog_focus_address)),
+            .editing(draft.edit)
+            .on_activate(field_activate(cx, EditTarget::Server(DialogField::Address)))
+            .on_context(field_context(cx, EditTarget::Server(DialogField::Address))),
         )
         .child(label("Username", theme))
         .child(
             TextField::new("dialog-username", theme, draft.username.clone(), "optional")
                 .focused(username_focused)
-                .on_activate(cx.listener(MainView::dialog_focus_username)),
+                .editing(draft.edit)
+                .on_activate(field_activate(
+                    cx,
+                    EditTarget::Server(DialogField::Username),
+                ))
+                .on_context(field_context(cx, EditTarget::Server(DialogField::Username))),
         )
         .child(
             div()
@@ -346,7 +360,15 @@ pub fn overlay(
                         "optional",
                     )
                     .focused(profile_nickname_focused)
-                    .on_activate(cx.listener(MainView::dialog_focus_profile_nickname)),
+                    .editing(draft.edit)
+                    .on_activate(field_activate(
+                        cx,
+                        EditTarget::Server(DialogField::ProfileNickname),
+                    ))
+                    .on_context(field_context(
+                        cx,
+                        EditTarget::Server(DialogField::ProfileNickname),
+                    )),
                 )
                 .child(
                     div()

@@ -8,9 +8,10 @@ use std::path::PathBuf;
 use gpui::{Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
 
 use crate::client::config::ProfileConfig;
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 
 /// Draft state while the account dialog is open.
@@ -21,6 +22,8 @@ pub struct AccountDialogDraft {
     pub error: Option<String>,
     /// Whether the nickname field owns keyboard focus.
     pub focused: bool,
+    /// Caret and selection of the nickname field.
+    pub edit: TextCursor,
 }
 
 impl AccountDialogDraft {
@@ -30,6 +33,7 @@ impl AccountDialogDraft {
             avatar: profile.avatar.clone(),
             error: None,
             focused: false,
+            edit: TextCursor::default(),
         }
     }
 }
@@ -85,7 +89,9 @@ pub fn overlay(
                 "Display name",
             )
             .focused(draft.focused)
-            .on_activate(cx.listener(MainView::account_dialog_focus_nickname)),
+            .editing(draft.edit)
+            .on_activate(field_activate(cx, EditTarget::Account))
+            .on_context(field_context(cx, EditTarget::Account)),
         )
         .child(label("Avatar", theme))
         .child(

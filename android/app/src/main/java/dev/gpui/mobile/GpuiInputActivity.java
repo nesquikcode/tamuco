@@ -2,13 +2,17 @@ package dev.gpui.mobile;
 
 import android.app.NativeActivity;
 import android.content.pm.PackageManager;
+import android.graphics.Rect;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.Selection;
 import android.text.TextWatcher;
 import android.view.KeyEvent;
+import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowInsets;
 import android.view.inputmethod.BaseInputConnection;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputConnection;
@@ -30,6 +34,53 @@ public class GpuiInputActivity extends NativeActivity {
             throw new IllegalStateException(error);
         }
         super.onCreate(state);
+
+        // The window uses FLAG_FULLSCREEN (Theme.NoTitleBar.Fullscreen), which
+        // is known to defeat `adjustResize`: the native surface stays full
+        // height and the IME simply covers it. Measure the covered area and
+        // hand it to Rust so the UI can lift above the keyboard.
+        View decor = getWindow().getDecorView();
+        decor.getViewTreeObserver().addOnGlobalLayoutListener(this::publishKeyboardHeight);
+        decor.post(this::publishKeyboardHeight);
+    }
+
+    /**
+     * Reports the IME height in dp to the native layer.
+     *
+     * When the window *was* resized by `adjustResize`, the decor is already
+     * shorter than the display and the IME does not overlap the surface, so
+     * the reported height is 0 and the UI must not shrink twice.
+     */
+    private void publishKeyboardHeight() {
+        View decor = getWindow().getDecorView();
+        if (decor == null) return;
+
+        int fullHeight = getResources().getDisplayMetrics().heightPixels;
+        int keyboard = 0;
+
+        if (fullHeight > 0 && decor.getHeight() >= fullHeight * 0.85f) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                WindowInsets insets = decor.getRootWindowInsets();
+                if (insets != null) {
+                    keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom;
+                }
+            }
+            if (keyboard == 0) {
+                Rect visible = new Rect();
+                decor.getWindowVisibleDisplayFrame(visible);
+                int covered = decor.getHeight() - visible.bottom;
+                // Ignore the navigation bar / gesture area.
+                if (covered > decor.getHeight() * 0.15f) keyboard = covered;
+            }
+        }
+
+        float density = getResources().getDisplayMetrics().density;
+        float heightDp = density > 0f ? keyboard / density : 0f;
+        try {
+            nativeKeyboardHeight(heightDp);
+        } catch (UnsatisfiedLinkError ignored) {
+            // The native side may not be loaded yet; the next layout retries.
+        }
     }
 
     public void gpuiShowKeyboard(int keyboardType, long session) {
@@ -226,4 +277,6 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+
+    private static native void nativeKeyboardHeight(float heightDp);
 }

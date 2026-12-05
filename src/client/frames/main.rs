@@ -7,10 +7,12 @@ use gpui::{
     AsyncApp, Context, FocusHandle, IntoElement, KeyDownEvent, Render, ScrollEvent, ScrollHandle,
     WeakEntity, Window, div, prelude::*, px,
 };
+use gpui::{ClipboardEntry, ClipboardItem};
 #[cfg(target_os = "android")]
 use gpui::{Keystroke, Modifiers};
 use sha2::Digest;
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +32,8 @@ use crate::client::layout::{Layout, ShellMode};
 use crate::client::net::{ChatCreateRequest, NetGlobal, NetState, RegistrationRequest};
 use crate::client::platform;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_edit::{self, TextCursor, TextLimit};
+use crate::client::widgets::text_input::ContentTypes;
 use crate::client::widgets::topbar;
 use crate::protocol::MAX_MESSAGE_ATTACHMENTS;
 use crate::protocol::chat::{ClientChatMember, SizedContent};
@@ -59,6 +63,49 @@ enum ClosingOverlay {
         error: Option<String>,
         pending: bool,
     },
+}
+
+/// Which text field owns editing. Only one target edits at a time; the cursor
+/// and selection live next to the target's string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EditTarget {
+    Recovery,
+    Account,
+    Server(server_dialog::DialogField),
+    Chat(chat_dialog::ChatField),
+    Message,
+}
+
+impl EditTarget {
+    /// Only the message field accepts files, so a pasted file is uploaded
+    /// instead of being inserted as text.
+    fn accepts_files(self) -> bool {
+        matches!(self, EditTarget::Message)
+    }
+
+    pub fn content_types(self) -> ContentTypes {
+        if self.accepts_files() {
+            ContentTypes::TEXT.union(ContentTypes::FILES)
+        } else {
+            ContentTypes::TEXT
+        }
+    }
+}
+
+/// An open Cut/Copy/Paste menu, positioned in window coordinates.
+#[derive(Clone, Copy)]
+struct ContextMenuState {
+    target: EditTarget,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditCommand {
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
 }
 
 /// Root view shared by desktop and mobile.
@@ -97,6 +144,14 @@ pub struct MainView {
     message_draft: String,
     /// True while the message input owns keyboard focus.
     message_focused: bool,
+    /// Caret and selection of the message input.
+    message_cursor: TextCursor,
+    /// Caret and selection of the recovery password field.
+    recovery_cursor: TextCursor,
+    /// Field the editing cursor currently belongs to.
+    edit_target: Option<EditTarget>,
+    /// Open Cut/Copy/Paste menu.
+    context_menu: Option<ContextMenuState>,
     /// Files waiting to be sent with the next message. Uploads start as soon
     /// as a file is picked.
     message_attachments: Vec<PendingAttachment>,
@@ -142,6 +197,10 @@ impl MainView {
             recovery_request: None,
             message_draft: String::new(),
             message_focused: false,
+            message_cursor: TextCursor::default(),
+            recovery_cursor: TextCursor::default(),
+            edit_target: None,
+            context_menu: None,
             message_attachments: Vec::new(),
             message_error: None,
             message_scroll: ScrollHandle::new(),
@@ -405,6 +464,7 @@ impl MainView {
         let from_list = self.selected_chat.is_none();
         if self.selected_chat != Some(chat) {
             self.message_draft.clear();
+            self.message_cursor = TextCursor::default();
             self.message_attachments.clear();
             self.message_error = None;
             self.stop_audio();
@@ -429,6 +489,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.message_draft.clear();
+        self.message_cursor = TextCursor::default();
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;
@@ -649,39 +710,7 @@ impl MainView {
                 _ => return,
             };
             let _ = view.update(cx, |view, cx| {
-                let server_index = {
-                    let config = cx.global::<ClientConfig>();
-                    view.active_server_index(&config)
-                };
-                let Some(server_index) = server_index else {
-                    return;
-                };
-                let net = cx.global::<NetGlobal>().net.clone();
-
-                for path in paths {
-                    if view.message_attachments.len() >= MAX_MESSAGE_ATTACHMENTS {
-                        view.message_error =
-                            Some(format!("не больше {MAX_MESSAGE_ATTACHMENTS} файлов"));
-                        break;
-                    }
-                    match chat::pending_attachment(&path) {
-                        Ok(attachment) => {
-                            if net.queue_upload(
-                                server_index,
-                                attachment.path.clone(),
-                                attachment.sha256.clone(),
-                            ) {
-                                view.message_attachments.push(attachment);
-                                view.message_error = None;
-                            } else {
-                                view.message_error =
-                                    Some("не удалось поставить файл в очередь".to_string());
-                            }
-                        }
-                        Err(err) => view.message_error = Some(err),
-                    }
-                }
-                cx.notify();
+                view.attach_paths(paths, cx);
             });
         })
         .detach();
@@ -746,6 +775,7 @@ impl MainView {
         );
 
         self.message_draft.clear();
+        self.message_cursor = TextCursor::default();
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;
@@ -1332,6 +1362,9 @@ impl MainView {
     }
 
     pub fn root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_edit_key(event, cx) {
+            return;
+        }
         if self.recovery_server.is_some() {
             self.recovery_key(event, window, cx);
             return;
@@ -1475,6 +1508,474 @@ impl MainView {
         cx.notify();
     }
 
+    /// The field that currently receives editing. Mirrors the priority used by
+    /// [`MainView::root_key`] so typing never goes to a hidden field.
+    fn focused_target(&self) -> Option<EditTarget> {
+        if self.recovery_server.is_some() {
+            return self.recovery_focused.then_some(EditTarget::Recovery);
+        }
+        if self.account_dialog.is_some() {
+            return self
+                .account_dialog
+                .as_ref()
+                .filter(|draft| draft.focused)
+                .map(|_| EditTarget::Account);
+        }
+        if self.server_dialog.is_some() {
+            return self
+                .server_dialog
+                .as_ref()
+                .filter(|draft| draft.focused)
+                .map(|draft| EditTarget::Server(draft.field));
+        }
+        if self.chat_dialog.is_some() {
+            return self
+                .chat_dialog
+                .as_ref()
+                .filter(|draft| draft.focused)
+                .map(|draft| EditTarget::Chat(draft.field));
+        }
+        if self.selected_chat.is_some() && self.message_focused {
+            return Some(EditTarget::Message);
+        }
+        None
+    }
+
+    /// Keeps the stored cursor in step with focus. Moving focus to another
+    /// field starts a fresh caret at its end.
+    fn sync_edit_target(&mut self) -> Option<EditTarget> {
+        let target = self.focused_target();
+        if self.edit_target != target {
+            self.edit_target = target;
+            if let Some(target) = target {
+                if let Some((text, cursor, _, _)) = self.edit_field(target) {
+                    *cursor = TextCursor::at_end(text);
+                }
+            }
+        }
+        target
+    }
+
+    /// Mutable access to a field's value and cursor, plus its typing rules.
+    fn edit_field(
+        &mut self,
+        target: EditTarget,
+    ) -> Option<(&mut String, &mut TextCursor, TextLimit, fn(char) -> bool)> {
+        let (text, cursor, limit, accept): (
+            &mut String,
+            &mut TextCursor,
+            TextLimit,
+            fn(char) -> bool,
+        ) = match target {
+            EditTarget::Recovery => (
+                &mut self.recovery_password,
+                &mut self.recovery_cursor,
+                TextLimit::bytes(1024),
+                text_edit::any_char,
+            ),
+            EditTarget::Account => {
+                let draft = self.account_dialog.as_mut()?;
+                (
+                    &mut draft.nickname,
+                    &mut draft.edit,
+                    TextLimit::chars(64),
+                    text_edit::any_char,
+                )
+            }
+            EditTarget::Server(field) => {
+                let draft = self.server_dialog.as_mut()?;
+                match field {
+                    server_dialog::DialogField::Name => (
+                        &mut draft.name,
+                        &mut draft.edit,
+                        TextLimit::chars(128),
+                        text_edit::any_char,
+                    ),
+                    server_dialog::DialogField::Address => (
+                        &mut draft.host_port,
+                        &mut draft.edit,
+                        TextLimit::chars(255),
+                        text_edit::address_char,
+                    ),
+                    server_dialog::DialogField::Username => (
+                        &mut draft.username,
+                        &mut draft.edit,
+                        TextLimit::chars(crate::protocol::MAX_USERNAME_SIZE),
+                        text_edit::username_char,
+                    ),
+                    server_dialog::DialogField::ProfileNickname => (
+                        &mut draft.profile_nickname,
+                        &mut draft.edit,
+                        TextLimit::chars(crate::protocol::MAX_NICKNAME_SIZE),
+                        text_edit::any_char,
+                    ),
+                }
+            }
+            EditTarget::Chat(field) => {
+                let draft = self.chat_dialog.as_mut()?;
+                match field {
+                    chat_dialog::ChatField::Name => (
+                        &mut draft.name,
+                        &mut draft.edit,
+                        TextLimit::chars(64),
+                        text_edit::any_char,
+                    ),
+                    chat_dialog::ChatField::Description => (
+                        &mut draft.description,
+                        &mut draft.edit,
+                        TextLimit::chars(1024),
+                        text_edit::any_char,
+                    ),
+                    chat_dialog::ChatField::Members => (
+                        &mut draft.members_raw,
+                        &mut draft.edit,
+                        TextLimit::chars(256),
+                        text_edit::any_char,
+                    ),
+                }
+            }
+            EditTarget::Message => (
+                &mut self.message_draft,
+                &mut self.message_cursor,
+                TextLimit::bytes(crate::protocol::MAX_CHATMESSAGE_SIZE),
+                text_edit::any_char,
+            ),
+        };
+        cursor.clamp(text);
+        Some((text, cursor, limit, accept))
+    }
+
+    fn with_edit<R>(
+        &mut self,
+        target: EditTarget,
+        edit: impl FnOnce(&mut String, &mut TextCursor, TextLimit, fn(char) -> bool) -> R,
+    ) -> Option<R> {
+        let (text, cursor, limit, accept) = self.edit_field(target)?;
+        Some(edit(text, cursor, limit, accept))
+    }
+
+    /// Focuses a field without touching where the caret is.
+    fn focus_field(&mut self, target: EditTarget) {
+        match target {
+            EditTarget::Recovery => self.recovery_focused = true,
+            EditTarget::Account => {
+                if let Some(draft) = self.account_dialog.as_mut() {
+                    draft.focused = true;
+                }
+            }
+            EditTarget::Server(field) => {
+                if let Some(draft) = self.server_dialog.as_mut() {
+                    draft.field = field;
+                    draft.focused = true;
+                }
+            }
+            EditTarget::Chat(field) => {
+                if let Some(draft) = self.chat_dialog.as_mut() {
+                    draft.field = field;
+                    draft.focused = true;
+                }
+            }
+            EditTarget::Message => self.message_focused = true,
+        }
+    }
+
+    /// Places the caret at `index`, used by taps inside a field.
+    fn set_target_cursor(&mut self, target: EditTarget, index: usize) {
+        if let Some((text, cursor, _, _)) = self.edit_field(target) {
+            let len = text.chars().count();
+            *cursor = TextCursor::collapsed(index.min(len));
+        }
+        self.edit_target = Some(target);
+    }
+
+    /// Left click inside a field: focus it, move the caret, open the IME.
+    fn field_clicked(
+        &mut self,
+        target: EditTarget,
+        index: usize,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.focus_field(target);
+        self.set_target_cursor(target, index);
+        self.focus_text_input(window, cx);
+    }
+
+    /// Right click inside a field: keep a selection if there is one, otherwise
+    /// place the caret, then show the clipboard menu.
+    fn field_context(
+        &mut self,
+        target: EditTarget,
+        index: usize,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_field(target);
+        let switched = self.edit_target != Some(target);
+        self.edit_target = Some(target);
+        let has_selection = !switched
+            && self
+                .with_edit(target, |_, cursor, _, _| cursor.has_selection())
+                .unwrap_or(false);
+        if !has_selection {
+            self.set_target_cursor(target, index);
+        }
+        self.context_menu = Some(ContextMenuState {
+            target,
+            x: f32::from(event.position.x),
+            y: f32::from(event.position.y),
+        });
+        self.focus_text_input(window, cx);
+    }
+
+    fn clear_edit_feedback(&mut self, target: EditTarget) {
+        match target {
+            EditTarget::Recovery => self.recovery_error = None,
+            EditTarget::Account => {
+                if let Some(draft) = self.account_dialog.as_mut() {
+                    draft.error = None;
+                }
+            }
+            EditTarget::Server(_) => {
+                if let Some(draft) = self.server_dialog.as_mut() {
+                    draft.error = None;
+                }
+            }
+            EditTarget::Chat(_) => {
+                if let Some(draft) = self.chat_dialog.as_mut() {
+                    draft.error = None;
+                }
+            }
+            EditTarget::Message => self.message_error = None,
+        }
+    }
+
+    /// Handles editing keys and clipboard shortcuts for the focused field.
+    /// Returns `false` for keys the dialogs still own (Enter, Tab, Escape).
+    fn handle_edit_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(target) = self.sync_edit_target() else {
+            return false;
+        };
+        let keystroke = &event.keystroke;
+        let key = keystroke.key.as_str();
+        let extend = keystroke.modifiers.shift;
+        let command = keystroke.modifiers.control || keystroke.modifiers.platform;
+        let mut changed = true;
+
+        if command {
+            match key {
+                "a" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::select_all(text, cursor)
+                    });
+                }
+                "c" => self.edit_copy(target, cx),
+                "x" => self.edit_cut(target, cx),
+                "v" => self.edit_paste(target, cx),
+                "left" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::move_word(text, cursor, -1, extend)
+                    });
+                }
+                "right" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::move_word(text, cursor, 1, extend)
+                    });
+                }
+                "home" => {
+                    let _ = self.with_edit(target, |_, cursor, _, _| {
+                        text_edit::move_home(cursor, extend)
+                    });
+                }
+                "end" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::move_end(text, cursor, extend)
+                    });
+                }
+                "backspace" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::delete_word(text, cursor, -1)
+                    });
+                }
+                "delete" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::delete_word(text, cursor, 1)
+                    });
+                }
+                _ => changed = false,
+            }
+        } else if keystroke.modifiers.alt || keystroke.modifiers.function {
+            changed = false;
+        } else {
+            match key {
+                "left" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::move_horizontal(text, cursor, -1, extend)
+                    });
+                }
+                "right" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::move_horizontal(text, cursor, 1, extend)
+                    });
+                }
+                "home" | "up" => {
+                    let _ = self.with_edit(target, |_, cursor, _, _| {
+                        text_edit::move_home(cursor, extend)
+                    });
+                }
+                "end" | "down" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::move_end(text, cursor, extend)
+                    });
+                }
+                "backspace" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::backspace(text, cursor)
+                    });
+                }
+                "delete" => {
+                    let _ = self.with_edit(target, |text, cursor, _, _| {
+                        text_edit::delete_forward(text, cursor)
+                    });
+                }
+                "enter" | "return" | "tab" | "escape" => changed = false,
+                _ => {
+                    let input = if key == "space" {
+                        " "
+                    } else {
+                        keystroke.key_char.as_deref().unwrap_or("")
+                    };
+                    if input.is_empty() {
+                        changed = false;
+                    } else {
+                        let _ = self.with_edit(target, |text, cursor, limit, accept| {
+                            text_edit::insert(text, cursor, input, accept, limit)
+                        });
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.clear_edit_feedback(target);
+            cx.notify();
+        }
+        changed
+    }
+
+    fn edit_copy(&mut self, target: EditTarget, cx: &mut Context<Self>) {
+        let selected = self
+            .with_edit(target, |text, cursor, _, _| {
+                text_edit::selected_text(text, cursor).map(str::to_string)
+            })
+            .flatten();
+        if let Some(selected) = selected {
+            cx.write_to_clipboard(ClipboardItem::new_string(selected));
+        }
+    }
+
+    fn edit_cut(&mut self, target: EditTarget, cx: &mut Context<Self>) {
+        self.edit_copy(target, cx);
+        let _ = self.with_edit(target, |text, cursor, _, _| {
+            text_edit::delete_selection(text, cursor)
+        });
+    }
+
+    /// Pastes text into the field, or uploads files when the message input is
+    /// the target and the clipboard contains paths.
+    fn edit_paste(&mut self, target: EditTarget, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let mut text = None;
+        let mut files: Vec<PathBuf> = Vec::new();
+        for entry in item.entries {
+            match entry {
+                ClipboardEntry::String(value) => text = Some(value.text),
+                ClipboardEntry::ExternalPaths(paths) => files.extend(paths.paths().iter().cloned()),
+                ClipboardEntry::Image(_) => {}
+            }
+        }
+
+        if target.accepts_files() && !files.is_empty() {
+            self.attach_paths(files, cx);
+            return;
+        }
+
+        if let Some(text) = text {
+            let _ = self.with_edit(target, |value, cursor, limit, accept| {
+                text_edit::insert(value, cursor, &text, accept, limit)
+            });
+        }
+    }
+
+    fn context_menu_action(&mut self, command: EditCommand, cx: &mut Context<Self>) {
+        let Some(menu) = self.context_menu.take() else {
+            return;
+        };
+        match command {
+            EditCommand::Cut => self.edit_cut(menu.target, cx),
+            EditCommand::Copy => self.edit_copy(menu.target, cx),
+            EditCommand::Paste => self.edit_paste(menu.target, cx),
+            EditCommand::SelectAll => {
+                let _ = self.with_edit(menu.target, |text, cursor, _, _| {
+                    text_edit::select_all(text, cursor)
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_context_menu(
+        &mut self,
+        _event: &gpui::MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// Ctrl+V of files, and the file picker, share this queueing path.
+    fn attach_paths(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let server_index = {
+            let config = cx.global::<ClientConfig>();
+            self.active_server_index(&config)
+        };
+        let Some(server_index) = server_index else {
+            return;
+        };
+        let net = cx.global::<NetGlobal>().net.clone();
+
+        for path in paths {
+            if self.message_attachments.len() >= MAX_MESSAGE_ATTACHMENTS {
+                self.message_error = Some(format!("не больше {MAX_MESSAGE_ATTACHMENTS} файлов"));
+                break;
+            }
+            match chat::pending_attachment(&path) {
+                Ok(attachment) => {
+                    if net.queue_upload(
+                        server_index,
+                        attachment.path.clone(),
+                        attachment.sha256.clone(),
+                    ) {
+                        self.message_attachments.push(attachment);
+                        self.message_error = None;
+                    } else {
+                        self.message_error =
+                            Some("не удалось поставить файл в очередь".to_string());
+                    }
+                }
+                Err(err) => self.message_error = Some(err),
+            }
+        }
+        cx.notify();
+    }
+
     /// Drops focus from every input and hides the software keyboard. Bound to
     /// taps outside a field, both in dialogs and in the chat pane.
     pub fn dismiss_text_input(
@@ -1485,6 +1986,7 @@ impl MainView {
     ) {
         self.recovery_focused = false;
         self.message_focused = false;
+        self.context_menu = None;
         if let Some(draft) = self.account_dialog.as_mut() {
             draft.focused = false;
         }
@@ -2215,6 +2717,34 @@ impl MainView {
     }
 }
 
+/// Builds the left-click handler stored by a [`TextField`]. The field reports
+/// the character index under the pointer; the view focuses and places the
+/// caret there.
+pub(crate) fn field_activate(
+    cx: &mut Context<MainView>,
+    target: EditTarget,
+) -> impl Fn(usize, &gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    let view = cx.entity();
+    move |index, event, window, cx| {
+        let _ = view.update(cx, |view, cx| {
+            view.field_clicked(target, index, event, window, cx);
+        });
+    }
+}
+
+/// Builds the right-click handler stored by a [`TextField`].
+pub(crate) fn field_context(
+    cx: &mut Context<MainView>,
+    target: EditTarget,
+) -> impl Fn(usize, &gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+    let view = cx.entity();
+    move |index, event, window, cx| {
+        let _ = view.update(cx, |view, cx| {
+            view.field_context(target, index, event, window, cx);
+        });
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Android: the software keyboard delivers text asynchronously through
@@ -2222,6 +2752,7 @@ impl Render for MainView {
         // same key handling as a hardware keyboard.
         #[cfg(target_os = "android")]
         self.drain_android_text_input(window, cx);
+        self.sync_edit_target();
 
         self.adopt_server_metadata(cx);
         let config = cx.global::<ClientConfig>().clone();
@@ -2351,11 +2882,12 @@ impl Render for MainView {
         });
 
         let viewport = window.viewport_size();
-        let layout = Layout::compute(
-            f32::from(viewport.width),
-            f32::from(viewport.height),
-            &config.layout,
-        );
+        // Lift the whole interface above the Android keyboard. The window may
+        // or may not have been resized by adjustResize; the Java listener
+        // reports 0 when it already shrank.
+        let keyboard_height = crate::client::keyboard::keyboard_height();
+        let content_height = (f32::from(viewport.height) - keyboard_height).max(0.0);
+        let layout = Layout::compute(f32::from(viewport.width), content_height, &config.layout);
         let mobile = layout.mode == ShellMode::Mobile;
         // Share one sample of the slide tween between the chat pane and the
         // top bar, which collapses as the chat covers the screen.
@@ -2379,6 +2911,7 @@ impl Render for MainView {
                 audio_state.as_ref(),
                 &self.audio_slider_bounds,
                 &self.message_draft,
+                self.message_cursor,
                 self.message_focused,
                 &self.message_attachments,
                 server_index,
@@ -2461,7 +2994,8 @@ impl Render for MainView {
             .relative()
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
+            .h(px(content_height))
             .bg(theme.colors.window_background.rgba())
             .text_color(theme.colors.text_primary.rgba())
             .text_size(px(theme.metrics.font_size))
@@ -2545,6 +3079,7 @@ impl Render for MainView {
                 layout,
                 request,
                 &self.recovery_password,
+                self.recovery_cursor,
                 error,
                 self.recovery_pending,
                 self.recovery_focused,
@@ -2576,10 +3111,104 @@ impl Render for MainView {
                 } => {
                     let error = error.as_deref().or(request.error.as_deref());
                     root = root.child(recovery_dialog::overlay(
-                        &theme, layout, request, password, error, *pending, false, appear, cx,
+                        &theme,
+                        layout,
+                        request,
+                        password,
+                        TextCursor::default(),
+                        error,
+                        *pending,
+                        false,
+                        appear,
+                        cx,
                     ));
                 }
             }
+        }
+
+        if let Some(menu) = self.context_menu {
+            let (has_selection, has_text) = self
+                .with_edit(menu.target, |text, cursor, _, _| {
+                    (cursor.has_selection(), !text.is_empty())
+                })
+                .unwrap_or((false, false));
+
+            let menu_width = 168.0;
+            let menu_height = 4.0 * 30.0 + 8.0;
+            let x = menu
+                .x
+                .min((layout.width - menu_width - 8.0).max(8.0))
+                .max(8.0);
+            let y = menu
+                .y
+                .min((content_height - menu_height - 8.0).max(8.0))
+                .max(8.0);
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full()
+                    .occlude()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(MainView::close_context_menu),
+                    ),
+            );
+
+            let mut panel = div()
+                .id("edit-context-menu")
+                .absolute()
+                .top(px(y))
+                .left(px(x))
+                .w(px(menu_width))
+                .py(px(4.0))
+                .flex()
+                .flex_col()
+                .rounded(px(6.0))
+                .bg(theme.colors.chat_list.rgba())
+                .border_1()
+                .border_color(theme.colors.divider.rgba())
+                .occlude();
+
+            let items = [
+                ("ctx-cut", "Cut", EditCommand::Cut, has_selection),
+                ("ctx-copy", "Copy", EditCommand::Copy, has_selection),
+                ("ctx-paste", "Paste", EditCommand::Paste, true),
+                (
+                    "ctx-select-all",
+                    "Select all",
+                    EditCommand::SelectAll,
+                    has_text,
+                ),
+            ];
+            for (id, label, command, enabled) in items {
+                let mut item = div()
+                    .id(id)
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(if enabled {
+                        theme.colors.text_primary.rgba()
+                    } else {
+                        theme.colors.text_muted.rgba()
+                    });
+                if enabled {
+                    item = item
+                        .cursor_pointer()
+                        .hover(|style| style.bg(theme.colors.hover.rgba()))
+                        .on_click(cx.listener(
+                            move |view, _event: &gpui::ClickEvent, _window, cx| {
+                                view.context_menu_action(command, cx)
+                            },
+                        ));
+                }
+                panel = panel.child(item.child(label));
+            }
+            root = root.child(panel);
         }
 
         // Keep the animation clock running while either transition is active.

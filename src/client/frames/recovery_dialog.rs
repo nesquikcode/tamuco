@@ -6,10 +6,11 @@
 
 use gpui::{Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
 
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
 use crate::client::layout::Layout;
 use crate::client::net::RegistrationRequest;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 
 pub fn overlay(
@@ -17,6 +18,7 @@ pub fn overlay(
     layout: Layout,
     request: &RegistrationRequest,
     password: &str,
+    cursor: TextCursor,
     error: Option<&str>,
     pending: bool,
     focused: bool,
@@ -108,7 +110,9 @@ pub fn overlay(
                     )
                     .masked()
                     .focused(focused)
-                    .on_activate(cx.listener(MainView::focus_recovery_input)),
+                    .editing(cursor)
+                    .on_activate(field_activate(cx, EditTarget::Recovery))
+                    .on_context(field_context(cx, EditTarget::Recovery)),
                 )
                 .when_some(error.map(str::to_string), |this, error| {
                     this.child(

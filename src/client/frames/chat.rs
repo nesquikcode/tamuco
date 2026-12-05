@@ -17,10 +17,11 @@ use crate::client::audio;
 use crate::client::avatar;
 use crate::client::display;
 use crate::client::frames::chatlist;
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
+use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 use crate::protocol::chat::{Attachments, ClientChat, ClientMessage};
 
@@ -214,6 +215,7 @@ pub fn render(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     draft: &str,
+    cursor: TextCursor,
     focused: bool,
     attachments: &[PendingAttachment],
     server_index: Option<usize>,
@@ -251,6 +253,7 @@ pub fn render(
         .child(input_area(
             theme,
             draft,
+            cursor,
             focused,
             attachments,
             server_index,
@@ -1469,6 +1472,7 @@ fn size_chip(theme: &Theme, label: String) -> Div {
 fn input_area(
     theme: &Theme,
     draft: &str,
+    cursor: TextCursor,
     focused: bool,
     attachments: &[PendingAttachment],
     server_index: Option<usize>,
@@ -1548,11 +1552,14 @@ fn input_area(
             .child(
                 TextField::new("message-input", theme, draft.to_string(), "Сообщение...")
                     .focused(focused)
+                    .editing(cursor)
+                    .content_types(EditTarget::Message.content_types())
                     .grow()
                     .height(theme.metrics.message_input_height)
                     .padding(theme.metrics.small_spacing + 2.0)
                     .radius(theme.metrics.corner_radius)
-                    .on_activate(cx.listener(MainView::focus_message_input)),
+                    .on_activate(field_activate(cx, EditTarget::Message))
+                    .on_context(field_context(cx, EditTarget::Message)),
             )
             .child(
                 div()

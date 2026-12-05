@@ -22,6 +22,20 @@ pub fn hide_keyboard() {
     gpui_mobile::hide_keyboard();
 }
 
+/// Current height of the software keyboard in logical points, or `0.0` when it
+/// is hidden (or on desktop). Android reports it from a layout listener so the
+/// root can shrink and keep the message input and dialogs visible.
+pub fn keyboard_height() -> f32 {
+    #[cfg(target_os = "android")]
+    {
+        gpui_mobile::keyboard_height()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        0.0
+    }
+}
+
 /// Whether the software keyboard is currently shown.
 ///
 /// On Android this queries `InputMethodManager.isActive()` through

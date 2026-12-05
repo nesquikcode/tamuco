@@ -13,13 +13,14 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{EditTarget, MainView, field_activate, field_context};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 
 /// Which text field of the create-chat dialog receives typing.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatField {
     Name,
     Description,
@@ -63,6 +64,8 @@ pub struct ChatCreateDraft {
     pub field: ChatField,
     /// Whether one of the text fields owns keyboard focus.
     pub focused: bool,
+    /// Caret and selection of the focused field.
+    pub edit: TextCursor,
     pub members_raw: String,
     pub members: Vec<MemberEntry>,
     pub error: Option<String>,
@@ -79,6 +82,7 @@ impl Default for ChatCreateDraft {
             avatar_sha256: None,
             field: ChatField::Name,
             focused: false,
+            edit: TextCursor::default(),
             members_raw: String::new(),
             members: Vec::new(),
             error: None,
@@ -124,7 +128,9 @@ pub fn overlay(
         .child(
             TextField::new("chat-name", theme, draft.name.clone(), "Chat name")
                 .focused(name_focused)
-                .on_activate(cx.listener(MainView::chat_dialog_focus_name)),
+                .editing(draft.edit)
+                .on_activate(field_activate(cx, EditTarget::Chat(ChatField::Name)))
+                .on_context(field_context(cx, EditTarget::Chat(ChatField::Name))),
         )
         .child(label("Description", theme))
         .child(
@@ -135,7 +141,9 @@ pub fn overlay(
                 "Optional description",
             )
             .focused(description_focused)
-            .on_activate(cx.listener(MainView::chat_dialog_focus_description)),
+            .editing(draft.edit)
+            .on_activate(field_activate(cx, EditTarget::Chat(ChatField::Description)))
+            .on_context(field_context(cx, EditTarget::Chat(ChatField::Description))),
         )
         .child(label("Avatar", theme))
         .child(
@@ -191,8 +199,10 @@ pub fn overlay(
                         "username or UUID",
                     )
                     .focused(members_focused)
+                    .editing(draft.edit)
                     .grow()
-                    .on_activate(cx.listener(MainView::chat_dialog_focus_members)),
+                    .on_activate(field_activate(cx, EditTarget::Chat(ChatField::Members)))
+                    .on_context(field_context(cx, EditTarget::Chat(ChatField::Members))),
                 )
                 .child(
                     action_button("chat-member-add", "Add", theme, false)
