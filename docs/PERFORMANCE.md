@@ -1,0 +1,505 @@
+# Client performance audit
+
+Status: static audit (no on-device profile yet), updated after the first fix
+landed. Scope: the whole GPUI client (`src/client/**`), the Android platform
+layer (`gpui-mobile`), and the wgpu renderer (`gpui-pre-wgpu` 0.3.12, vendored
+under `vendor/gpui-pre-wgpu`).
+
+The report is ordered by impact. Every claim points at the code that causes it.
+Items marked **[measure]** need a device trace before we change behaviour.
+
+---
+
+## 1. Executive summary
+
+1. The Android client is **GPU/bandwidth bound during animation frames**, not by
+   the chat view. An empty screen repaints slowly as soon as frames are produced
+   continuously, which rules out list virtualization as the primary cause.
+2. The largest *avoidable* cost on frames that contain an icon is the **path
+   pass**: any `canvas`/`PathBuilder` primitive puts the renderer into a second,
+   full-window render target with **4x MSAA**, a full clear, a full resolve, and
+   a main-pass store/reload. At 1080x2400 that is roughly **90-120 MB of memory
+   traffic per frame**. At 60 Hz this alone can exceed a budget phone's
+   bandwidth. It does not explain every slow screen (see the caveat in 4.1),
+   which is why the baseline pipeline cost must be measured.
+3. Every animation frame also **re-encodes the whole scene**: all instance
+   arrays are uploaded again and 6+ bind groups are created per frame. This is
+   cheap on desktop, not free on GLES.
+4. The Android loop is demand-driven and correctly paced to one vsync per frame,
+   but the **vsync callback is posted from inside the frame**, so a frame that
+   overruns the refresh interval stops pacing and the renderer runs
+   back-to-back against a Mailbox/FIFO swapchain. This produces the
+   characteristic "smooth, then stutter, then catch up" behaviour. **[measure]**
+5. The client itself has real per-frame waste (deep `ClientConfig` clone, chat
+   list and message list rebuilt in full, no virtualization, unbounded history,
+   both mobile panes mounted during the slide). Those dominate only on content
+   heavy screens; they are not why an empty client animates badly.
+6. The theme in `themes/Tamuco_Dark.json` sets the window background to
+   `#31333800` (alpha 0). On Android there is no blur, so the window is
+   transparent and every frame blends the full screen over a transparent clear.
+   This is a correctness bug and a small extra cost.
+7. `refresh_statuses` re-lays out and repaints the **entire window every 500 ms,
+   forever**, and it bypasses the view cache (`cx.refresh()` sets
+   `window.refreshing`). This happens even when the client is idle or animating,
+   so it is both a periodic hitch and a reason the client never actually idles.
+   It is a one-line workaround for background status updates and should be
+   replaced with change detection.
+
+Recommended order: measure (section 7) → kill the path pass / MSAA cost
+(section 4) → fix per-frame client waste and virtualization (section 5) →
+tune the frame pipeline (section 3).
+
+---
+
+## 2. Architecture in one page
+
+```
+android_main (src/client/mobile.rs:90)
+  └─ gpui_mobile::android::jni::run_event_loop          (gpui-mobile)
+       ├─ frame_source: demand → AChoreographer → take_frame   (1 frame per vsync)
+       ├─ platform.flush_main_thread_tasks()
+       └─ win.request_frame() → GPUI frame callback
+            └─ MainView::render (src/client/frames/main.rs:3044)
+                 ├─ clone config + theme, lock net, sync dialogs (per frame)
+                 ├─ build one Div tree for the whole window
+                 └─ request_animation_frame() while a tween runs
+            └─ PlatformWindow::draw(scene) → WgpuRenderer::draw
+                 ├─ get_current_texture / present (Mailbox, max 2 in flight)
+                 └─ record_frame
+                      ├─ upload every instance array + build bind groups
+                      ├─ main pass: clear, quads, shadows, sprites
+                      └─ path pass (only if canvas paths exist):
+                           full-window MSAA target → resolve → composite
+```
+
+There is one view (`MainView`) for the entire client. Every `cx.notify()`
+anywhere repaints every panel; the only per-widget cache is GPUI's text layout
+cache and the image/glyph atlases.
+
+### Frame timing primitives
+
+- Animations are advanced from `render` and keep the clock alive by calling
+  `window.request_animation_frame()` (`src/client/frames/main.rs:3554-3560`).
+- `animation.rs` is a pure tween; no timers, no independent clock.
+- On Android the platform layer turns that request into one `AChoreographer`
+  callback and draws exactly one frame per callback
+  (`gpui-mobile/src/android/frame_source.rs:200-225`,
+  `gpui-mobile/src/frame_pacer.rs:88-133`).
+
+---
+
+## 3. Android frame pipeline
+
+### 3.1 What works
+
+- Frames are demand-driven. An idle window does not repaint.
+  (`frame_source.rs:203-208`, `window.rs:1760-1768`)
+- One vsync callback is posted per wanted frame; repeated `cx.notify()` inside
+  one interval collapses into one frame (`frame_pacer.rs:88-110`).
+- Input and lifecycle events wake the loop even while it blocks
+  (`frame_source.rs:179-185`, `251-270`).
+- A frame that overruns the interval is served immediately instead of waiting
+  for a vsync it already missed (`frame_pacer.rs:88-100`).
+- The renderer is taken out of the window lock while drawing, so
+  `get_current_texture` cannot deadlock the layout thread (`window.rs:754-772`).
+
+### 3.2 Findings
+
+**P1. The vsync callback is posted after the frame, not pipelined.**
+`MainView::render` calls `request_animation_frame` before the draw; the pacer
+then posts the next choreographer callback (`frame_source.rs:203-208`). The
+next frame can only start after that callback arrives, and the present happens
+after it. On a healthy 60 Hz device the cadence still lands on one frame per
+vsync, but every hitch pushes demand past the interval and the loop falls back
+to back-to-back drawing (`frame_pacer.rs:92-100`), which fights the swapchain
+instead of absorbing the hitch. Fix: keep one callback armed while demand
+exists (post the next callback before rendering the current frame) and use the
+real display interval instead of the hardcoded 60 Hz
+(`frame_source.rs:61`). **[measure first]**
+
+**P2. Presentation is hardcoded to `Mailbox` with 2 frames in flight.**
+`gpui-mobile/src/android/window.rs:1217-1223` requests `PresentMode::Mailbox`;
+`gpui-pre-wgpu/src/wgpu_renderer.rs:464-477` falls back to `Fifo` when the
+surface does not support it and sets `desired_maximum_frame_latency: 2`. With
+`Fifo`, a frame that misses a vsync blocks the next `get_current_texture` for a
+whole interval, which turns 60 into 30. Verify which mode the device actually
+selects (`log::info!` the adapter and `surface.get_capabilities()` once) before
+changing it.
+
+**P3. The window is always opaque, but the renderer clears to transparent.**
+`jni.rs:774` and `host.rs:322` open the window with `transparent = false`;
+`AndroidWindow::background_appearance` is always `Opaque` and the setter is a
+no-op (`window.rs:1456-1466`). Meanwhile `WgpuRenderer::draw` clears to
+`wgpu::Color::TRANSPARENT` (`wgpu_renderer.rs:1224-1230`) and paints a
+transparent root (`themes/Tamuco_Dark.json:4`). Consequences: every frame blends
+the full window over nothing, and uncovered pixels are undefined on some
+drivers. Fix: clear to the theme background colour and force the root background
+opaque on Android; keep the transparent path for desktop blur only.
+
+**P4. Resize is a blocking, destructive operation.**
+`WgpuRenderer::update_drawable_size` calls `device.poll(Wait)` and destroys and
+recreates the path/MSAA textures (`wgpu_renderer.rs:1047-1071`,
+`gpui-mobile/src/android/window.rs:643-680`). Any surface resize during an
+animation (rotation, IME show/hide with `adjustResize`) produces a visible
+hitch. Keep it, but avoid resizing the surface for the keyboard when the client
+already shrinks its root by `keyboard_height`
+(`src/client/frames/main.rs:3180-3186`).
+
+**P5. No frame timing.** There is no instrumentation for render start, render
+duration, present duration, or dropped vsyncs. Only a 5 s heartbeat
+(`jni.rs:656-666`). See section 7.
+
+---
+
+## 4. Renderer cost model (`gpui-pre-wgpu`)
+
+Per frame, `record_frame` does all of this unconditionally:
+
+1. `write_instances` copies and uploads every primitive array (quads, shadows,
+   underlines, monochrome/subpixel/polychrome sprites)
+   (`wgpu_renderer.rs:1651-1688`).
+2. Creates a new bind group per array (`wgpu_renderer.rs:1977-1997`), plus one
+   per atlas texture and per path batch
+   (`wgpu_renderer.rs:1690-1758`, `1843-1853`).
+3. Writes the globals/gamma uniform buffers (3 `write_buffer` calls,
+   `wgpu_renderer.rs:1480-1494`).
+4. Opens the main render pass with `LoadOp::Clear` of the whole surface
+   (`wgpu_renderer.rs:1534-1547`).
+5. Draws batched primitives; **each path batch forces the main pass to end and
+   restart with `LoadOp::Load`** (`wgpu_renderer.rs:1563-1597`).
+
+### 4.1 The path pass is the dominant fixed cost
+
+When any `Path` primitive exists:
+
+- A **full-window intermediate texture** is allocated and kept
+  (`wgpu_renderer.rs:1408-1439`, `960-993`).
+- A **full-window 4x MSAA texture** is allocated for it
+  (`wgpu_renderer.rs:995-1021`) because `RenderingParameters` always picks the
+  highest supported sample count from `[4, 2, 1]`
+  (`wgpu_renderer.rs:2610-2614`). There is no public switch and no env
+  override.
+- The path pass **clears the whole MSAA texture to transparent** and resolves
+  the whole thing into the intermediate texture every frame
+  (`wgpu_renderer.rs:1899-1929`).
+- The resolved texture is then blended back per path bounds
+  (`wgpu_renderer.rs:1817-1857`).
+
+At 1080x2400 (2.59 M px), RGBA8:
+
+| step | traffic |
+| --- | --- |
+| 4x MSAA clear | ~41.5 MB |
+| resolve (read 4x, write 1x) | ~52 MB |
+| main pass store + reload around the path pass | ~21 MB |
+| path sprite composite (union of path bounds) | small |
+
+≈ 100 MB per frame, every frame that contains one canvas icon, one spinner, the
+drawer arrow, the server pencil, the password eye, or an audio slider. Budget
+phones have roughly 5-10 GB/s of achievable GPU bandwidth, so this pass alone
+can eat 10-20 ms. This matches the symptom: desktop fine, Android animations
+not.
+
+The client uses `canvas`/`PathBuilder` in:
+
+- `src/client/frames/menu.rs:400-409` — drawer back arrow
+- `src/client/frames/servers.rs:237-253` — server edit pencil
+- `src/client/frames/server_dialog.rs:512-524` — password eye
+- `src/client/frames/chat.rs:586-623` — pending spinner
+- `src/client/frames/chat.rs:1754-1760` — upload/download progress ring
+- `src/client/frames/chat.rs:1805-1823`, `1339-1350` — audio slider
+- `src/client/frames/chat.rs:1453-1458` — download progress ring
+
+The drawer and the server/settings dialogs are exactly the screens whose
+appearance animations the user reports as slow, and each contains at least one
+of these.
+
+Caveat: the account, chat and recovery dialogs contain no canvas at all, and the
+empty chat list contains none either, so their appearance animations cannot be
+explained by this pass. That is evidence for a second, path-independent cost
+(section 3.2: vsync/present, or otherwise unknown GPU work). The instrumentation
+in section 7 must separate the two before we decide how far to go with the patch.
+
+Fixes, in increasing effort:
+
+1. Vendor `gpui-pre-wgpu` via `[patch.crates-io]` and make the path sample
+   count configurable (env or `cfg(target_os = "android")`), defaulting to 2x or
+   1x on Android. This does not change the client code and is reversible.
+   **Done in this tree:** see `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md`.
+2. In the same patch, add a "direct paths" mode for `sample_count == 1`: draw
+   path vertices into the main pass instead of an intermediate texture. This
+   removes the pass break and the full-window clear/resolve entirely, at the
+   cost of aliased path edges. **Done in this tree**: Android defaults to
+   `sample_count = 1`, `direct_paths = true`; desktop keeps upstream
+   behaviour. `GPUI_PATH_SAMPLES` and `GPUI_PATHS_DIRECT` override both for
+   experiments. The analytic-coverage shader already antialiases edges, so
+   "aliased" here means "1x analytic AA" rather than "hard edges".
+3. Stop using canvas for assets that are visible during animation. The three
+   stress icons (drawer arrow, pencil, eye) can be small pre-rasterised images;
+   the hand-drawn source stays in the repo/generator. This is the only fix that
+   needs no third-party patch. Ask before changing the icon pipeline.
+
+### 4.2 What is *not* expensive
+
+- Rounded corners, borders, backgrounds: quads, one instanced draw
+  (`div.rs` paints borders with `outline()`; no paths).
+- `.opacity()`: it only multiplies primitive colours
+  (`gpui-pre/src/window.rs:4461-4477`); there is **no offscreen layer**.
+- Text shaping: two-frame cache keyed by text + font + runs
+  (`gpui-pre/src/text_system/line_layout.rs:478-595`); static text is not
+  reshaped per frame.
+- Avatar decoding: cached with a 2 s TTL (`src/client/avatar.rs:25-92`);
+  `path_exists` uses the shared TTL cache (`src/client/path_cache.rs`).
+- Images referenced by path (`img(path)`) are resolved and cached by GPUI; the
+  per-frame cost is a cache lookup.
+- Glyph atlas uploads happen on first use only
+  (`wgpu_atlas.rs:74-80,268-296`).
+
+---
+
+## 5. Client per-frame work
+
+`MainView::render` is the whole client. Everything below runs on every frame,
+including every animation frame.
+
+### 5.1 Guaranteed per-frame work
+
+| work | location | cost |
+| --- | --- | --- |
+| deep clone of `ClientConfig` (servers, profile, warnings) | `main.rs:3054` | allocations |
+| deep clone of `Theme` | `main.rs:3055` | small |
+| `adopt_server_metadata`: clone servers again + `net.metadata()` per server | `main.rs:3053,1616-1658` | locks, clones |
+| `sync_recovery`: clone all registration requests | `main.rs:3068,1660-1661` | lock, clone |
+| `sync_chat_dialog` per frame | `main.rs:3077` | lock, clones |
+| `net.chats` / `net.messages` / `history_status` | `main.rs:3079-3109` | locks, `Arc` |
+| `net.ensure_history` (lock check) | `main.rs:3115` | lock |
+| `chat::sync_upload_animations` (all attachments) | `main.rs:3158-3165` | scan |
+| `audio_player.sync()` | `main.rs:3166-3168` | platform query |
+| full chat list build (every row) | `chatlist.rs:109-200` | layout + paint |
+| full message list build (every loaded message + every pending) | `chat.rs:440-478` | layout + paint |
+| both mobile panes mounted during the slide | `main.rs:3198-3201` | 2x tree |
+
+The clones and locks are microseconds each on a phone. They are not the reason
+an empty client stutters, but they are easy to remove and they add up on the
+hot path. Recommended: keep the config in an `Arc` global (clone is a refcount
+bump), run `adopt_server_metadata` only when the server list or metadata
+changed, and cache `net.statuses()` for the duration of one frame.
+
+### 5.2 Lists are not virtualized
+
+- Chat list: `chatlist.rs:109` builds a row for every chat on every frame. Each
+  row checks the avatar path (`path_exists`, TTL-cached) and a cached file per
+  attachment (`chatlist.rs:254-256,318`). With a few hundred chats this is
+  thousands of elements per frame.
+- Message list: `chat.rs:440-478` builds every loaded message and every pending
+  message. History pages are 32 messages (`MAX_CHAT_HISTORY_MESSAGES`), but
+  `store_history` prepends pages and keeps everything
+  (`net.rs:1496` uses `Arc::make_mut` and merges). A user who scrolls up for a
+  while accumulates thousands of rows, all laid out and painted every frame,
+  including offscreen ones.
+- Neither list uses a windowed/virtualized renderer; GPUI's scroll view clips
+  but still builds the children.
+
+This is the main long-term scalability problem: frame cost grows with loaded
+history. It needs a virtualized row window (row heights are mostly uniform:
+text rows and attachment rows) plus a hard cap on retained history. Do this
+after the constant-cost GPU fixes, because it will not help the empty-client
+animation case.
+
+### 5.3 Mobile transition mounts both panes
+
+`main.rs:3192-3201` intentionally keeps the chat list mounted under the chat
+pane while the slide runs, so the reveal does not show a blank frame. That
+doubles layout and paint during the exact 200 ms the user is watching. A cheap
+alternative is to draw a filled `chat_list` rectangle behind the sliding pane
+and keep the list unmounted; the animation is short enough that the lack of
+detail is invisible, and the cost halves. Discuss before changing behaviour.
+
+### 5.4 Window background alpha 0
+
+`themes/Tamuco_Dark.json:4` has `"window_background": "#31333800"` and
+`main.rs:3305` paints it over the whole window. On desktop that is a blur
+experiment; on Android there is no blur, so the window is transparent. Besides
+the visual bug, the full-screen quad is blended instead of replacing. Android
+should ignore the alpha channel of `window_background` (or fall back to
+`colors.chat`).
+
+### 5.5 Startup and configuration
+
+- Themes/config are loaded once (`src/client/app.rs:64-91`); not a per-frame
+  problem.
+- The theme editor writes the theme file on every edit
+  (`src/client/frames/settings.rs:141-149`) and calls `cx.set_global` +
+  `cx.notify`. That is an edit-time cost, not animation.
+- `open_main_window` passes `window_background` from the config
+  (`app.rs:117`), but the Android backend ignores it (always opaque). Hide the
+  control on Android is already done (`settings.rs:249-251`); also make the
+  Android startup force the opaque background.
+
+### 5.6 Unconditional 500 ms full refresh
+
+`refresh_statuses` (`main.rs:3590-3603`) spawns a loop that calls `cx.refresh()`
+every 500 ms and never stops:
+
+```rust
+loop {
+    cx.refresh();
+    cx.background_executor().timer(Duration::from_millis(500)).await;
+}
+```
+
+`cx.refresh()` becomes `Effect::RefreshWindows` (`gpui-pre/src/app.rs:1421`),
+which sets `window.refreshing = true` for every window
+(`gpui-pre/src/app.rs:2283-2289`). `View::render`'s cache check rejects reuse
+while `refreshing` is set (`gpui-pre/src/view.rs:558`), so each tick is a full,
+uncached `MainView::render` + layout + prepaint.
+
+This exists to notice background worker updates (statuses, recovery state), but
+it is both a periodic multi-millisecond hitch and the reason the client never
+reaches an idle state where it draws nothing. Replace it with change detection:
+compare a `NetState` generation counter in `render`, or have the net worker
+`cx.notify()` the view when statuses actually change.
+
+---
+
+## 6. A budget for one animation frame at 1080x2400
+
+Numbers are estimates to guide work, not measurements.
+
+| stage | desktop | budget Android | notes |
+| --- | --- | --- | --- |
+| client layout + paint | 1-3 ms | 3-8 ms | grows with loaded rows |
+| scene upload + bind groups | <0.5 ms | 1-2 ms | 6+ arrays, 6+ bind groups |
+| main pass (quads, text sprites) | 1 ms | 2-4 ms | overdraw of the whole screen |
+| path pass (if any canvas) | 1-2 ms | **10-25 ms** | 4x MSAA + full resolve |
+| present / swapchain | 0 ms | 0-16 ms | Mailbox vs FIFO |
+| total | ~3-6 ms | 16-55 ms | 60 Hz budget is 16.7 ms |
+
+That is why the same code is smooth on Windows and not on Android.
+
+---
+
+## 7. Measurement plan (do this first)
+
+Static analysis cannot separate "client CPU" from "GPU" from "vsync". Add these
+three measurements before changing behaviour:
+
+1. **Frame interval and render duration (client, no third-party patch).**
+   In `MainView::render`, when a tween is running, record
+   `Instant::now()` at entry/exit, keep a 1 s ring, and `log::info!` the count,
+   average, p95, and max once per second. On Android this goes to logcat. This
+   answers: are animation frames 16.7 ms or 30-50 ms, and how much of that is
+   client CPU?
+2. **Scene primitive counts.** Log `quads / shadows / paths / sprites` sizes
+   once per second while animating. Confirms whether a canvas path is present
+   during the slow animations.
+3. **GPU/present cost.** Vendor `gpui-pre-wgpu` and add wall-clock timing around
+   `render_frame` (CPU encode), `queue.submit`, and `queue.present`. If
+   `submit + present` tracks the frame interval, it is GPU/swapchain; if the
+   encode time tracks it, it is CPU. For a true GPU time, `PERFETTO` /
+   `adb shell atrace gfx` around the app also works without code changes.
+
+Sketch for (1), kept out of the hot path by only sampling while a tween runs:
+
+```rust
+// MainView fields
+frame_stats: FrameStats, // last_frame_at, last_report_at, count, sum_us, max_us
+
+// start of MainView::render, after `let now = Instant::now();`
+let animating = self.chat_slide.is_animating(now)
+    || self.overlay_anim.is_animating(now)
+    || self.menu_anim.is_animating(now);
+if animating {
+    self.frame_stats.record(now);
+}
+// ... at the end, next to request_animation_frame()
+if animating && self.frame_stats.last_report_at.elapsed().as_secs() >= 1 {
+    let s = self.frame_stats.take_report();
+    log::info!("anim frames: n={} avg={:.1}ms p_max={:.1}ms", s.n, s.avg_ms, s.max_ms);
+}
+```
+
+The same block measured around the draw (or in a vendored renderer around
+`render_frame`/`submit`/`present`) separates client CPU from GPU/wait.
+
+Useful commands (user runs them, no GUI automation):
+
+```
+adb logcat -s tamuco:V gpui_mobile:V
+adb shell atrace -t 10 gfx view sched freq -a <package>
+adb shell dumpsys SurfaceFlinger --latency <surface-name>
+```
+
+Success criteria: an empty chat list with the drawer sliding must hold 60 fps
+(16.7 ms p95) and a dialog opening must not exceed one dropped frame.
+
+---
+
+## 8. Prioritized roadmap
+
+**P0 — instrumentation (small, safe).** Section 7. One build, one trace, then
+choose the real fix.
+
+**P1 — remove the path-pass fixed cost (biggest deterministic win).**
+- Vendor `gpui-pre-wgpu` via `[patch.crates-io]`; add a path sample-count
+  override and default it to 1-2 on Android; optionally add direct-to-main-pass
+  paths for sample count 1.
+- Expected: removes 10-25 ms/frame on every frame with an icon; makes drawer
+  and dialog animations GPU-light even before touching the client.
+- **DONE:** `vendor/gpui-pre-wgpu` (see `TAMUCO_PATCHES.md`). Android now
+  defaults to 1x direct paths, so frames with canvases no longer allocate or
+  touch the full-window intermediate/MSAA targets. Needs an on-device
+  measurement to quantify (P0 is still open).
+
+**P2 — frame pipeline polish.**
+- Pipeline the vsync callback (one armed while demand exists), use the real
+  refresh rate, and log the selected present mode once.
+- Measure before/after; keep `Mailbox` only if the device supports it.
+
+**P3 — client constant costs (small, safe).**
+- Replace the 500 ms `cx.refresh()` loop with change detection (section 5.6).
+- `Arc` config/theme globals; stop cloning `ClientConfig` every frame.
+- Run `adopt_server_metadata` only on change; cache `net.statuses()` per frame.
+- Force an opaque Android root; drop the alpha-0 background from the Android
+  theme path.
+- Avoid the surface resize triggered by the IME if the client already shrinks
+  the root.
+
+**P4 — list virtualization and history cap (large).**
+- Windowed chat list and message list driven by `ScrollHandle` offsets, with a
+  measured row-height model.
+- Cap retained history per chat (e.g. keep the newest N pages, drop pages far
+  from the viewport) so the per-frame cost stops growing.
+- Revisit the dual-pane mount during the mobile slide: either a flat placeholder
+  or a cached snapshot.
+
+**P5 — assets and typography (product decision).**
+- Replace the three animated-canvas icons with small pre-rasterised images,
+  keeping the hand-drawn sources in a generator; this removes the path pass
+  without patching wgpu.
+- Keep the current font fallback strategy: the tofu problem is solved by not
+  relying on system glyphs for UI icons.
+
+---
+
+## 9. File index
+
+| file | why it matters |
+| --- | --- |
+| `src/client/frames/main.rs` | whole-window render, per-frame clones, transitions |
+| `src/client/frames/chat.rs` | message list, canvases, animation-driven repaints |
+| `src/client/frames/chatlist.rs` | non-virtualized chat list |
+| `src/client/frames/menu.rs` | drawer + canvas arrow |
+| `src/client/frames/settings.rs` | theme editor, desktop-only background control |
+| `src/client/animation.rs` | render-driven tween clock |
+| `src/client/net.rs` | per-frame locks, `Arc` snapshots, history growth |
+| `src/client/avatar.rs`, `path_cache.rs` | avatar/file TTL caching |
+| `src/client/app.rs`, `mobile.rs` | Android startup, window options |
+| `themes/Tamuco_Dark.json` | alpha-0 window background |
+| gpui-mobile `src/android/frame_source.rs` | demand + vsync pacing |
+| gpui-mobile `src/frame_pacer.rs` | one-frame-per-vsync policy |
+| gpui-mobile `src/android/window.rs` | surface creation, Mailbox, draw |
+| gpui-pre-wgpu `src/wgpu_renderer.rs` | MSAA, path pass, bind groups, present |
+| `vendor/gpui-pre-wgpu/src/wgpu_renderer.rs` | vendored renderer with configurable direct paths |
+| `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` | exact diff against upstream 0.3.12 |
+| gpui-pre `src/text_system/line_layout.rs` | text cache |
