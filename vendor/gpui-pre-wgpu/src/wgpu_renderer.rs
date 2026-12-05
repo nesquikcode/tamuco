@@ -260,13 +260,30 @@ struct FrameStats {
     present: Duration,
     interval: Duration,
     max_interval: Duration,
+    /// Once per window: how long the GPU took to finish the probed frame,
+    /// measured by waiting for its submission before presenting it.
+    probe_gpu: Option<Duration>,
+    /// `present` duration of the same probed frame.
+    probe_present: Option<Duration>,
 }
 
 impl FrameStats {
     fn take_interval(&mut self, now: Instant) -> Option<Duration> {
-        let interval = self.last_draw.map(|last| now.saturating_duration_since(last));
+        let interval = self
+            .last_draw
+            .map(|last| now.saturating_duration_since(last));
         self.last_draw = Some(now);
         interval
+    }
+
+    /// Whether this frame should wait for the GPU before presenting, so the
+    /// summary can report the real GPU cost of the scene. The wait changes
+    /// the timing of that one frame, which is why it happens once per window.
+    fn wants_probe(&self) -> bool {
+        self.probe_gpu.is_none()
+            && self
+                .window_start
+                .is_some_and(|start| start.elapsed() >= Duration::from_secs(2))
     }
 
     fn record(
@@ -293,11 +310,17 @@ impl FrameStats {
 
         let frames = self.frames.max(1) as f64;
         let per_frame_ms = |total: Duration| total.as_secs_f64() * 1000.0 / frames;
+        let probe_gpu = self
+            .probe_gpu
+            .map_or(-1.0, |gpu| gpu.as_secs_f64() * 1000.0);
+        let probe_present = self
+            .probe_present
+            .map_or(-1.0, |present| present.as_secs_f64() * 1000.0);
         // Android always logs; other platforms only on request, so a desktop
         // session does not flood its log while an animation runs.
         if cfg!(target_os = "android") || std::env::var_os("GPUI_FRAME_STATS").is_some() {
             log::info!(
-                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms interval={:.2}ms max_interval={:.2}ms",
+                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms",
                 self.frames,
                 self.frames as f64 / elapsed.as_secs_f64(),
                 per_frame_ms(self.acquire),
@@ -305,6 +328,8 @@ impl FrameStats {
                 per_frame_ms(self.present),
                 per_frame_ms(self.interval),
                 self.max_interval.as_secs_f64() * 1000.0,
+                probe_gpu,
+                probe_present,
             );
         }
 
@@ -533,16 +558,26 @@ impl WgpuRenderer {
             );
         }
 
+        // Android: the platform lobby asks for `Mailbox`, but on Mali the
+        // present call then blocks until the compositor releases a buffer,
+        // serialising the CPU and GPU. FIFO is mandated by the Vulkan spec,
+        // is vsync-aligned and gives a steady cadence; the frame pacer
+        // already limits demand.
+        #[cfg(target_os = "android")]
+        let present_mode = wgpu::PresentMode::Fifo;
+        #[cfg(not(target_os = "android"))]
+        let present_mode = config
+            .preferred_present_mode
+            .filter(|mode| surface_caps.present_modes.contains(mode))
+            .unwrap_or(wgpu::PresentMode::Fifo);
+
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
             color_space: wgpu::SurfaceColorSpace::Auto,
             width: clamped_width.max(1),
             height: clamped_height.max(1),
-            present_mode: config
-                .preferred_present_mode
-                .filter(|mode| surface_caps.present_modes.contains(mode))
-                .unwrap_or(wgpu::PresentMode::Fifo),
+            present_mode,
             desired_maximum_frame_latency: 2,
             alpha_mode,
             view_formats: vec![],
@@ -572,12 +607,14 @@ impl WgpuRenderer {
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
         log::info!(
-            "gpui-wgpu surface: {}x{} format={:?} present_mode={:?} alpha_mode={:?}",
+            "gpui-wgpu surface: {}x{} format={:?} present_mode={:?} alpha_mode={:?} transparent={} latency={}",
             surface_config.width,
             surface_config.height,
             surface_config.format,
             surface_config.present_mode,
             surface_config.alpha_mode,
+            config.transparent,
+            surface_config.desired_maximum_frame_latency,
         );
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
 
@@ -1309,24 +1346,45 @@ impl WgpuRenderer {
         let premultiplied_alpha =
             self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
         let render_started = Instant::now();
-        if let Err(error) = core.render_frame(
+        let submission = match core.render_frame(
             scene,
             &frame_view,
             size,
             premultiplied_alpha,
             wgpu::Color::TRANSPARENT,
         ) {
-            log::error!("{error:#}");
-            return false;
-        }
+            Ok(submission) => submission,
+            Err(error) => {
+                log::error!("{error:#}");
+                return false;
+            }
+        };
         let render = render_started.elapsed();
+
+        // Once per summary window, wait for this frame's GPU work to finish
+        // before presenting. `present` can block either because the GPU is
+        // still busy or because the compositor has no free buffer; measuring
+        // the GPU separately tells the two apart.
+        let probe_gpu = if self.frame_stats.wants_probe() {
+            let probe_started = Instant::now();
+            let _ = core.resources.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(submission),
+                timeout: Some(Duration::from_millis(250)),
+            });
+            Some(probe_started.elapsed())
+        } else {
+            None
+        };
 
         let present_started = Instant::now();
         core.resources.queue.present(frame);
         let present = present_started.elapsed();
 
-        self.frame_stats
-            .record(acquire, render, present, interval);
+        if probe_gpu.is_some() {
+            self.frame_stats.probe_gpu = probe_gpu;
+            self.frame_stats.probe_present = Some(present);
+        }
+        self.frame_stats.record(acquire, render, present, interval);
         true
     }
 }

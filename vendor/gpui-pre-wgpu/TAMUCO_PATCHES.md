@@ -54,9 +54,34 @@ rasterizing them onto a transparent intermediate and compositing that once.
 
 Every two seconds (always on Android, or with `GPUI_FRAME_STATS=1` elsewhere)
 it logs one `gpui-wgpu frames=… fps=… acquire=…ms render=…ms present=…ms
-interval=…ms max_interval=…ms` line. The renderer creation log also includes the
-surface size, format, present mode and alpha mode. This distinguishes a
-CPU-bound frame, a vsync wait and a throttled swapchain without a profiler.
+interval=…ms max_interval=…ms probe_gpu=…ms probe_present=…ms` line. The
+renderer creation log also includes the surface size, format, present mode and
+alpha mode. This distinguishes a CPU-bound frame, a vsync wait and a throttled
+swapchain without a profiler.
+
+`present` can block for two very different reasons: the GPU has not finished
+the submitted frame, or the compositor has no free buffer. To tell them apart,
+once per summary window the renderer waits for that frame's `SubmissionIndex`
+(`Device::poll` with a 250 ms cap) *before* presenting. The resulting
+`probe_gpu` is the real GPU cost of the scene, and `probe_present` is what the
+same frame then spent in present. `probe_gpu=-1.00` means the window did not
+get a probe sample.
+
+## Android presents with FIFO
+
+`gpui-mobile` asks for `PresentMode::Mailbox`. On the Mali-G57 of a realme 8i
+that makes `vkQueuePresentKHR` block for 20–27 ms per animated frame while the
+CPU encode costs ~1.5 ms, which serialises the tick with the swapchain and
+leaves the UI at ~27 fps. The renderer therefore configures
+`PresentMode::Fifo` on Android: FIFO is mandated by the spec, is vsync-aligned
+and keeps a steady cadence, and the platform's frame pacer already limits how
+often a frame is requested. The `probe_gpu` sample below tells whether the same
+stall is real GPU execution (probe close to `present`) or a blocked present
+(probe near zero); if it is the latter, FIFO should recover the frame rate.
+
+The creation log also reports `transparent=` and `latency=`, so a translucent
+window (which forces SurfaceFlinger into GPU composition) is visible in the
+same line as the surface format.
 
 This instrumentation is diagnostic and can be deleted once Android frame pacing
 is settled.

@@ -120,12 +120,16 @@ real display interval instead of the hardcoded 60 Hz
 
 **P2. Presentation is hardcoded to `Mailbox` with 2 frames in flight.**
 `gpui-mobile/src/android/window.rs:1217-1223` requests `PresentMode::Mailbox`;
-`gpui-pre-wgpu/src/wgpu_renderer.rs:464-477` falls back to `Fifo` when the
-surface does not support it and sets `desired_maximum_frame_latency: 2`. With
-`Fifo`, a frame that misses a vsync blocks the next `get_current_texture` for a
-whole interval, which turns 60 into 30. Verify which mode the device actually
-selects (`log::info!` the adapter and `surface.get_capabilities()` once) before
-changing it.
+`gpui-pre-wgpu/src/wgpu_renderer.rs` falls back to `Fifo` when the surface does
+not support it and sets `desired_maximum_frame_latency: 2` (wgpu then asks for
+`latency + 1 = 3` swapchain images). Measured on a realme 8i (Mali-G57 MC2,
+Vulkan), a release build during a drawer animation reports
+`acquire=0.15ms render=1.1-1.9ms present=20-27ms interval=36-38ms` — about
+27 fps. The whole stall is in `vkQueuePresentKHR`, while the CPU encodes the
+frame in under 2 ms. The renderer now configures `Fifo` on Android and logs
+`probe_gpu` once per summary window (see `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md`):
+a probe close to `present` means real GPU execution, a probe near zero means
+the present call was blocked on the swapchain. The next logcat decides which.
 
 **P3. The window is always opaque, but the renderer clears to transparent.**
 `jni.rs:774` and `host.rs:322` open the window with `transparent = false`;
@@ -463,9 +467,20 @@ choose the real fix.
   measurement to quantify (P0 is still open).
 
 **P2 — frame pipeline polish.**
-- Pipeline the vsync callback (one armed while demand exists), use the real
-  refresh rate, and log the selected present mode once.
-- Measure before/after; keep `Mailbox` only if the device supports it.
+- **Measured:** the pacer is *not* capped at 60 Hz — it waits on the real
+  `AChoreographer` vsync, so a 120 Hz panel can serve 120 frames/s. The
+  hardcoded `REFRESH_INTERVAL = 16.667 ms` is only the "frame overran the
+  interval, serve it now" threshold, not a cap.
+- **Measured:** the frame-time summary puts the whole animated-frame stall in
+  `present` (20-27 ms) while CPU encode is 1.1-1.9 ms, so the ~10 ms left in
+  `interval` is the vsync wait, not hidden client work.
+- **In progress:** configure `Fifo` on Android and log `probe_gpu` to tell GPU
+  execution apart from a blocked present. Next release build decides whether to
+  keep FIFO, revert to Mailbox, or reduce GPU work.
+- Still open: pipeline the vsync callback (arm the next one while demand
+  exists) instead of posting it from inside the frame.
+- Still open: pass the real refresh rate to the pacer instead of the 60 Hz
+  fallback constant.
 
 **P3 — client constant costs (small, safe).**
 - Replace the 500 ms `cx.refresh()` loop with change detection (section 5.6).
