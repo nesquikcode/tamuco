@@ -61,7 +61,7 @@ impl ThemeEditDraft {
             .iter()
             .map(|(key, color)| ColorRow {
                 key,
-                value: color.0.clone(),
+                value: normalize_hex(&color.0).unwrap_or_else(|| color.0.clone()),
             })
             .collect();
 
@@ -98,10 +98,10 @@ impl ThemeEditDraft {
         let mut error = None;
 
         for (index, row) in self.rows.iter().enumerate() {
-            match parse_hex_color(&row.value) {
-                Some(_) => {
+            match normalize_hex(&row.value) {
+                Some(value) => {
                     if let Some(slot) = theme.colors.color_mut(index) {
-                        *slot = HexColor::new(row.value.trim());
+                        *slot = HexColor::new(value);
                     }
                 }
                 None => {
@@ -255,7 +255,7 @@ fn appearance_body(
                 div()
                     .text_size(px(theme.metrics.small_font_size))
                     .text_color(theme.colors.text_muted.rgba())
-                    .child("Tap a value and type a hex color. Changes apply immediately."),
+                    .child("Tap a value and type #RRGGBBAA. The last two digits are opacity."),
             );
 
         if let Some(error) = edit.error.as_deref() {
@@ -300,7 +300,7 @@ fn appearance_body(
                             format!("theme-color-{index}"),
                             theme,
                             value.to_string(),
-                            "#RRGGBB",
+                            "#RRGGBBAA",
                         )
                         .focused(focused)
                         .editing(edit.cursor())
@@ -383,7 +383,7 @@ fn window_background_section(
             div()
                 .text_size(px(theme.metrics.small_font_size))
                 .text_color(theme.colors.text_muted.rgba())
-                .child("Transparent and blurred show through where theme colors have alpha."),
+                .child("Set a color's last hex digits below ff to let the window show through."),
         )
 }
 
@@ -433,6 +433,20 @@ fn info_row(label: &'static str, value: &str, theme: &Theme) -> Div {
                 .text_color(theme.colors.text_primary.rgba())
                 .child(value.to_string()),
         )
+}
+
+/// Expands any accepted form to `#RRGGBBAA`, so the editor always shows the
+/// opacity digits even when the theme file stores plain RGB.
+fn normalize_hex(value: &str) -> Option<String> {
+    let color = parse_hex_color(value)?;
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Some(format!(
+        "#{:02x}{:02x}{:02x}{:02x}",
+        channel(color.r),
+        channel(color.g),
+        channel(color.b),
+        channel(color.a)
+    ))
 }
 
 fn field_label(key: &'static str) -> String {
@@ -490,7 +504,7 @@ mod tests {
         let (theme, error) = draft.preview();
 
         assert!(error.is_none());
-        assert_eq!(theme.colors.chat_list.0, "#123456");
+        assert_eq!(theme.colors.chat_list.0, "#123456ff");
         assert_eq!(base.colors.chat_list.0, "#2b2d31");
     }
 
