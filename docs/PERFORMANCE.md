@@ -30,10 +30,11 @@ Items marked **[measure]** need a device trace before we change behaviour.
    overruns the refresh interval stops pacing and the renderer runs
    back-to-back against a Mailbox/FIFO swapchain. This produces the
    characteristic "smooth, then stutter, then catch up" behaviour. **[measure]**
-5. The client itself has real per-frame waste (deep `ClientConfig` clone, chat
-   list and message list rebuilt in full, no virtualization, unbounded history,
-   both mobile panes mounted during the slide). Those dominate only on content
-   heavy screens; they are not why an empty client animates badly.
+5. The client itself has real per-frame waste (deep `ClientConfig` clone,
+   unbounded history, both mobile panes mounted during the slide). The lists
+   are now virtualized, so loaded history no longer adds per-frame work; the
+   remaining costs dominate only on content-heavy screens and are not why an
+   empty client animates badly.
 6. The theme in `themes/Tamuco_Dark.json` sets the window background to
    `#31333800` (alpha 0). On Android there is no blur, so the window is
    transparent and every frame blends the full screen over a transparent clear.
@@ -275,8 +276,8 @@ including every animation frame.
 | `net.ensure_history` (lock check) | `main.rs:3115` | lock |
 | `chat::sync_upload_animations` (all attachments) | `main.rs:3158-3165` | scan |
 | `audio_player.sync()` | `main.rs:3166-3168` | platform query |
-| full chat list build (every row) | `chatlist.rs:109-200` | layout + paint |
-| full message list build (every loaded message + every pending) | `chat.rs:440-478` | layout + paint |
+| chat list build (only visible rows now) | `chatlist.rs:66-160` | layout + paint |
+| message list build (only visible rows now) | `chat.rs:376-498` | layout + paint |
 | both mobile panes mounted during the slide | `main.rs:3198-3201` | 2x tree |
 
 The clones and locks are microseconds each on a phone. They are not the reason
@@ -285,26 +286,31 @@ hot path. Recommended: keep the config in an `Arc` global (clone is a refcount
 bump), run `adopt_server_metadata` only when the server list or metadata
 changed, and cache `net.statuses()` for the duration of one frame.
 
-### 5.2 Lists are not virtualized
+### 5.2 Lists were not virtualized (fixed)
 
-- Chat list: `chatlist.rs:109` builds a row for every chat on every frame. Each
-  row checks the avatar path (`path_exists`, TTL-cached) and a cached file per
-  attachment (`chatlist.rs:254-256,318`). With a few hundred chats this is
-  thousands of elements per frame.
-- Message list: `chat.rs:440-478` builds every loaded message and every pending
+- Chat list: `chatlist.rs` used to build a row for every chat on every frame.
+  With a few hundred chats this was thousands of elements per frame, each
+  re-checking avatar paths and cached attachment files.
+- Message list: `chat.rs` used to build every loaded message and every pending
   message. History pages are 32 messages (`MAX_CHAT_HISTORY_MESSAGES`), but
-  `store_history` prepends pages and keeps everything
-  (`net.rs:1496` uses `Arc::make_mut` and merges). A user who scrolls up for a
-  while accumulates thousands of rows, all laid out and painted every frame,
-  including offscreen ones.
-- Neither list uses a windowed/virtualized renderer; GPUI's scroll view clips
-  but still builds the children.
+  `store_history` prepends pages and keeps everything, so a user who scrolled
+  up for a while accumulated thousands of rows, all laid out and painted every
+  frame.
 
-This is the main long-term scalability problem: frame cost grows with loaded
-history. It needs a virtualized row window (row heights are mostly uniform:
-text rows and attachment rows) plus a hard cap on retained history. Do this
-after the constant-cost GPU fixes, because it will not help the empty-client
-animation case.
+**Fixed.** Both lists now use GPUI's windowed `List` element. `MainView` keeps
+one `ListState` per list and reconciles the cached row count on each frame:
+- a chat switch resets the list and re-engages tail following;
+- an appended message (or outbox row) is a `splice` at the end;
+- a prepended history page is a `splice` at index 1 (right after the history
+  control), which shifts the scroll anchor by the inserted count so the reader
+  stays on the same message;
+- the message list's scroll handler reports when the history control is
+  visible, which triggers the next page request.
+
+Only rows in the viewport plus the list's overdraw are built and laid out, so
+frame cost no longer grows with loaded history. Retained history is still
+unbounded in memory (`net.rs:1496`); a cap is still worth adding eventually,
+but it no longer affects per-frame cost.
 
 ### 5.3 Mobile transition mounts both panes
 
@@ -476,12 +482,14 @@ choose the real fix.
   the root.
 
 **P4 — list virtualization and history cap (large).**
-- Windowed chat list and message list driven by `ScrollHandle` offsets, with a
-  measured row-height model.
-- Cap retained history per chat (e.g. keep the newest N pages, drop pages far
-  from the viewport) so the per-frame cost stops growing.
-- Revisit the dual-pane mount during the mobile slide: either a flat placeholder
-  or a cached snapshot.
+- Windowed chat list and message list. **Done:** both use `ListState`, keep
+  tail-following for new messages, and splice prepended history pages without
+  moving the reader's viewport.
+- Still open: cap retained history per chat (e.g. keep the newest N pages, drop
+  pages far from the viewport) so memory stops growing even though per-frame
+  cost no longer does.
+- Still open: revisit the dual-pane mount during the mobile slide (flat
+  placeholder or cached snapshot).
 
 **P5 — assets and typography (product decision).**
 - Replace the three animated-canvas icons with small pre-rasterised images,
@@ -498,7 +506,7 @@ choose the real fix.
 | --- | --- |
 | `src/client/frames/main.rs` | whole-window render, per-frame clones, transitions |
 | `src/client/frames/chat.rs` | message list, canvases, animation-driven repaints |
-| `src/client/frames/chatlist.rs` | non-virtualized chat list |
+| `src/client/frames/chatlist.rs` | virtualized chat list |
 | `src/client/frames/menu.rs` | drawer + canvas arrow |
 | `src/client/frames/settings.rs` | theme editor, desktop-only background control |
 | `src/client/animation.rs` | render-driven tween clock |

@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, Bounds, Context, Div, ElementId, Image, ObjectFit, PathBuilder,
-    Pixels, Rgba, ScrollHandle, StyledImage, Window, canvas, div, ease_in_out, fill, img, point,
-    prelude::*, px, size,
+    Animation, AnimationExt, Bounds, Context, Div, ElementId, Image, ListState, ObjectFit,
+    PathBuilder, Pixels, Rgba, StyledImage, WeakEntity, Window, canvas, div, ease_in_out, fill,
+    img, list, point, prelude::*, px, size,
 };
 use sha2::Digest;
 use uuid::Uuid;
@@ -18,7 +18,7 @@ use crate::client::avatar;
 use crate::client::display;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::{
-    EditTarget, MainView, field_activate, field_context, field_drag,
+    EditTarget, MainView, field_activate, field_context, field_drag, view_listener,
 };
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
@@ -211,9 +211,10 @@ pub fn pending_attachment(path: &Path) -> Result<PendingAttachment, String> {
 pub fn render(
     theme: &Theme,
     chat: &ClientChat,
-    messages: &[ClientMessage],
+    messages: &Arc<Vec<ClientMessage>>,
+    pending: &[PendingMessage],
     history: &ChatHistoryStatus,
-    scroll: &ScrollHandle,
+    list_state: &ListState,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     draft: &str,
@@ -224,7 +225,7 @@ pub fn render(
     own_uuid: Option<Uuid>,
     max_message_width: f32,
     error: Option<&str>,
-    net: &NetState,
+    net: &Arc<NetState>,
     mobile: bool,
     cx: &mut Context<MainView>,
 ) -> Div {
@@ -237,20 +238,21 @@ pub fn render(
         .h_full()
         .min_w(px(0.0))
         .bg(theme.colors.chat.rgba())
-        .child(header(theme, chat, net, mobile, cx))
+        .child(header(theme, chat, net.as_ref(), mobile, cx))
         .child(message_list(
             theme,
             chat.uuid,
             messages,
+            pending,
             history,
-            scroll,
+            list_state,
             server_index,
             own_uuid,
             max_message_width,
             audio_state,
             slider_bounds,
             net,
-            cx,
+            cx.weak_entity(),
         ))
         .child(input_area(
             theme,
@@ -261,7 +263,7 @@ pub fn render(
             server_index,
             can_send,
             error,
-            net,
+            net.as_ref(),
             cx,
         ))
 }
@@ -376,41 +378,34 @@ fn header(
 fn message_list(
     theme: &Theme,
     chat_uuid: Uuid,
-    messages: &[ClientMessage],
+    messages: &Arc<Vec<ClientMessage>>,
+    pending: &[PendingMessage],
     history: &ChatHistoryStatus,
-    scroll: &ScrollHandle,
+    list_state: &ListState,
     server_index: Option<usize>,
     own_uuid: Option<Uuid>,
     max_message_width: f32,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
-    net: &NetState,
-    cx: &mut Context<MainView>,
-) -> gpui::Stateful<Div> {
-    let mut list = div()
-        .id("message-scroll")
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .overflow_y_scroll()
-        .track_scroll(scroll)
-        .on_scroll(cx.listener(MainView::message_scrolled))
-        .gap(px(theme.metrics.small_spacing))
-        .px(px(theme.metrics.spacing))
-        .py(px(theme.metrics.small_spacing));
+    net: &Arc<NetState>,
+    view: WeakEntity<MainView>,
+) -> gpui::AnyElement {
+    // The list owns the scroll container: only rows inside the viewport (plus
+    // a small overdraw) are built and laid out, so a long history costs the
+    // same per frame as a short one.
+    let theme = theme.clone();
+    let messages = messages.clone();
+    let pending = pending.to_vec();
+    let history = history.clone();
+    let audio_state = audio_state.cloned();
+    let slider_bounds = slider_bounds.clone();
+    let net = net.clone();
+    let gap = theme.metrics.small_spacing;
+    let horizontal_padding = theme.metrics.spacing;
+    let vertical_padding = theme.metrics.small_spacing;
 
-    // Always the first child: message rows are offset by one index when the
-    // view restores the scroll position after prepending an older page.
-    list = list.child(history_control(theme, history, cx));
-
-    let pending: Vec<PendingMessage> = server_index
-        .map(|index| net.pending_messages(index))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|message| message.chat == chat_uuid)
-        .collect();
-
+    // Nothing to show yet: keep the plain centered hint (with the history
+    // control, so a retry stays reachable) instead of an empty virtual list.
     if messages.is_empty() && pending.is_empty() {
         let text = if history.loading {
             "Загрузка истории…"
@@ -419,65 +414,87 @@ fn message_list(
         } else {
             "Пока нет сообщений"
         };
-        return list.child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child(text),
-        );
+        return div()
+            .id("message-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(vertical_padding))
+            .px(px(horizontal_padding))
+            .py(px(vertical_padding))
+            .child(history_control(&theme, &history, &view))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_muted.rgba())
+                    .child(text),
+            )
+            .into_any_element();
     }
 
-    // Only the newest received message fades in. Older rows keep their plain
-    // element, so loading a page or opening a chat does not animate the whole
-    // history at once. Own messages are skipped: while the server echo is
-    // pending the outbox row is already on screen, and animating the confirmed
-    // copy would make the bubble blink.
+    // Item 0 is the history control; the view's sync keeps that offset in
+    // step with prepended pages.
     let last_index = messages.len().saturating_sub(1);
-    for (index, message) in messages.iter().enumerate() {
-        let row = message_row(
-            theme,
-            message,
-            server_index,
-            own_uuid,
-            max_message_width,
-            audio_state,
-            slider_bounds,
-            net,
-            cx,
-        );
-        let animate = index == last_index && own_uuid != Some(message.uuid);
-        if animate {
-            list = list.child(fade_in_row(
-                row,
-                format!("message-{}-{}", chat_uuid, message.uuid),
-            ));
+    let view = view.clone();
+    list(list_state.clone(), move |ix, _window, _cx| {
+        let row = if ix == 0 {
+            history_control(&theme, &history, &view).into_any_element()
+        } else if ix <= messages.len() {
+            let index = ix - 1;
+            let message = &messages[index];
+            let row = message_row(
+                &theme,
+                message,
+                server_index,
+                own_uuid,
+                max_message_width,
+                audio_state.as_ref(),
+                &slider_bounds,
+                net.as_ref(),
+                &view,
+            );
+            // Only the newest received message fades in. Older rows keep their
+            // plain element, so loading a page or opening a chat does not
+            // animate the whole history at once. Own messages are skipped
+            // while the outbox row is on screen to avoid a blink on echo.
+            if index == last_index && own_uuid != Some(message.uuid) {
+                fade_in_row(row, format!("message-{}-{}", chat_uuid, message.uuid))
+                    .into_any_element()
+            } else {
+                row.into_any_element()
+            }
         } else {
-            list = list.child(row);
-        }
-    }
+            let message = &pending[ix - 1 - messages.len()];
+            fade_in_row(
+                pending_row(
+                    &theme,
+                    message,
+                    server_index,
+                    max_message_width,
+                    audio_state.as_ref(),
+                    &slider_bounds,
+                    net.as_ref(),
+                    &view,
+                ),
+                format!("pending-{}-{}", chat_uuid, message.client_msg_id),
+            )
+            .into_any_element()
+        };
 
-    for message in &pending {
-        let row = pending_row(
-            theme,
-            message,
-            server_index,
-            max_message_width,
-            audio_state,
-            slider_bounds,
-            net,
-            cx,
-        );
-        list = list.child(fade_in_row(
-            row,
-            format!("pending-{}-{}", chat_uuid, message.client_msg_id),
-        ));
-    }
-
-    list
+        // The list lays items out back to back; spacing lives on the wrapper
+        // instead of a flex gap.
+        div().pb(px(gap)).child(row).into_any_element()
+    })
+    .flex_1()
+    .min_h(px(0.0))
+    .px(px(horizontal_padding))
+    .py(px(vertical_padding))
+    .into_any_element()
 }
 
 /// Applies the shared message entrance animation: fade in and rise a few
@@ -498,7 +515,7 @@ fn pending_row(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> Div {
     let mut bubble = div()
         .flex()
@@ -537,7 +554,7 @@ fn pending_row(
             audio_state,
             slider_bounds,
             net,
-            cx,
+            view,
         ));
     }
 
@@ -640,7 +657,7 @@ fn paint_spinner(bounds: Bounds<Pixels>, phase: f32, color: Rgba, window: &mut W
     }
 }
 
-fn history_control(theme: &Theme, history: &ChatHistoryStatus, cx: &mut Context<MainView>) -> Div {
+fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity<MainView>) -> Div {
     let row = div()
         .flex()
         .items_center()
@@ -664,7 +681,7 @@ fn history_control(theme: &Theme, history: &ChatHistoryStatus, cx: &mut Context<
                 .text_color(theme.colors.text_secondary.rgba())
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .on_click(cx.listener(|view, _: &gpui::ClickEvent, _, cx| {
+                .on_click(view_listener(view, |view, _: &gpui::ClickEvent, _, cx| {
                     view.retry_history(cx);
                 }))
                 .child("Повторить"),
@@ -681,7 +698,7 @@ fn history_control(theme: &Theme, history: &ChatHistoryStatus, cx: &mut Context<
                 .text_color(theme.colors.text_secondary.rgba())
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .on_click(cx.listener(|view, _: &gpui::ClickEvent, _, cx| {
+                .on_click(view_listener(view, |view, _: &gpui::ClickEvent, _, cx| {
                     view.load_older_history(cx);
                 }))
                 .child("Загрузить ещё"),
@@ -703,7 +720,7 @@ fn message_row(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> Div {
     let author = display::user_name(Some(&message.author.text), message.uuid);
     let own = own_uuid == Some(message.uuid);
@@ -752,7 +769,7 @@ fn message_row(
             audio_state,
             slider_bounds,
             net,
-            cx,
+            view,
         ));
     }
 
@@ -790,7 +807,7 @@ fn attachment_view(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> gpui::AnyElement {
     let element = match attachment {
         Attachments::Photo {
@@ -819,7 +836,7 @@ fn attachment_view(
             },
             server_index,
             net,
-            cx,
+            view,
         ),
         Attachments::PhotoFile {
             file_sha256,
@@ -843,7 +860,7 @@ fn attachment_view(
             },
             server_index,
             net,
-            cx,
+            view,
         ),
         Attachments::Video {
             file_sha256,
@@ -872,7 +889,7 @@ fn attachment_view(
             },
             server_index,
             net,
-            cx,
+            view,
         ),
         Attachments::Audio {
             file_sha256,
@@ -889,13 +906,13 @@ fn attachment_view(
             audio_state,
             slider_bounds,
             net,
-            cx,
+            view,
         ),
         Attachments::File {
             file_sha256,
             name,
             size,
-        } => file_tile(theme, file_sha256, name, *size, server_index, net, cx),
+        } => file_tile(theme, file_sha256, name, *size, server_index, net, view),
         Attachments::PhotoUrl { .. } => attachment_label_chip(theme, "Фотография"),
     };
 
@@ -958,7 +975,7 @@ fn media_tile(
     media: MediaTile<'_>,
     server_index: Option<usize>,
     net: &NetState,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> gpui::AnyElement {
     let cached = server_index.is_some_and(|_| net.cached_file(media.sha256).is_some());
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
@@ -1034,9 +1051,12 @@ fn media_tile(
 
     let sha256 = media.sha256.to_string();
     let size = media.size;
-    tile.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
-        view.attachment_clicked(server_index, &sha256, size, cx);
-    }))
+    tile.on_click(view_listener(
+        view,
+        move |view, _: &gpui::ClickEvent, _, cx| {
+            view.attachment_clicked(server_index, &sha256, size, cx);
+        },
+    ))
     .into_any_element()
 }
 
@@ -1079,7 +1099,7 @@ fn file_tile(
     size: u64,
     server_index: Option<usize>,
     net: &NetState,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> gpui::AnyElement {
     let cached = server_index.is_some_and(|_| net.cached_file(sha256).is_some());
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, sha256));
@@ -1166,9 +1186,12 @@ fn file_tile(
     }
 
     let sha256 = sha256.to_string();
-    row.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
-        view.attachment_clicked(server_index, &sha256, Some(size), cx);
-    }))
+    row.on_click(view_listener(
+        view,
+        move |view, _: &gpui::ClickEvent, _, cx| {
+            view.attachment_clicked(server_index, &sha256, Some(size), cx);
+        },
+    ))
     .into_any_element()
 }
 
@@ -1182,7 +1205,7 @@ fn audio_tile(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> gpui::AnyElement {
     let cached = server_index.is_some_and(|_| net.cached_file(sha256).is_some());
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, sha256));
@@ -1232,10 +1255,13 @@ fn audio_tile(
     }
 
     let play_sha = sha256.to_string();
-    play = play.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
-        cx.stop_propagation();
-        view.play_audio(server_index, &play_sha, &upload_name, duration_ms, cx);
-    }));
+    play = play.on_click(view_listener(
+        view,
+        move |view, _: &gpui::ClickEvent, _, cx| {
+            cx.stop_propagation();
+            view.play_audio(server_index, &play_sha, &upload_name, duration_ms, cx);
+        },
+    ));
 
     let slider = audio_slider(
         theme,
@@ -1244,7 +1270,7 @@ fn audio_tile(
         active.is_some(),
         server_index,
         slider_bounds,
-        cx,
+        view,
     );
 
     let mut row = div()
@@ -1294,9 +1320,12 @@ fn audio_tile(
     }
 
     let sha256 = sha256.to_string();
-    row.on_click(cx.listener(move |view, _: &gpui::ClickEvent, _, cx| {
-        view.attachment_clicked(server_index, &sha256, Some(size), cx);
-    }))
+    row.on_click(view_listener(
+        view,
+        move |view, _: &gpui::ClickEvent, _, cx| {
+            view.attachment_clicked(server_index, &sha256, Some(size), cx);
+        },
+    ))
     .into_any_element()
 }
 
@@ -1307,7 +1336,7 @@ fn audio_slider(
     enabled: bool,
     server_index: Option<usize>,
     slider_bounds: &SliderBounds,
-    cx: &mut Context<MainView>,
+    view: &WeakEntity<MainView>,
 ) -> gpui::Stateful<Div> {
     let fraction = fraction.clamp(0.0, 1.0);
     let bounds = Rc::clone(slider_bounds);
@@ -1327,14 +1356,17 @@ fn audio_slider(
         .h(px(18.0))
         .w_full()
         .cursor_pointer()
-        .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
-            cx.stop_propagation();
-            let (left, width) = bounds.get();
-            if enabled && width > 0.0 {
-                let fraction = ((f32::from(event.position().x) - left) / width).clamp(0.0, 1.0);
-                view.seek_audio(server_index, fraction, cx);
-            }
-        }))
+        .on_click(view_listener(
+            view,
+            move |view, event: &gpui::ClickEvent, _, cx| {
+                cx.stop_propagation();
+                let (left, width) = bounds.get();
+                if enabled && width > 0.0 {
+                    let fraction = ((f32::from(event.position().x) - left) / width).clamp(0.0, 1.0);
+                    view.seek_audio(server_index, fraction, cx);
+                }
+            },
+        ))
         .child(
             canvas(
                 |_, _, _| (),

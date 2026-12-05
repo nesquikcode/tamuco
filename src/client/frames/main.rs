@@ -4,8 +4,8 @@ use gpui::{
     WindowKind, WindowOptions, size,
 };
 use gpui::{
-    AsyncApp, Context, FocusHandle, IntoElement, KeyDownEvent, Render, ScrollEvent, ScrollHandle,
-    WeakEntity, Window, div, prelude::*, px,
+    App, AsyncApp, Context, FocusHandle, FollowMode, IntoElement, KeyDownEvent, ListAlignment,
+    ListState, Render, WeakEntity, Window, div, prelude::*, px,
 };
 use gpui::{ClipboardEntry, ClipboardItem};
 #[cfg(target_os = "android")]
@@ -30,22 +30,16 @@ use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
 use crate::client::frames::{chatlist, menu, recovery_dialog, servers};
 use crate::client::layout::{Layout, ShellMode};
-use crate::client::net::{ChatCreateRequest, NetGlobal, NetState, RegistrationRequest};
+use crate::client::net::{
+    ChatCreateRequest, NetGlobal, NetState, PendingMessage, RegistrationRequest,
+};
 use crate::client::platform;
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::{self, TextCursor, TextLimit};
 use crate::client::widgets::text_input::ContentTypes;
 use crate::client::widgets::topbar;
 use crate::protocol::MAX_MESSAGE_ATTACHMENTS;
-use crate::protocol::chat::{ClientChatMember, SizedContent};
-
-/// Scroll bookkeeping for the open chat. The chat list is rebuilt every
-/// frame, so this remembers what the previous frame showed.
-struct HistoryAnchor {
-    chat: Uuid,
-    first_sent_at: Option<u64>,
-    count: usize,
-}
+use crate::protocol::chat::{ClientChat, ClientChatMember, ClientMessage, SizedContent};
 
 /// Duration and curve for the mobile chat slide and modal overlays.
 const SLIDE_DURATION: Duration = Duration::from_millis(260);
@@ -169,14 +163,21 @@ pub struct MainView {
     message_attachments: Vec<PendingAttachment>,
     /// Last attachment or send error shown above the input row.
     message_error: Option<String>,
-    /// Scroll position of the active chat's message list.
-    message_scroll: ScrollHandle,
-    /// Scroll position of the chat list. Kept here because mobile unmounts the
-    /// list while the chat pane covers it, which would otherwise lose it.
-    chat_list_scroll: ScrollHandle,
-    /// What the previous frame showed, used to keep the viewport stable when
-    /// an older history page is prepended.
-    history_anchor: Option<HistoryAnchor>,
+    /// Virtualized scroll state of the active chat's message list. It lives on
+    /// the view so only the rows inside the viewport are built and laid out.
+    message_list: ListState,
+    /// Chat the message list currently holds, used to reset it on switch.
+    message_list_chat: Option<Uuid>,
+    message_list_messages: usize,
+    message_list_pending: usize,
+    message_list_first: Option<u64>,
+    /// Set by the message list's scroll handler once it reaches the top; read
+    /// during the next render to request an older history page.
+    message_at_top: Rc<Cell<bool>>,
+    /// Virtualized scroll state of the chat list. Kept on the view because
+    /// mobile unmounts the list while the chat pane covers it.
+    chat_list: ListState,
+    chat_list_server: Option<usize>,
     /// One inline audio player at a time; MCI uses a process-wide alias.
     audio_player: Option<AudioPlayer>,
     audio_key: Option<(usize, String)>,
@@ -191,6 +192,22 @@ pub struct MainView {
 impl MainView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         refresh_statuses(cx);
+
+        // Messages keep the newest rows at the tail. The scroll handler only
+        // records that the viewport reached the history control; the next
+        // render turns that into a history request, so layout never mutates
+        // network state directly.
+        let message_list = ListState::new(1, ListAlignment::Top, px(160.0));
+        let message_at_top = Rc::new(Cell::new(false));
+        {
+            let at_top = message_at_top.clone();
+            message_list.set_scroll_handler(move |event, _window, _cx| {
+                if event.visible_range.start <= 1 {
+                    at_top.set(true);
+                }
+            });
+        }
+
         Self {
             #[cfg(feature = "desktop")]
             compact_window: None,
@@ -222,9 +239,14 @@ impl MainView {
             context_menu: None,
             message_attachments: Vec::new(),
             message_error: None,
-            message_scroll: ScrollHandle::new(),
-            chat_list_scroll: ScrollHandle::new(),
-            history_anchor: None,
+            message_list,
+            message_list_chat: None,
+            message_list_messages: 0,
+            message_list_pending: 0,
+            message_list_first: None,
+            message_at_top,
+            chat_list: ListState::new(0, ListAlignment::Top, px(120.0)),
+            chat_list_server: None,
             audio_player: None,
             audio_key: None,
             audio_slider_bounds: Rc::new(Cell::new((0.0, 0.0))),
@@ -238,6 +260,74 @@ impl MainView {
         self.menu_anim.is_animating(now)
             || self.overlay_anim.is_animating(now)
             || self.chat_slide.is_animating(now)
+    }
+
+    /// Reconciles the virtualized message list with the data this frame will
+    /// render. Appending, prepending an older page and switching chats need
+    /// different handling because the list caches measured row heights.
+    fn sync_message_list(
+        &mut self,
+        chat: Uuid,
+        messages: &[ClientMessage],
+        pending: &[PendingMessage],
+    ) {
+        // Item 0 is the history control; messages follow, then the outbox.
+        let desired = 1 + messages.len() + pending.len();
+        let first = messages.first().map(|message| message.sent_at);
+
+        if self.message_list_chat != Some(chat) {
+            self.message_list.reset(desired);
+            self.message_list.set_follow_mode(FollowMode::Tail);
+            self.message_list_chat = Some(chat);
+            self.message_list_messages = messages.len();
+            self.message_list_pending = pending.len();
+            self.message_list_first = first;
+            return;
+        }
+
+        // Older history was prepended: insert it right after the history
+        // control. `splice` shifts the scroll anchor by the inserted count, so
+        // the message the user was reading stays where it is.
+        if first != self.message_list_first {
+            let prepended = match self.message_list_first {
+                Some(old_first) => messages.partition_point(|message| message.sent_at < old_first),
+                None => messages.len(),
+            };
+            if prepended > 0 {
+                self.message_list.splice(1..1, prepended);
+            }
+        }
+
+        let current = self.message_list.item_count();
+        if desired > current {
+            self.message_list
+                .splice(current..current, desired - current);
+        } else if desired < current {
+            self.message_list.splice(desired..current, 0);
+        }
+
+        self.message_list_messages = messages.len();
+        self.message_list_pending = pending.len();
+        self.message_list_first = first;
+    }
+
+    /// Keeps the chat list's cached row count in sync. Rows change height on
+    /// their own (last-message subtitle), but the List re-measures whatever is
+    /// on screen; only insertions and removals need a splice.
+    fn sync_chat_list(&mut self, server_index: Option<usize>, chats: &[ClientChat]) {
+        let desired = chats.len();
+        if self.chat_list_server != server_index {
+            self.chat_list.reset(desired);
+            self.chat_list_server = server_index;
+            return;
+        }
+
+        let current = self.chat_list.item_count();
+        if desired > current {
+            self.chat_list.splice(current..current, desired - current);
+        } else if desired < current {
+            self.chat_list.splice(desired..current, 0);
+        }
     }
 
     /// Starts or retargets the modal progress toward fully visible. Retargeting
@@ -496,7 +586,6 @@ impl MainView {
             self.message_attachments.clear();
             self.message_error = None;
             self.stop_audio();
-            self.history_anchor = None;
         }
         // Desktop has no software keyboard: keep typing routed to the message
         // field as soon as a chat is opened. On mobile the user taps the field
@@ -522,7 +611,6 @@ impl MainView {
         self.message_error = None;
         self.message_focused = false;
         self.stop_audio();
-        self.history_anchor = None;
         self.begin_chat_close();
         window.focus(&self.key_focus, cx);
         cx.notify();
@@ -536,23 +624,6 @@ impl MainView {
     ) {
         self.message_focused = true;
         self.focus_text_input(window, cx);
-    }
-
-    /// Loads the next older history page when the message list is scrolled to
-    /// the top. Repeated wheel events are harmless: the network layer ignores
-    /// requests while a page is already in flight.
-    pub fn message_scrolled(
-        &mut self,
-        _event: &ScrollEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if f32::from(self.message_scroll.offset().y) < -24.0 {
-            return;
-        }
-        if self.load_older_history(cx) {
-            cx.notify();
-        }
     }
 
     pub fn load_older_history(&mut self, cx: &mut Context<Self>) -> bool {
@@ -807,7 +878,7 @@ impl MainView {
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;
-        self.message_scroll.scroll_to_bottom();
+        self.message_list.set_follow_mode(FollowMode::Tail);
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();
@@ -3054,6 +3125,21 @@ pub(crate) fn field_drag(
     }
 }
 
+/// Mirrors [`Context::listener`] for code that only has a plain [`App`].
+///
+/// Virtualized list items are built during layout, outside the view's render
+/// borrow, so they cannot borrow a `Context<MainView>` to register handlers.
+/// A weak handle is enough: the callback runs later, when the entity is free.
+pub(crate) fn view_listener<E: ?Sized>(
+    view: &WeakEntity<MainView>,
+    listener: impl Fn(&mut MainView, &E, &mut Window, &mut Context<MainView>) + 'static,
+) -> impl Fn(&E, &mut Window, &mut App) + 'static {
+    let view = view.clone();
+    move |event: &E, window: &mut Window, cx: &mut App| {
+        let _ = view.update(cx, |view, cx| listener(view, event, window, cx));
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Android: the software keyboard delivers text asynchronously through
@@ -3098,7 +3184,6 @@ impl Render for MainView {
                 self.chat_slide.set(0.0);
                 self.chat_closing = false;
                 self.stop_audio();
-                self.history_anchor = None;
             }
         }
 
@@ -3121,51 +3206,29 @@ impl Render for MainView {
             _ => (Arc::new(Vec::new()), Default::default()),
         };
 
-        // The message list is rebuilt every frame. Compare it with the previous
-        // frame to decide whether to stick to the bottom, restore the old top
-        // after prepending history, or leave the viewport where the user put it.
+        // Outbox rows belong to the selected chat and sit after the confirmed
+        // messages in the virtualized list.
+        let pending: Vec<PendingMessage> = match (server_index, selected_chat_data) {
+            (Some(index), Some(chat)) => net
+                .pending_messages(index)
+                .into_iter()
+                .filter(|message| message.chat == chat.uuid)
+                .collect(),
+            _ => Vec::new(),
+        };
+
+        // Keep the message list's cached row count in sync and load an older
+        // page when the scroll handler reported that the history control is
+        // visible. Tail following handles new messages; prepends keep the
+        // reader's position.
         if let (Some(index), Some(chat)) = (server_index, selected_chat_data) {
             net.ensure_history(index, chat.uuid);
-            let first_sent_at = messages.first().map(|message| message.sent_at);
-            let offset = f32::from(self.message_scroll.offset().y);
-            let max_offset = f32::from(self.message_scroll.max_offset().y);
-            let near_bottom = offset <= -(max_offset - 80.0);
-
-            match self.history_anchor.take() {
-                Some(anchor) if anchor.chat == chat.uuid => {
-                    if let Some(old_first) = anchor.first_sent_at {
-                        if first_sent_at.is_some_and(|new_first| new_first != old_first) {
-                            let prepended =
-                                messages.partition_point(|message| message.sent_at < old_first);
-                            if prepended > 0 {
-                                // Child 0 is the history control row.
-                                self.message_scroll.scroll_to_top_of_item(1 + prepended);
-                            }
-                        }
-                    } else if !messages.is_empty() {
-                        self.message_scroll.scroll_to_bottom();
-                    }
-
-                    if messages.len() > anchor.count
-                        && first_sent_at == anchor.first_sent_at
-                        && near_bottom
-                    {
-                        self.message_scroll.scroll_to_bottom();
-                    }
-                }
-                _ => {
-                    self.stop_audio();
-                    self.message_scroll.scroll_to_bottom();
-                }
-            }
-
-            self.history_anchor = Some(HistoryAnchor {
-                chat: chat.uuid,
-                first_sent_at,
-                count: messages.len(),
-            });
+            self.sync_message_list(chat.uuid, messages.as_slice(), &pending);
         } else {
-            self.history_anchor = None;
+            self.message_list_chat = None;
+        }
+        if self.message_at_top.replace(false) && self.load_older_history(cx) {
+            cx.notify();
         }
 
         if let Some(index) = server_index {
@@ -3221,14 +3284,18 @@ impl Render for MainView {
             * config.layout.message_width_ratio)
             .max(120.0);
 
+        self.sync_chat_list(server_index, &chats);
+        let view = cx.weak_entity();
+
         let active_chat = if mount_chat {
             Some(match selected_chat_data {
                 Some(chat) => chat::render(
                     &theme,
                     chat,
-                    messages.as_slice(),
+                    &messages,
+                    &pending,
                     &history,
-                    &self.message_scroll,
+                    &self.message_list,
                     audio_state.as_ref(),
                     &self.audio_slider_bounds,
                     &self.message_draft,
@@ -3262,8 +3329,8 @@ impl Render for MainView {
                     &chats,
                     self.selected_chat,
                     &net,
-                    &self.chat_list_scroll,
-                    cx,
+                    &self.chat_list,
+                    &view,
                 ))
                 .child(active_chat.expect("desktop always mounts the active chat pane")),
             ShellMode::Mobile => {
@@ -3278,8 +3345,8 @@ impl Render for MainView {
                         &chats,
                         self.selected_chat,
                         &net,
-                        &self.chat_list_scroll,
-                        cx,
+                        &self.chat_list,
+                        &view,
                     ));
                 }
 
@@ -3314,11 +3381,13 @@ impl Render for MainView {
         // carries alpha would leave the margins undefined (usually black).
         // Force the root fill opaque there; the alpha remains meaningful on
         // desktop, where it feeds the window background mode.
-        let mut window_background = theme.colors.window_background.rgba();
+        let window_background = theme.colors.window_background.rgba();
         #[cfg(target_os = "android")]
-        {
-            window_background.a = 1.0;
-        }
+        let window_background = {
+            let mut color = window_background;
+            color.a = 1.0;
+            color
+        };
 
         let mut root = div()
             .relative()

@@ -1,12 +1,13 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use gpui::{Context, Div, Rgba, div, prelude::*, px};
+use gpui::{Div, ListState, Rgba, WeakEntity, div, list, prelude::*, px};
 use uuid::Uuid;
 
 use crate::client::avatar;
 use crate::client::config::{ClientConfig, EffectiveProfile};
 use crate::client::display;
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{MainView, view_listener};
 use crate::client::layout::Layout;
 use crate::client::net::NetState;
 use crate::client::theme::Theme;
@@ -17,11 +18,11 @@ pub fn render(
     theme: &Theme,
     layout: Layout,
     server_index: Option<usize>,
-    chats: &[ClientChat],
+    chats: &Arc<Vec<ClientChat>>,
     selected_chat: Option<Uuid>,
-    net: &NetState,
-    scroll: &gpui::ScrollHandle,
-    cx: &mut Context<MainView>,
+    net: &Arc<NetState>,
+    list_state: &ListState,
+    view: &WeakEntity<MainView>,
 ) -> Div {
     panel(
         config,
@@ -32,8 +33,8 @@ pub fn render(
         chats,
         selected_chat,
         net,
-        scroll,
-        cx,
+        list_state,
+        view,
     )
 }
 
@@ -42,11 +43,11 @@ pub fn render_mobile(
     theme: &Theme,
     layout: Layout,
     server_index: Option<usize>,
-    chats: &[ClientChat],
+    chats: &Arc<Vec<ClientChat>>,
     selected_chat: Option<Uuid>,
-    net: &NetState,
-    scroll: &gpui::ScrollHandle,
-    cx: &mut Context<MainView>,
+    net: &Arc<NetState>,
+    list_state: &ListState,
+    view: &WeakEntity<MainView>,
 ) -> Div {
     panel(
         config,
@@ -57,8 +58,8 @@ pub fn render_mobile(
         chats,
         selected_chat,
         net,
-        scroll,
-        cx,
+        list_state,
+        view,
     )
 }
 
@@ -68,12 +69,96 @@ fn panel(
     width: f32,
     desktop: bool,
     server_index: Option<usize>,
-    chats: &[ClientChat],
+    chats: &Arc<Vec<ClientChat>>,
     selected_chat: Option<Uuid>,
-    net: &NetState,
-    scroll: &gpui::ScrollHandle,
-    cx: &mut Context<MainView>,
+    net: &Arc<NetState>,
+    list_state: &ListState,
+    view: &WeakEntity<MainView>,
 ) -> Div {
+    // Only the rows inside the viewport are built. The list keeps the scroll
+    // position while mobile unmounts the whole chat list behind the chat pane.
+    let rows: gpui::AnyElement = if chats.is_empty() {
+        div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(theme.metrics.small_spacing))
+            .px(px(theme.metrics.spacing))
+            .child(
+                div()
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .text_size(px(theme.metrics.font_size))
+                    .child(empty_hint()),
+            )
+            .into_any_element()
+    } else {
+        let theme = theme.clone();
+        let chats = chats.clone();
+        let net = net.clone();
+        let view = view.clone();
+        list(list_state.clone(), move |row_index, _window, _cx| {
+            let chat = &chats[row_index];
+            let uuid = chat.uuid;
+            let is_active = selected_chat == Some(uuid);
+            let row = div()
+                .id(("chat-row", row_index))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(theme.metrics.spacing))
+                .px(px(theme.metrics.spacing))
+                .py(px(theme.metrics.small_spacing / 2.0 + 2.0))
+                .bg(if is_active {
+                    theme.colors.selected.rgba()
+                } else {
+                    theme.colors.chat_list.rgba()
+                })
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(view_listener(
+                    &view,
+                    move |view, _: &gpui::ClickEvent, window, cx| {
+                        view.select_chat(uuid, window, cx);
+                    },
+                ))
+                .child(chat_avatar(
+                    chat,
+                    net.as_ref(),
+                    &theme,
+                    (theme.metrics.avatar_size - 4.0).max(28.0),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(theme.metrics.font_size))
+                                .text_color(theme.colors.text_primary.rgba())
+                                .truncate()
+                                .child(chat.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(theme.metrics.small_font_size))
+                                .text_color(theme.colors.text_muted.rgba())
+                                .truncate()
+                                .child(subtitle(chat, server_index, net.as_ref())),
+                        ),
+                );
+            row.into_any_element()
+        })
+        .flex()
+        .flex_1()
+        .min_h(px(0.0))
+        .into_any_element()
+    };
+
     div()
         .flex()
         .flex_col()
@@ -84,87 +169,7 @@ fn panel(
         .when(desktop, |this| {
             this.border_r_1().border_color(theme.colors.divider.rgba())
         })
-        .child(
-            div()
-                .id("chat-scroll")
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .track_scroll(scroll)
-                .when(chats.is_empty(), |this| {
-                    this.flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(theme.metrics.small_spacing))
-                        .px(px(theme.metrics.spacing))
-                        .child(
-                            div()
-                                .text_color(theme.colors.text_secondary.rgba())
-                                .text_size(px(theme.metrics.font_size))
-                                .child(empty_hint()),
-                        )
-                })
-                .children(chats.iter().enumerate().map(|(row_index, chat)| {
-                    let uuid = chat.uuid;
-                    let is_active = selected_chat == Some(uuid);
-                    div()
-                        .id(("chat-row", row_index))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(theme.metrics.spacing))
-                        .px(px(theme.metrics.spacing))
-                        .py(px(theme.metrics.small_spacing / 2.0 + 2.0))
-                        .bg(if is_active {
-                            theme.colors.selected.rgba()
-                        } else {
-                            theme.colors.chat_list.rgba()
-                        })
-                        .hover(|style| style.bg(theme.colors.hover.rgba()))
-                        .on_click(
-                            cx.listener(
-                                move |view,
-                                      _: &gpui::ClickEvent,
-                                      window: &mut gpui::Window,
-                                      cx: &mut gpui::Context<
-                                    crate::client::frames::main::MainView,
-                                >| {
-                                    view.select_chat(uuid, window, cx);
-                                },
-                            ),
-                        )
-                        .child(chat_avatar(
-                            chat,
-                            net,
-                            theme,
-                            (theme.metrics.avatar_size - 4.0).max(28.0),
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .flex_1()
-                                .min_w(px(0.0))
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(theme.metrics.font_size))
-                                        .text_color(theme.colors.text_primary.rgba())
-                                        .truncate()
-                                        .child(chat.name.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(theme.metrics.small_font_size))
-                                        .text_color(theme.colors.text_muted.rgba())
-                                        .truncate()
-                                        .child(subtitle(chat, server_index, net)),
-                                ),
-                        )
-                })),
-        )
+        .child(rows)
         .child(
             // Circular "+" button pinned to the bottom-left inside the panel,
             // to create a chat in the active server. Hidden with no servers.
@@ -187,7 +192,7 @@ fn panel(
                             .rounded_full()
                             .bg(theme.colors.accent.rgba())
                             .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
-                            .on_click(cx.listener(MainView::open_chat_dialog))
+                            .on_click(view_listener(&view, MainView::open_chat_dialog))
                             .child(plus_icon(30.0, theme.colors.text_primary.rgba())),
                     )
                 }),
