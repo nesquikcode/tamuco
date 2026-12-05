@@ -9,7 +9,7 @@ use std::{
     io::Cursor,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::SystemTime,
+    time::{Duration, Instant, SystemTime},
 };
 
 use gpui::{Image, ImageFormat, Img, ObjectFit, StyledImage, img, prelude::*};
@@ -18,8 +18,15 @@ use gpui::{Image, ImageFormat, Img, ObjectFit, StyledImage, img, prelude::*};
 /// without keeping huge decoded photos around.
 const MAX_AVATAR_SIZE: u32 = 256;
 
+/// How long a decoded avatar is trusted without re-checking its modification
+/// time. Avatar paths often live on Android's FUSE-backed external storage,
+/// where a `stat` is expensive enough to matter when it runs for every
+/// visible avatar on every frame.
+const CACHE_TTL: Duration = Duration::from_secs(2);
+
 struct CachedAvatar {
     modified: Option<SystemTime>,
+    checked: Instant,
     image: Arc<Image>,
 }
 
@@ -28,18 +35,43 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, CachedAvatar>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Whether an avatar file exists. The settings UI calls this on every frame to
+/// decide between the image and the initial, so the answer comes from the
+/// shared short-lived [`crate::client::path_cache`].
+pub fn path_exists(path: &Path) -> bool {
+    crate::client::path_cache::exists(path)
+}
+
 /// Returns a square-cropped avatar image, loading and caching it on first use.
 ///
 /// `None` means the file could not be decoded as a raster image; callers can
 /// still fall back to the original path (for example for SVG).
 pub fn square_image(path: &Path) -> Option<Arc<Image>> {
-    let modified = std::fs::metadata(path).ok()?.modified().ok();
-
     if let Ok(cache) = cache().lock()
         && let Some(cached) = cache.get(path)
-        && cached.modified == modified
+        && cached.checked.elapsed() < CACHE_TTL
     {
         return Some(Arc::clone(&cached.image));
+    }
+
+    let modified = std::fs::metadata(path).ok()?.modified().ok();
+
+    let cached_image = cache().lock().ok().and_then(|cache| {
+        let cached = cache.get(path)?;
+        (cached.modified == modified).then(|| Arc::clone(&cached.image))
+    });
+    if let Some(image) = cached_image {
+        if let Ok(mut cache) = cache().lock() {
+            cache.insert(
+                path.to_path_buf(),
+                CachedAvatar {
+                    modified,
+                    checked: Instant::now(),
+                    image: Arc::clone(&image),
+                },
+            );
+        }
+        return Some(image);
     }
 
     let bytes = std::fs::read(path).ok()?;
@@ -50,6 +82,7 @@ pub fn square_image(path: &Path) -> Option<Arc<Image>> {
             path.to_path_buf(),
             CachedAvatar {
                 modified,
+                checked: Instant::now(),
                 image: Arc::clone(&image),
             },
         );

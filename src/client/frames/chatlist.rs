@@ -20,6 +20,7 @@ pub fn render(
     chats: &[ClientChat],
     selected_chat: Option<Uuid>,
     net: &NetState,
+    scroll: &gpui::ScrollHandle,
     cx: &mut Context<MainView>,
 ) -> Div {
     panel(
@@ -31,6 +32,7 @@ pub fn render(
         chats,
         selected_chat,
         net,
+        scroll,
         cx,
     )
 }
@@ -43,6 +45,7 @@ pub fn render_mobile(
     chats: &[ClientChat],
     selected_chat: Option<Uuid>,
     net: &NetState,
+    scroll: &gpui::ScrollHandle,
     cx: &mut Context<MainView>,
 ) -> Div {
     panel(
@@ -54,6 +57,7 @@ pub fn render_mobile(
         chats,
         selected_chat,
         net,
+        scroll,
         cx,
     )
 }
@@ -67,6 +71,7 @@ fn panel(
     chats: &[ClientChat],
     selected_chat: Option<Uuid>,
     net: &NetState,
+    scroll: &gpui::ScrollHandle,
     cx: &mut Context<MainView>,
 ) -> Div {
     div()
@@ -87,6 +92,7 @@ fn panel(
                 .flex_1()
                 .min_h(px(0.0))
                 .overflow_y_scroll()
+                .track_scroll(scroll)
                 .when(chats.is_empty(), |this| {
                     this.flex()
                         .items_center()
@@ -247,7 +253,7 @@ fn profile_avatar_path(
 ) -> Option<std::path::PathBuf> {
     effective_profile(config, server_index)
         .avatar
-        .filter(|path| path.exists())
+        .filter(|path| avatar::path_exists(path))
 }
 
 /// Header identity label: nickname first, then the server handle, then the

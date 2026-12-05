@@ -541,13 +541,23 @@ fn cursor_index(
     end
 }
 
-fn caret(theme: &Theme, font_size: f32, id: ElementId) -> impl IntoElement {
-    div()
+fn caret(theme: &Theme, font_size: f32, id: ElementId) -> gpui::AnyElement {
+    let caret = div()
         .flex_shrink_0()
         .w(px(1.0))
         .h(px(font_size + 4.0))
         .ml(px(1.0))
-        .bg(theme.colors.text_primary.rgba())
+        .bg(theme.colors.text_primary.rgba());
+
+    // Blinking schedules a repaint 12 times a second for as long as a field
+    // is focused, which redraws the entire view (including the message list)
+    // even when nothing else changed. That is far too expensive on Android, so
+    // the caret there stays solid and frames are only produced on input.
+    if cfg!(target_os = "android") {
+        return caret.into_any_element();
+    }
+
+    caret
         .with_animation(
             id,
             Animation::new(Duration::from_millis(1060))
@@ -555,4 +565,5 @@ fn caret(theme: &Theme, font_size: f32, id: ElementId) -> impl IntoElement {
                 .with_max_fps(12.0),
             |caret, delta| caret.opacity(if delta < 0.5 { 1.0 } else { 0.0 }),
         )
+        .into_any_element()
 }

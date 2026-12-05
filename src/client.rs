@@ -18,6 +18,7 @@ pub mod app;
 pub mod frames;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod net;
+pub mod path_cache;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod theme;
 #[cfg(any(feature = "desktop", feature = "mobile"))]

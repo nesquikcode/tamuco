@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::client::config::{ClientConfig, ProfileConfig, ServerConfig, sanitize_file_stem};
+use crate::client::path_cache;
 use crate::client::state::ServerStatus;
 use crate::protocol::api::Api;
 use crate::protocol::chat::{
@@ -221,7 +222,7 @@ pub struct NetState {
     /// History pages queued for the session worker, newest request first.
     history_requests: Mutex<Vec<HistoryRequest>>,
     /// Chats known for each server, in server order.
-    chats: Mutex<HashMap<usize, Vec<ClientChat>>>,
+    chats: Mutex<HashMap<usize, Arc<Vec<ClientChat>>>>,
     /// One pending chat creation per server. A second request is rejected
     /// while one is still outstanding.
     chat_creates: Mutex<HashMap<usize, ChatCreateRequest>>,
@@ -789,14 +790,14 @@ impl NetState {
             return None;
         }
         let path = self.cache_dir.join(sha256);
-        if path.exists() {
+        if path_cache::exists(&path) {
             return Some(path);
         }
         self.local_files
             .lock()
             .unwrap()
             .get(sha256)
-            .filter(|path| path.exists())
+            .filter(|path| path_cache::exists(path))
             .cloned()
     }
 
@@ -818,6 +819,7 @@ impl NetState {
             .lock()
             .unwrap()
             .insert(sha256.clone(), path.clone());
+        path_cache::record(&path, true);
 
         let key = (server_index, sha256.clone());
         if self.uploaded.lock().unwrap().contains(&key) {
@@ -1339,6 +1341,9 @@ impl NetState {
             downloads.remove(position);
             return Err(format!("store downloaded file: {err}"));
         }
+        // The UI asks `cached_file` on every frame; publish the finished file
+        // now instead of waiting for a cached negative lookup to expire.
+        path_cache::record(&final_path, true);
         downloads.remove(position);
         drop(downloads);
         self.file_errors
@@ -1526,7 +1531,11 @@ impl NetState {
     }
 
     /// Chats known for a server, in the order the server delivered them.
-    pub fn chats(&self, server_index: usize) -> Vec<ClientChat> {
+    ///
+    /// Shared rather than copied: the view reads this on every frame, and a
+    /// deep clone of every chat (including its member list and permission
+    /// sets) is pure overhead when the frame only needs to look at it.
+    pub fn chats(&self, server_index: usize) -> Arc<Vec<ClientChat>> {
         self.chats
             .lock()
             .unwrap()
@@ -1540,7 +1549,7 @@ impl NetState {
         let hashes = chat_file_hashes(&chat);
         {
             let mut chats = self.chats.lock().unwrap();
-            let list = chats.entry(server_index).or_default();
+            let list = Arc::make_mut(chats.entry(server_index).or_default());
             if let Some(existing) = list.iter_mut().find(|existing| existing.uuid == chat.uuid) {
                 *existing = chat;
             } else {
@@ -1557,7 +1566,7 @@ impl NetState {
         let mut hashes = Vec::new();
         {
             let mut chats = self.chats.lock().unwrap();
-            let list = chats.entry(server_index).or_default();
+            let list = Arc::make_mut(chats.entry(server_index).or_default());
             for chat in incoming {
                 hashes.extend(chat_file_hashes(&chat));
                 if let Some(existing) = list.iter_mut().find(|existing| existing.uuid == chat.uuid)
@@ -1585,9 +1594,12 @@ impl NetState {
     ) {
         {
             let mut chats = self.chats.lock().unwrap();
-            let Some(chat) = chats
-                .get_mut(&server_index)
-                .and_then(|list| list.iter_mut().find(|chat| chat.uuid == chat_uuid))
+            let Some(list) = chats.get_mut(&server_index) else {
+                return;
+            };
+            let Some(chat) = Arc::make_mut(list)
+                .iter_mut()
+                .find(|chat| chat.uuid == chat_uuid)
             else {
                 return;
             };
@@ -1615,14 +1627,19 @@ impl NetState {
         nickname: String,
     ) {
         let mut chats = self.chats.lock().unwrap();
-        let Some(member) = chats
-            .get_mut(&server_index)
-            .and_then(|list| list.iter_mut().find(|chat| chat.uuid == chat_uuid))
-            .and_then(|chat| {
-                chat.members
-                    .iter_mut()
-                    .find(|member| member.uuid == member_uuid)
-            })
+        let Some(list) = chats.get_mut(&server_index) else {
+            return;
+        };
+        let Some(chat) = Arc::make_mut(list)
+            .iter_mut()
+            .find(|chat| chat.uuid == chat_uuid)
+        else {
+            return;
+        };
+        let Some(member) = chat
+            .members
+            .iter_mut()
+            .find(|member| member.uuid == member_uuid)
         else {
             return;
         };
@@ -1638,9 +1655,12 @@ impl NetState {
         username: Option<String>,
     ) {
         let mut chats = self.chats.lock().unwrap();
-        let Some(chat) = chats
-            .get_mut(&server_index)
-            .and_then(|list| list.iter_mut().find(|chat| chat.uuid == chat_uuid))
+        let Some(list) = chats.get_mut(&server_index) else {
+            return;
+        };
+        let Some(chat) = Arc::make_mut(list)
+            .iter_mut()
+            .find(|chat| chat.uuid == chat_uuid)
         else {
             return;
         };

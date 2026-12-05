@@ -171,6 +171,9 @@ pub struct MainView {
     message_error: Option<String>,
     /// Scroll position of the active chat's message list.
     message_scroll: ScrollHandle,
+    /// Scroll position of the chat list. Kept here because mobile unmounts the
+    /// list while the chat pane covers it, which would otherwise lose it.
+    chat_list_scroll: ScrollHandle,
     /// What the previous frame showed, used to keep the viewport stable when
     /// an older history page is prepended.
     history_anchor: Option<HistoryAnchor>,
@@ -220,6 +223,7 @@ impl MainView {
             message_attachments: Vec::new(),
             message_error: None,
             message_scroll: ScrollHandle::new(),
+            chat_list_scroll: ScrollHandle::new(),
             history_anchor: None,
             audio_player: None,
             audio_key: None,
@@ -3185,6 +3189,16 @@ impl Render for MainView {
         // top bar, which collapses as the chat covers the screen.
         let chat_slide = self.chat_slide.value(now);
         let menu_progress = self.menu_anim.value(now);
+        // On mobile only the pane that is actually on screen is mounted. A
+        // hidden pane would still be laid out and painted on every frame,
+        // which means the whole message history (images included) would be
+        // rasterized behind the chat list, and vice versa. Both panes stay
+        // mounted while the slide transition is running to avoid a blank
+        // frame in the middle of the animation.
+        let chat_transitioning = self.chat_slide.is_animating(now);
+        let chat_open = self.selected_chat.is_some();
+        let mount_chat = !mobile || chat_open;
+        let mount_list = !mobile || !chat_open || chat_transitioning;
         let own_uuid = server_index
             .and_then(|index| config.servers.get(index))
             .and_then(|server| server.client_uuid);
@@ -3194,28 +3208,32 @@ impl Render for MainView {
             * config.layout.message_width_ratio)
             .max(120.0);
 
-        let active_chat = match selected_chat_data {
-            Some(chat) => chat::render(
-                &theme,
-                chat,
-                messages.as_slice(),
-                &history,
-                &self.message_scroll,
-                audio_state.as_ref(),
-                &self.audio_slider_bounds,
-                &self.message_draft,
-                self.message_cursor,
-                self.message_focused,
-                &self.message_attachments,
-                server_index,
-                own_uuid,
-                message_max_width,
-                self.message_error.as_deref(),
-                &net,
-                mobile,
-                cx,
-            ),
-            None => chat::render_empty(&theme),
+        let active_chat = if mount_chat {
+            Some(match selected_chat_data {
+                Some(chat) => chat::render(
+                    &theme,
+                    chat,
+                    messages.as_slice(),
+                    &history,
+                    &self.message_scroll,
+                    audio_state.as_ref(),
+                    &self.audio_slider_bounds,
+                    &self.message_draft,
+                    self.message_cursor,
+                    self.message_focused,
+                    &self.message_attachments,
+                    server_index,
+                    own_uuid,
+                    message_max_width,
+                    self.message_error.as_deref(),
+                    &net,
+                    mobile,
+                    cx,
+                ),
+                None => chat::render_empty(&theme),
+            })
+        } else {
+            None
         };
 
         let body = match layout.mode {
@@ -3231,26 +3249,30 @@ impl Render for MainView {
                     &chats,
                     self.selected_chat,
                     &net,
+                    &self.chat_list_scroll,
                     cx,
                 ))
-                .child(active_chat),
+                .child(active_chat.expect("desktop always mounts the active chat pane")),
             ShellMode::Mobile => {
-                let list = chatlist::render_mobile(
-                    &config,
-                    &theme,
-                    layout,
-                    server_index,
-                    &chats,
-                    self.selected_chat,
-                    &net,
-                    cx,
-                );
+                let mut container = div().relative().flex().flex_1().min_h(px(0.0));
 
-                let mut container = div().relative().flex().flex_1().min_h(px(0.0)).child(list);
+                if mount_list {
+                    container = container.child(chatlist::render_mobile(
+                        &config,
+                        &theme,
+                        layout,
+                        server_index,
+                        &chats,
+                        self.selected_chat,
+                        &net,
+                        &self.chat_list_scroll,
+                        cx,
+                    ));
+                }
 
                 // The active chat slides in from the right and back out over
-                // the list, which stays mounted underneath the whole time.
-                if self.selected_chat.is_some() {
+                // the list, which is mounted only while the transition runs.
+                if let Some(active_chat) = active_chat {
                     let offset = (1.0 - chat_slide) * layout.width;
                     container = container.child(
                         div()
