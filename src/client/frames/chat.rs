@@ -487,8 +487,9 @@ fn message_list(
         };
 
         // The list lays items out back to back; spacing lives on the wrapper
-        // instead of a flex gap.
-        div().pb(px(gap)).child(row).into_any_element()
+        // instead of a flex gap. `w_full` keeps the list row as wide as the
+        // viewport so own messages still align to the right edge.
+        div().w_full().pb(px(gap)).child(row).into_any_element()
     })
     .flex_1()
     .min_h(px(0.0))

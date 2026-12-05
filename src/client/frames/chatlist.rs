@@ -105,6 +105,7 @@ fn panel(
             let is_active = selected_chat == Some(uuid);
             let row = div()
                 .id(("chat-row", row_index))
+                .w_full()
                 .flex()
                 .flex_row()
                 .items_center()
