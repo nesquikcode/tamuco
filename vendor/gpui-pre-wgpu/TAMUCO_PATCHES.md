@@ -42,3 +42,21 @@ analytic coverage (`alpha = saturate(0.5 - distance)`), and the pipeline blends
 with `PREMULTIPLIED_ALPHA_BLENDING`. Premultiplied `over` is associative, so
 rasterizing the paths directly onto the frame target gives the same result as
 rasterizing them onto a transparent intermediate and compositing that once.
+
+## Frame timing summary
+
+`WgpuRenderer::draw` now measures the time spent in:
+
+- `get_current_texture` (`acquire`);
+- encoding/submitting the frame (`render`);
+- `queue.present` (`present`);
+- the wall-clock gap between consecutive draws (`interval`, with the max).
+
+Every two seconds (always on Android, or with `GPUI_FRAME_STATS=1` elsewhere)
+it logs one `gpui-wgpu frames=… fps=… acquire=…ms render=…ms present=…ms
+interval=…ms max_interval=…ms` line. The renderer creation log also includes the
+surface size, format, present mode and alpha mode. This distinguishes a
+CPU-bound frame, a vsync wait and a throttled swapchain without a profiler.
+
+This instrumentation is diagnostic and can be deleted once Android frame pacing
+is settled.

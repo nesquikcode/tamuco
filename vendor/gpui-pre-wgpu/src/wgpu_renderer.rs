@@ -16,6 +16,7 @@ use std::num::NonZeroU64;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
@@ -244,6 +245,76 @@ enum RendererState {
     Released,
 }
 
+/// Rolling frame timing, logged as a two-second summary.
+///
+/// Tells apart a CPU-bound frame (`render` high), a swapchain/vsync wait
+/// (`acquire` high, which is expected at vsync) and a throttled present
+/// (`present` high). `interval` is the gap between consecutive draws.
+#[derive(Default)]
+struct FrameStats {
+    last_draw: Option<Instant>,
+    window_start: Option<Instant>,
+    frames: u32,
+    acquire: Duration,
+    render: Duration,
+    present: Duration,
+    interval: Duration,
+    max_interval: Duration,
+}
+
+impl FrameStats {
+    fn take_interval(&mut self, now: Instant) -> Option<Duration> {
+        let interval = self.last_draw.map(|last| now.saturating_duration_since(last));
+        self.last_draw = Some(now);
+        interval
+    }
+
+    fn record(
+        &mut self,
+        acquire: Duration,
+        render: Duration,
+        present: Duration,
+        interval: Option<Duration>,
+    ) {
+        self.frames += 1;
+        self.acquire += acquire;
+        self.render += render;
+        self.present += present;
+        if let Some(interval) = interval {
+            self.interval += interval;
+            self.max_interval = self.max_interval.max(interval);
+        }
+
+        let window_start = *self.window_start.get_or_insert_with(Instant::now);
+        let elapsed = window_start.elapsed();
+        if elapsed < Duration::from_secs(2) {
+            return;
+        }
+
+        let frames = self.frames.max(1) as f64;
+        let per_frame_ms = |total: Duration| total.as_secs_f64() * 1000.0 / frames;
+        // Android always logs; other platforms only on request, so a desktop
+        // session does not flood its log while an animation runs.
+        if cfg!(target_os = "android") || std::env::var_os("GPUI_FRAME_STATS").is_some() {
+            log::info!(
+                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms interval={:.2}ms max_interval={:.2}ms",
+                self.frames,
+                self.frames as f64 / elapsed.as_secs_f64(),
+                per_frame_ms(self.acquire),
+                per_frame_ms(self.render),
+                per_frame_ms(self.present),
+                per_frame_ms(self.interval),
+                self.max_interval.as_secs_f64() * 1000.0,
+            );
+        }
+
+        *self = FrameStats {
+            last_draw: self.last_draw,
+            ..Default::default()
+        };
+    }
+}
+
 pub struct WgpuRenderer {
     /// Shared GPU context for device recovery coordination (unused on WASM).
     #[allow(dead_code)]
@@ -263,6 +334,7 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    frame_stats: FrameStats,
 }
 
 impl WgpuRenderer {
@@ -499,6 +571,14 @@ impl WgpuRenderer {
         let surface_format = surface_config.format;
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
+        log::info!(
+            "gpui-wgpu surface: {}x{} format={:?} present_mode={:?} alpha_mode={:?}",
+            surface_config.width,
+            surface_config.height,
+            surface_config.format,
+            surface_config.present_mode,
+            surface_config.alpha_mode,
+        );
         let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
 
         Ok(Self {
@@ -516,6 +596,7 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            frame_stats: FrameStats::default(),
         })
     }
 }
@@ -1146,6 +1227,9 @@ impl WgpuRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) -> bool {
+        let draw_started = Instant::now();
+        let interval = self.frame_stats.take_interval(draw_started);
+
         #[cfg(target_family = "wasm")]
         if self.device_lost() {
             if matches!(self.state, RendererState::Ready { .. }) {
@@ -1189,6 +1273,7 @@ impl WgpuRenderer {
             self.failed_frame_count = 0;
         }
 
+        let acquire_started = Instant::now();
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => frame,
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => {
@@ -1210,6 +1295,8 @@ impl WgpuRenderer {
             }
         };
 
+        let acquire = acquire_started.elapsed();
+
         // The acquired texture is the authority on frame dimensions; the surface
         // configuration is only a request.
         let size = Size {
@@ -1221,6 +1308,7 @@ impl WgpuRenderer {
             .create_view(&wgpu::TextureViewDescriptor::default());
         let premultiplied_alpha =
             self.surface_config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied;
+        let render_started = Instant::now();
         if let Err(error) = core.render_frame(
             scene,
             &frame_view,
@@ -1231,8 +1319,14 @@ impl WgpuRenderer {
             log::error!("{error:#}");
             return false;
         }
+        let render = render_started.elapsed();
 
+        let present_started = Instant::now();
         core.resources.queue.present(frame);
+        let present = present_started.elapsed();
+
+        self.frame_stats
+            .record(acquire, render, present, interval);
         true
     }
 }
