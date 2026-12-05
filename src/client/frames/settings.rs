@@ -5,7 +5,7 @@
 //! so there is no separate save step. The window background type is desktop
 //! only; Android hides it entirely.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use gpui::{Context, Div, IntoElement, Rgba, SharedString, Stateful, div, prelude::*, px};
 
@@ -39,6 +39,9 @@ impl SettingsPage {
 /// folds the UI scale into the JSON; the preview is scaled when applied.
 pub struct ThemeEditDraft {
     base: Theme,
+    /// File the active theme was loaded from. Saves go here even when the
+    /// internal theme name does not match the config's theme stem.
+    path: PathBuf,
     rows: Vec<ColorRow>,
     /// Last values written to disk; avoids rewriting the file when only the
     /// caret moved.
@@ -54,7 +57,7 @@ struct ColorRow {
 }
 
 impl ThemeEditDraft {
-    pub fn new(base: Theme) -> Self {
+    pub fn new(base: Theme, path: PathBuf) -> Self {
         let rows: Vec<ColorRow> = base
             .colors
             .entries()
@@ -68,6 +71,7 @@ impl ThemeEditDraft {
         let saved = rows.iter().map(|row| row.value.clone()).collect();
         Self {
             base,
+            path,
             rows,
             saved,
             focused: None,
@@ -89,6 +93,11 @@ impl ThemeEditDraft {
     pub fn field_mut(&mut self, index: usize) -> Option<(&mut String, &mut TextCursor)> {
         let row = self.rows.get_mut(index)?;
         Some((&mut row.value, &mut self.cursor))
+    }
+
+    /// File receiving the edits. Shown in the settings page and used on save.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     /// Theme with every valid row applied. The error names the first invalid
@@ -118,7 +127,7 @@ impl ThemeEditDraft {
         (theme, error)
     }
 
-    pub fn persist(&mut self, theme: &Theme, dir: &Path) -> Result<(), String> {
+    pub fn persist(&mut self, theme: &Theme) -> Result<(), String> {
         let current: Vec<&str> = self.rows.iter().map(|row| row.value.trim()).collect();
         let unchanged = current.len() == self.saved.len()
             && current
@@ -129,7 +138,7 @@ impl ThemeEditDraft {
             return Ok(());
         }
 
-        save_json_atomic(&theme.path_in(dir), theme)
+        save_json_atomic(&self.path, theme)
             .map_err(|err| format!("failed to save theme: {err}"))?;
         self.saved = self
             .rows
@@ -244,6 +253,11 @@ fn appearance_body(
 
     if let Some(edit) = edit {
         body = body
+            .child(info_row(
+                "Theme file",
+                &edit.path().display().to_string(),
+                theme,
+            ))
             .child(
                 div()
                     .pt(px(theme.metrics.small_spacing))
@@ -495,10 +509,14 @@ fn action_button(
 mod tests {
     use super::*;
 
+    fn draft(base: Theme) -> ThemeEditDraft {
+        ThemeEditDraft::new(base, PathBuf::from("themes/default.json"))
+    }
+
     #[test]
     fn valid_hex_is_applied_to_the_preview() {
         let base = Theme::default();
-        let mut draft = ThemeEditDraft::new(base.clone());
+        let mut draft = draft(base.clone());
         draft.rows[3].value = "#123456".to_string();
 
         let (theme, error) = draft.preview();
@@ -511,12 +529,35 @@ mod tests {
     #[test]
     fn invalid_hex_keeps_the_previous_color() {
         let base = Theme::default();
-        let mut draft = ThemeEditDraft::new(base.clone());
+        let mut draft = draft(base.clone());
         draft.rows[3].value = "not-a-color".to_string();
 
         let (theme, error) = draft.preview();
 
         assert!(error.is_some());
         assert_eq!(theme.colors.chat_list.0, base.colors.chat_list.0);
+    }
+
+    #[test]
+    fn persist_writes_to_the_loaded_theme_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "tamuco-theme-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp theme dir");
+        let path = dir.join("default.json");
+
+        let mut edit = ThemeEditDraft::new(Theme::default(), path.clone());
+        edit.rows[3].value = "#123456".to_string();
+        let (theme, error) = edit.preview();
+        assert!(error.is_none());
+        edit.persist(&theme).expect("save theme");
+
+        let raw = std::fs::read_to_string(&path).expect("read saved theme");
+        let saved: Theme = serde_json::from_str(&raw).expect("parse saved theme");
+        assert_eq!(saved.colors.chat_list.0, "#123456ff");
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

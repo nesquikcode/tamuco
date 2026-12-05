@@ -2,10 +2,7 @@
 
 use gpui::Rgba;
 use serde::{Deserialize, Serialize};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{fs, path::Path};
 
 use crate::client::config::{DEFAULT_THEME_NAME, sanitize_file_stem, save_json_atomic};
 
@@ -89,11 +86,6 @@ impl Theme {
                 (Self::default(), warnings)
             }
         }
-    }
-
-    pub fn path_in(&self, dir: impl AsRef<Path>) -> PathBuf {
-        dir.as_ref()
-            .join(format!("{}.json", sanitize_file_stem(&self.name)))
     }
 
     fn normalize(&mut self, warnings: &mut Vec<String>) {

@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::audio::AudioPlayer;
-use crate::client::config::{ClientConfig, ServerConfig, WindowBackground};
+use crate::client::config::{ClientConfig, ServerConfig, WindowBackground, sanitize_file_stem};
 use crate::client::frames::account_dialog::{self, AccountDialogDraft};
 use crate::client::frames::chat::{self, AudioUiState, PendingAttachment, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
@@ -1215,7 +1215,8 @@ impl MainView {
                 )
             };
             let (base, _warnings) = Theme::load_or_create(&themes_dir, &theme_name);
-            Some(settings::ThemeEditDraft::new(base))
+            let path = themes_dir.join(format!("{}.json", sanitize_file_stem(&theme_name)));
+            Some(settings::ThemeEditDraft::new(base, path))
         } else {
             None
         };
@@ -1231,16 +1232,10 @@ impl MainView {
             return;
         };
         let (theme, error) = draft.preview();
-        let (ui_scale, themes_dir) = {
-            let config = cx.global::<ClientConfig>();
-            (
-                config.appearance.ui_scale,
-                config.appearance.themes_dir.clone(),
-            )
-        };
+        let ui_scale = cx.global::<ClientConfig>().appearance.ui_scale;
         let save_error = if error.is_none() {
             match self.theme_edit.as_mut() {
-                Some(draft) => draft.persist(&theme, &themes_dir).err(),
+                Some(draft) => draft.persist(&theme).err(),
                 None => None,
             }
         } else {
