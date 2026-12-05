@@ -232,6 +232,14 @@ impl MainView {
         }
     }
 
+    /// True while a transition that this view drives is running, i.e. while the
+    /// client already paints every vsync and reads fresh net state in `render`.
+    fn is_animating(&self, now: Instant) -> bool {
+        self.menu_anim.is_animating(now)
+            || self.overlay_anim.is_animating(now)
+            || self.chat_slide.is_animating(now)
+    }
+
     /// Starts or retargets the modal progress toward fully visible. Retargeting
     /// from the current value makes opening another dialog during a close
     /// animation continuous instead of snapping.
@@ -1615,21 +1623,26 @@ impl MainView {
     /// server. User-edited names never match the address and are left alone.
     fn adopt_server_metadata(&mut self, cx: &mut Context<Self>) {
         let net = cx.global::<NetGlobal>().net.clone();
-        let servers = cx.global::<ClientConfig>().servers.clone();
 
+        // Compare against the live config instead of cloning the whole server
+        // list: this runs on every frame, and the common case is "nothing to
+        // adopt".
         let mut adopted = Vec::new();
-        for (index, server) in servers.iter().enumerate() {
-            if server.name != server.address() {
-                continue;
+        {
+            let config = cx.global::<ClientConfig>();
+            for (index, server) in config.servers.iter().enumerate() {
+                if server.name != server.address() {
+                    continue;
+                }
+                let Some(metadata) = net.metadata(index) else {
+                    continue;
+                };
+                let name = metadata.server_name.trim();
+                if name.is_empty() || name == server.name {
+                    continue;
+                }
+                adopted.push((index, name.chars().take(128).collect::<String>()));
             }
-            let Some(metadata) = net.metadata(index) else {
-                continue;
-            };
-            let name = metadata.server_name.trim();
-            if name.is_empty() || name == server.name {
-                continue;
-            }
-            adopted.push((index, name.chars().take(128).collect::<String>()));
         }
 
         if adopted.is_empty() {
@@ -3296,13 +3309,24 @@ impl Render for MainView {
             cx.listener(MainView::dismiss_text_input),
         );
 
+        // Android has no window blur or per-pixel compositing behind the
+        // surface: the window is opaque, so a theme whose `window_background`
+        // carries alpha would leave the margins undefined (usually black).
+        // Force the root fill opaque there; the alpha remains meaningful on
+        // desktop, where it feeds the window background mode.
+        let mut window_background = theme.colors.window_background.rgba();
+        #[cfg(target_os = "android")]
+        {
+            window_background.a = 1.0;
+        }
+
         let mut root = div()
             .relative()
             .flex()
             .flex_col()
             .w_full()
             .h(px(content_height))
-            .bg(theme.colors.window_background.rgba())
+            .bg(window_background)
             .text_color(theme.colors.text_primary.rgba())
             .text_size(px(theme.metrics.font_size))
             .on_key_down(cx.listener(MainView::root_key))
@@ -3588,16 +3612,29 @@ fn hex_bytes(bytes: &[u8]) -> String {
 }
 
 /// Keeps the UI fresh while background workers change statuses.
+///
+/// Background workers mutate [`NetState`] without notifying any view, so the
+/// client needs a poll. `cx.refresh()` forces an uncached repaint of every
+/// window, which is the right hammer when the screen is idle but a wasted
+/// full-frame hitch while a transition is already painting every vsync: those
+/// frames read the net state anyway, so they pick the change up within one
+/// frame. Skip the forced refresh while a tween is running.
 fn refresh_statuses(cx: &mut Context<MainView>) {
-    cx.spawn(
-        async move |_weak: WeakEntity<MainView>, cx: &mut AsyncApp| {
-            loop {
-                cx.refresh();
-                cx.background_executor()
-                    .timer(Duration::from_millis(500))
-                    .await;
+    cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let Ok(animating) = this.read_with(cx, |view, _| view.is_animating(Instant::now()))
+            else {
+                // The view is gone; there is nothing left to refresh.
+                return;
+            };
+            if animating {
+                continue;
             }
-        },
-    )
+            cx.refresh();
+        }
+    })
     .detach();
 }

@@ -356,9 +356,14 @@ uncached `MainView::render` + layout + prepaint.
 
 This exists to notice background worker updates (statuses, recovery state), but
 it is both a periodic multi-millisecond hitch and the reason the client never
-reaches an idle state where it draws nothing. Replace it with change detection:
-compare a `NetState` generation counter in `render`, or have the net worker
-`cx.notify()` the view when statuses actually change.
+reaches an idle state where it draws nothing.
+
+Mitigated in this tree: the poll now skips the forced refresh while a
+view-driven tween is running, because those frames already read fresh net state
+in `render` and pick changes up within one frame. The idle case still polls at
+2 Hz; the proper fix is change detection (a `NetState` revision bumped by the
+workers, or a `cx.notify()` from the worker side) so an unchanged client draws
+nothing at all.
 
 ---
 
@@ -458,10 +463,15 @@ choose the real fix.
 
 **P3 — client constant costs (small, safe).**
 - Replace the 500 ms `cx.refresh()` loop with change detection (section 5.6).
+  **Partly done:** the forced refresh is skipped while a tween runs; the idle
+  poll and a worker-side revision are still open.
+- Run `adopt_server_metadata` without cloning the server list each frame.
+  **Done.**
 - `Arc` config/theme globals; stop cloning `ClientConfig` every frame.
 - Run `adopt_server_metadata` only on change; cache `net.statuses()` per frame.
 - Force an opaque Android root; drop the alpha-0 background from the Android
-  theme path.
+  theme path. **Done:** Android clamps the root fill to alpha 1; the theme file
+  is left alone on desktop.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
 
