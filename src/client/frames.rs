@@ -7,6 +7,7 @@ pub mod chatlist;
 #[cfg(feature = "desktop")]
 pub mod compact;
 pub mod main;
+pub mod menu;
 pub mod recovery_dialog;
 pub mod server_dialog;
 pub mod servers;

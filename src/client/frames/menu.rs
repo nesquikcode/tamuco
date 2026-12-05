@@ -1,0 +1,422 @@
+//! Right-side settings drawer.
+//!
+//! Opened by the three-bar button next to the "Tamuco" title. The drawer
+//! carries the account card and the settings shortcuts; picking an entry
+//! closes the drawer and opens the matching dialog.
+
+use gpui::{
+    Context, Div, FontWeight, IntoElement, PathBuilder, Rgba, Stateful, canvas, div, point,
+    prelude::*, px,
+};
+
+use crate::client::avatar;
+use crate::client::config::ClientConfig;
+use crate::client::frames::chatlist;
+use crate::client::frames::main::MainView;
+use crate::client::layout::Layout;
+use crate::client::theme::Theme;
+
+pub fn render(
+    config: &ClientConfig,
+    theme: &Theme,
+    layout: Layout,
+    server_index: Option<usize>,
+    progress: f32,
+    cx: &mut Context<MainView>,
+) -> impl IntoElement {
+    let progress = progress.clamp(0.0, 1.0);
+    let panel_width = (layout.width * 0.84)
+        .clamp(260.0, 360.0)
+        .min((layout.width - 24.0).max(0.0))
+        .max(200.0);
+    let offset = (1.0 - progress) * panel_width;
+
+    let (nickname, handle, avatar_path) = chatlist::account_identity(config, server_index);
+    let initial = nickname
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+    let has_avatar = avatar_path.is_some();
+
+    let card = div()
+        .relative()
+        .flex()
+        .items_center()
+        .gap(px(theme.metrics.spacing))
+        .px(px(theme.metrics.spacing))
+        .py(px(theme.metrics.spacing + 2.0))
+        .pr(px(theme.metrics.spacing + 36.0))
+        .border_b_1()
+        .border_color(theme.colors.divider.rgba())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(54.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .overflow_hidden()
+                .bg(theme.colors.input.rgba())
+                .text_size(px(theme.metrics.title_font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .when_some(avatar_path, |this, path| this.child(avatar::element(&path)))
+                .when(!has_avatar, |this| this.child(initial)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme.metrics.title_font_size))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.colors.text_primary.rgba())
+                        .child(nickname),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme.metrics.small_font_size))
+                        .text_color(theme.colors.text_secondary.rgba())
+                        .opacity(0.55)
+                        .child(handle),
+                ),
+        )
+        .child(
+            div()
+                .id("menu-back")
+                .absolute()
+                .top(px(theme.metrics.small_spacing))
+                .right(px(theme.metrics.small_spacing))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(30.0))
+                .rounded(px(4.0))
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(cx.listener(MainView::close_menu))
+                .child(back_icon(theme.colors.text_secondary.rgba(), 18.0)),
+        );
+
+    let options = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .p(px(theme.metrics.small_spacing))
+        .child(
+            div()
+                .px(px(theme.metrics.small_spacing))
+                .py(px(6.0))
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child("Settings"),
+        )
+        .child(
+            option_row("menu-profile", "Profile settings", MenuIcon::Profile, theme)
+                .on_click(cx.listener(MainView::menu_open_profile)),
+        )
+        .child(
+            option_row("menu-servers", "Server settings", MenuIcon::Server, theme)
+                .on_click(cx.listener(MainView::menu_open_servers)),
+        )
+        .child(
+            option_row(
+                "menu-appearance",
+                "Theme & appearance",
+                MenuIcon::Appearance,
+                theme,
+            )
+            .on_click(cx.listener(MainView::menu_open_appearance)),
+        )
+        .child(
+            option_row("menu-memory", "Memory", MenuIcon::Memory, theme)
+                .on_click(cx.listener(MainView::menu_open_memory)),
+        );
+
+    let panel = div()
+        .id("settings-drawer")
+        .absolute()
+        .top(px(0.0))
+        .right(px(-offset))
+        .w(px(panel_width))
+        .h_full()
+        .flex()
+        .flex_col()
+        .bg(theme.colors.chat_list.rgba())
+        .border_l_1()
+        .border_color(theme.colors.divider.rgba())
+        .occlude()
+        .child(card)
+        .child(options);
+
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .overflow_hidden()
+        .occlude()
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full()
+                .bg(Rgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.45 * progress,
+                })
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(MainView::menu_backdrop),
+                ),
+        )
+        .child(panel)
+}
+
+#[derive(Clone, Copy)]
+enum MenuIcon {
+    Profile,
+    Server,
+    Appearance,
+    Memory,
+}
+
+fn option_row(
+    id: &'static str,
+    label: &'static str,
+    icon: MenuIcon,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(theme.metrics.spacing))
+        .h(px(44.0))
+        .px(px(theme.metrics.small_spacing + 2.0))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .text_size(px(theme.metrics.font_size))
+        .text_color(theme.colors.text_secondary.rgba())
+        .hover(|style| {
+            style
+                .bg(theme.colors.hover.rgba())
+                .text_color(theme.colors.text_primary.rgba())
+        })
+        .child(menu_icon(icon, theme.colors.text_secondary.rgba(), 20.0))
+        .child(label)
+}
+
+fn menu_icon(icon: MenuIcon, color: Rgba, size: f32) -> Div {
+    match icon {
+        MenuIcon::Profile => div()
+            .flex_shrink_0()
+            .relative()
+            .size(px(size))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(size * 0.12))
+                    .left(px(size * 0.32))
+                    .size(px(size * 0.36))
+                    .rounded_full()
+                    .bg(color),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(size * 0.10))
+                    .left(px(size * 0.16))
+                    .w(px(size * 0.68))
+                    .h(px(size * 0.36))
+                    .rounded_full()
+                    .bg(color),
+            ),
+        MenuIcon::Server => div()
+            .flex_shrink_0()
+            .relative()
+            .size(px(size))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(size * 0.10))
+                    .left(px(size * 0.14))
+                    .w(px(size * 0.72))
+                    .h(px(size * 0.32))
+                    .rounded(px(size * 0.10))
+                    .border_1()
+                    .border_color(color),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(size * 0.58))
+                    .left(px(size * 0.14))
+                    .w(px(size * 0.72))
+                    .h(px(size * 0.32))
+                    .rounded(px(size * 0.10))
+                    .border_1()
+                    .border_color(color),
+            ),
+        // A gear: ring with four teeth and a hollow center.
+        MenuIcon::Appearance => {
+            let ring = size * 0.58;
+            let ring_offset = (size - ring) / 2.0;
+            let tooth = size * 0.12;
+            let tooth_offset = (size - tooth) / 2.0;
+            let long = size * 0.34;
+            let long_offset = (size - long) / 2.0;
+            div()
+                .flex_shrink_0()
+                .relative()
+                .size(px(size))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(tooth_offset))
+                        .w(px(tooth))
+                        .h(px(long))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.0))
+                        .left(px(tooth_offset))
+                        .w(px(tooth))
+                        .h(px(long))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(tooth_offset))
+                        .w(px(long))
+                        .h(px(tooth))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(tooth_offset))
+                        .w(px(long))
+                        .h(px(tooth))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(ring_offset))
+                        .left(px(ring_offset))
+                        .size(px(ring))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(long_offset))
+                        .left(px(long_offset))
+                        .size(px(long))
+                        .rounded_full()
+                        .bg(color),
+                )
+        }
+        // A memory chip: square body with pins on both sides.
+        MenuIcon::Memory => {
+            let pin = size * 0.10;
+            let body = size * 0.52;
+            let body_offset = (size - body) / 2.0;
+            let pin_offset = (size - pin) / 2.0;
+            div()
+                .flex_shrink_0()
+                .relative()
+                .size(px(size))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(pin_offset))
+                        .w(px(pin))
+                        .h(px(size * 0.16))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(0.0))
+                        .left(px(pin_offset))
+                        .w(px(pin))
+                        .h(px(size * 0.16))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(0.0))
+                        .top(px(pin_offset))
+                        .h(px(pin))
+                        .w(px(size * 0.16))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .right(px(0.0))
+                        .top(px(pin_offset))
+                        .h(px(pin))
+                        .w(px(size * 0.16))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(body_offset))
+                        .left(px(body_offset))
+                        .size(px(body))
+                        .rounded(px(size * 0.10))
+                        .border_1()
+                        .border_color(color),
+                )
+        }
+    }
+}
+
+fn back_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
+            let thickness = px((size * 0.12).max(1.5));
+
+            let mut arrow = PathBuilder::stroke(thickness);
+            arrow.move_to(point(px(left + width * 0.64), px(top + height * 0.50)));
+            arrow.line_to(point(px(left + width * 0.34), px(top + height * 0.50)));
+            arrow.move_to(point(px(left + width * 0.34), px(top + height * 0.50)));
+            arrow.line_to(point(px(left + width * 0.50), px(top + height * 0.32)));
+            arrow.move_to(point(px(left + width * 0.34), px(top + height * 0.50)));
+            arrow.line_to(point(px(left + width * 0.50), px(top + height * 0.68)));
+            if let Ok(path) = arrow.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+}

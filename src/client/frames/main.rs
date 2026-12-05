@@ -27,7 +27,8 @@ use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
 #[cfg(feature = "desktop")]
 use crate::client::frames::compact;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
-use crate::client::frames::{chatlist, recovery_dialog, servers};
+use crate::client::frames::settings::{self, SettingsPage};
+use crate::client::frames::{chatlist, menu, recovery_dialog, servers};
 use crate::client::layout::{Layout, ShellMode};
 use crate::client::net::{ChatCreateRequest, NetGlobal, NetState, RegistrationRequest};
 use crate::client::platform;
@@ -56,6 +57,8 @@ const OVERLAY_DURATION: Duration = Duration::from_millis(180);
 enum ClosingOverlay {
     Account(AccountDialogDraft),
     Server(ServerDialogDraft),
+    Servers,
+    Settings(SettingsPage),
     Chat(ChatCreateDraft),
     Recovery {
         request: RegistrationRequest,
@@ -114,6 +117,13 @@ pub struct MainView {
     compact_window: Option<AnyWindowHandle>,
     server_dialog: Option<ServerDialogDraft>,
     account_dialog: Option<AccountDialogDraft>,
+    /// Server list / switching dialog.
+    server_settings_open: bool,
+    /// Appearance or memory page opened from the drawer.
+    settings_page: Option<SettingsPage>,
+    /// Right-side settings drawer.
+    menu_open: bool,
+    menu_anim: Tween,
     /// Server whose first-connection recovery password is being requested.
     recovery_server: Option<usize>,
     recovery_password: String,
@@ -122,8 +132,6 @@ pub struct MainView {
     recovery_focused: bool,
     /// True after the password was handed to the worker; blocks double submits.
     recovery_pending: bool,
-    /// Mobile server picker under the "Chats" header.
-    server_menu_open: bool,
     selected_server: Option<usize>,
     /// Draft of the create-chat dialog while it is open.
     chat_dialog: Option<ChatCreateDraft>,
@@ -181,12 +189,15 @@ impl MainView {
             compact_window: None,
             server_dialog: None,
             account_dialog: None,
+            server_settings_open: false,
+            settings_page: None,
+            menu_open: false,
+            menu_anim: Tween::new(0.0),
             recovery_server: None,
             recovery_password: String::new(),
             recovery_error: None,
             recovery_focused: false,
             recovery_pending: false,
-            server_menu_open: false,
             selected_server: None,
             chat_dialog: None,
             selected_chat: None,
@@ -279,12 +290,15 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_account_dialog_now(window, cx);
+    }
+
+    fn open_account_dialog_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let profile = cx.global::<ClientConfig>().profile.clone();
         let mut draft = AccountDialogDraft::new(&profile);
         draft.focused = true;
         self.account_dialog = Some(draft);
         self.server_dialog = None;
-        self.server_menu_open = false;
         self.begin_open_overlay();
         self.focus_text_input(window, cx);
     }
@@ -421,7 +435,6 @@ impl MainView {
         let mut draft = ServerDialogDraft::new();
         draft.focused = true;
         self.server_dialog = Some(draft);
-        self.server_menu_open = false;
         self.begin_open_overlay();
         self.focus_text_input(window, cx);
     }
@@ -438,17 +451,15 @@ impl MainView {
             draft.error = Some(format!("Username rejected: {error}"));
         }
         self.server_dialog = Some(draft);
-        self.server_menu_open = false;
         self.selected_server = Some(index);
         self.begin_open_overlay();
         self.focus_text_input(window, cx);
     }
 
-    /// Marks a server in the rail as selected. Selection is purely visual for
-    /// now; chat list filtering will use it once chat packets exist.
+    /// Marks a server as selected and returns to the chat list.
     pub fn select_server(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected_server = Some(index);
-        self.server_menu_open = false;
+        self.begin_server_settings_close();
         cx.notify();
     }
 
@@ -851,7 +862,6 @@ impl MainView {
         if !has_servers {
             return;
         }
-        self.server_menu_open = false;
         let mut draft = ChatCreateDraft::default();
         draft.focused = true;
         self.chat_dialog = Some(draft);
@@ -1087,30 +1097,148 @@ impl MainView {
         cx.notify();
     }
 
-    /// Opens or closes the mobile server picker.
-    pub fn toggle_server_menu(
+    /// Starts or retargets the right-side settings drawer.
+    fn set_menu_open(&mut self, open: bool) {
+        self.menu_open = open;
+        self.menu_anim.animate_to_with(
+            if open { 1.0 } else { 0.0 },
+            Instant::now(),
+            AnimationSpec::new(SLIDE_DURATION, Easing::EaseInOutCubic),
+        );
+    }
+
+    pub fn toggle_menu(
         &mut self,
         _event: &gpui::ClickEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.server_menu_open = !self.server_menu_open;
-        if self.server_menu_open {
+        let open = !self.menu_open;
+        self.set_menu_open(open);
+        if open {
             window.focus(&self.key_focus, cx);
         }
         cx.notify();
     }
 
-    pub fn close_server_menu(
+    pub fn close_menu(
         &mut self,
-        _event: &gpui::MouseDownEvent,
-        _window: &mut Window,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.server_menu_open {
-            self.server_menu_open = false;
-            cx.notify();
+        if self.menu_open {
+            self.set_menu_open(false);
+            window.focus(&self.key_focus, cx);
         }
+        cx.notify();
+    }
+
+    pub fn menu_backdrop(
+        &mut self,
+        _event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.menu_open {
+            self.set_menu_open(false);
+            window.focus(&self.key_focus, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn menu_open_profile(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_menu_open(false);
+        self.open_account_dialog_now(window, cx);
+    }
+
+    pub fn menu_open_servers(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_menu_open(false);
+        self.open_server_settings_now(window, cx);
+    }
+
+    fn open_server_settings_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.server_settings_open = true;
+        self.begin_open_overlay();
+        window.focus(&self.key_focus, cx);
+        cx.notify();
+    }
+
+    pub fn menu_open_appearance(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_menu_open(false);
+        self.open_settings_page_now(SettingsPage::Appearance, window, cx);
+    }
+
+    pub fn menu_open_memory(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_menu_open(false);
+        self.open_settings_page_now(SettingsPage::Memory, window, cx);
+    }
+
+    fn open_settings_page_now(
+        &mut self,
+        page: SettingsPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_page = Some(page);
+        self.begin_open_overlay();
+        window.focus(&self.key_focus, cx);
+        cx.notify();
+    }
+
+    fn close_settings_overlay(&mut self) {
+        if let Some(page) = self.settings_page.take() {
+            self.start_overlay_close(ClosingOverlay::Settings(page));
+        }
+    }
+
+    pub fn close_settings_page(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_settings_overlay();
+        window.focus(&self.key_focus, cx);
+        cx.notify();
+    }
+
+    fn begin_server_settings_close(&mut self) {
+        if self.server_settings_open {
+            self.server_settings_open = false;
+            self.start_overlay_close(ClosingOverlay::Servers);
+        }
+    }
+
+    pub fn close_server_settings(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.begin_server_settings_close();
+        window.focus(&self.key_focus, cx);
+        cx.notify();
     }
 
     pub fn dialog_cancel(
@@ -1382,8 +1510,18 @@ impl MainView {
             self.chat_dialog_key(event, window, cx);
             return;
         }
-        if self.server_menu_open && event.keystroke.key.as_str() == "escape" {
-            self.server_menu_open = false;
+        if self.settings_page.is_some() && event.keystroke.key.as_str() == "escape" {
+            self.close_settings_overlay();
+            cx.notify();
+            return;
+        }
+        if self.server_settings_open && event.keystroke.key.as_str() == "escape" {
+            self.begin_server_settings_close();
+            cx.notify();
+            return;
+        }
+        if self.menu_open && event.keystroke.key.as_str() == "escape" {
+            self.set_menu_open(false);
             cx.notify();
             return;
         }
@@ -2945,6 +3083,7 @@ impl Render for MainView {
         // Share one sample of the slide tween between the chat pane and the
         // top bar, which collapses as the chat covers the screen.
         let chat_slide = self.chat_slide.value(now);
+        let menu_progress = self.menu_anim.value(now);
         let own_uuid = server_index
             .and_then(|index| config.servers.get(index))
             .and_then(|server| server.client_uuid);
@@ -2983,14 +3122,6 @@ impl Render for MainView {
                 .flex()
                 .flex_1()
                 .min_h(px(0.0))
-                .child(servers::render_rail(
-                    &config,
-                    &theme,
-                    layout,
-                    &cx.global::<NetGlobal>().net.statuses(),
-                    server_index,
-                    cx,
-                ))
                 .child(chatlist::render(
                     &config,
                     &theme,
@@ -3008,7 +3139,6 @@ impl Render for MainView {
                     &theme,
                     layout,
                     server_index,
-                    self.server_menu_open,
                     &chats,
                     self.selected_chat,
                     &net,
@@ -3086,30 +3216,34 @@ impl Render for MainView {
             .child(body)
             .when(!mobile, |root| root.child(status_bar(&config, &theme)));
 
-        if self.server_menu_open && layout.mode == ShellMode::Mobile {
-            root = root.child(
-                div()
-                    .absolute()
-                    .top(px(theme.metrics.top_bar_height))
-                    .left(px(0.0))
-                    .size_full()
-                    .occlude()
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(MainView::close_server_menu),
-                    ),
-            );
-            root = root.child(servers::render_mobile_menu(
+        if self.menu_open || menu_progress > 0.001 {
+            root = root.child(menu::render(
                 &config,
                 &theme,
                 layout,
-                &net.statuses(),
                 server_index,
+                menu_progress,
                 cx,
             ));
         }
 
         let appear = self.overlay_anim.value(now);
+
+        if self.server_settings_open {
+            root = root.child(servers::settings_overlay(
+                &config,
+                &theme,
+                layout,
+                &net.statuses(),
+                server_index,
+                appear,
+                cx,
+            ));
+        }
+
+        if let Some(page) = self.settings_page {
+            root = root.child(settings::overlay(&config, &theme, layout, page, appear, cx));
+        }
 
         if let Some(draft) = self.account_dialog.as_ref() {
             root = root.child(account_dialog::overlay(&theme, layout, draft, appear, cx));
@@ -3151,6 +3285,22 @@ impl Render for MainView {
                 ClosingOverlay::Server(draft) => {
                     root = root.child(server_dialog::overlay(
                         &config, &theme, layout, draft, appear, cx,
+                    ));
+                }
+                ClosingOverlay::Servers => {
+                    root = root.child(servers::settings_overlay(
+                        &config,
+                        &theme,
+                        layout,
+                        &net.statuses(),
+                        server_index,
+                        appear,
+                        cx,
+                    ));
+                }
+                ClosingOverlay::Settings(page) => {
+                    root = root.child(settings::overlay(
+                        &config, &theme, layout, *page, appear, cx,
                     ));
                 }
                 ClosingOverlay::Chat(draft) => {
@@ -3265,7 +3415,10 @@ impl Render for MainView {
         }
 
         // Keep the animation clock running while either transition is active.
-        if self.chat_slide.is_animating(now) || self.overlay_anim.is_animating(now) {
+        if self.chat_slide.is_animating(now)
+            || self.overlay_anim.is_animating(now)
+            || self.menu_anim.is_animating(now)
+        {
             window.request_animation_frame();
         }
 

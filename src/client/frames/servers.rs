@@ -1,6 +1,11 @@
+//! Server settings dialog.
+//!
+//! The old desktop rail and mobile dropdown were removed from the shell; the
+//! same actions now live here: pick the active server, edit it, or add one.
+
 use gpui::{
-    App, ClickEvent, Context, IntoElement, PathBuilder, Rgba, Window, canvas, div, point,
-    prelude::*, px,
+    App, ClickEvent, Context, Div, IntoElement, PathBuilder, Rgba, Stateful, Window, canvas, div,
+    point, prelude::*, px,
 };
 
 use crate::client::config::{ClientConfig, ServerConfig};
@@ -9,119 +14,30 @@ use crate::client::layout::Layout;
 use crate::client::state::ServerStatus;
 use crate::client::theme::Theme;
 
-/// Desktop server rail: online first, offline dimmed at the bottom.
-pub fn render_rail(
+/// Full-window dimming overlay with the server list.
+pub fn settings_overlay(
     config: &ClientConfig,
     theme: &Theme,
     layout: Layout,
     statuses: &[ServerStatus],
     selected: Option<usize>,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
-    let mut entries: Vec<(usize, &ServerConfig, ServerStatus)> = config
-        .servers
-        .iter()
-        .enumerate()
-        .map(|(index, server)| {
-            let status = statuses
-                .get(index)
-                .copied()
-                .unwrap_or(ServerStatus::Offline);
-            (index, server, status)
-        })
-        .collect();
+    let appear = appear.clamp(0.0, 1.0);
+    let panel_width =
+        (420.0_f32.min((layout.width - 32.0).max(280.0)) * (0.92 + 0.08 * appear)).max(220.0);
+    let backdrop = Rgba {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.5 * appear,
+    };
 
-    entries.sort_by(|a, b| {
-        a.2.sort_rank()
-            .cmp(&b.2.sort_rank())
-            .then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
-            .then_with(|| a.0.cmp(&b.0))
-    });
-
-    let mut rail = div()
-        .flex()
-        .flex_col()
-        .items_center()
-        .flex_shrink_0()
-        .w(px(layout.server_rail_width))
-        .h_full()
-        .py(px(theme.metrics.spacing))
-        .gap(px(theme.metrics.small_spacing))
-        .bg(theme.colors.rail.rgba())
-        .border_r_1()
-        .border_color(theme.colors.divider.rgba());
-
-    for (index, server, status) in entries {
-        rail = rail.child(server_badge(
-            index,
-            server,
-            status,
-            selected == Some(index),
-            theme,
-            cx,
-        ));
-    }
-
-    rail = rail.child(
-        div()
-            .id("add-server")
-            .flex()
-            .items_center()
-            .justify_center()
-            .size(px(theme.metrics.avatar_size))
-            .rounded_full()
-            .border_1()
-            .border_color(theme.colors.divider.rgba())
-            .text_color(theme.colors.text_muted.rgba())
-            .hover(|style| style.bg(theme.colors.hover.rgba()))
-            .on_click(cx.listener(MainView::open_server_dialog))
-            .child("+"),
-    );
-
-    rail
-}
-
-/// A readable, distinct badge label. Hostnames use their first letter; numeric
-/// hosts (IPs, IPv6) would all show the same digit, so they show the port.
-fn badge_label(server: &ServerConfig) -> String {
-    let host = server.host.trim();
-    match host.chars().find(|ch| ch.is_alphabetic()) {
-        Some(ch) => ch.to_uppercase().collect(),
-        None => server.port.to_string(),
-    }
-}
-
-/// Mobile server picker shown under the "Chats" header.
-pub fn render_mobile_menu(
-    config: &ClientConfig,
-    theme: &Theme,
-    layout: Layout,
-    statuses: &[ServerStatus],
-    selected: Option<usize>,
-    cx: &mut Context<MainView>,
-) -> impl IntoElement {
-    let width = (layout.width - theme.metrics.spacing * 2.0).clamp(180.0, 340.0);
-
-    let mut menu = div()
-        .id("mobile-server-dropdown")
-        .absolute()
-        .top(px(theme.metrics.top_bar_height
-            + theme.metrics.chat_header_height
-            + 4.0))
-        .right(px(theme.metrics.spacing))
-        .w(px(width))
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .p(px(4.0))
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.chat_list.rgba())
-        .border_1()
-        .border_color(theme.colors.divider.rgba())
-        .occlude();
+    let mut list = div().flex().flex_col().gap(px(2.0));
 
     if config.servers.is_empty() {
-        menu = menu.child(
+        list = list.child(
             div()
                 .px(px(theme.metrics.small_spacing + 2.0))
                 .py(px(6.0))
@@ -136,7 +52,7 @@ pub fn render_mobile_menu(
             .get(index)
             .copied()
             .unwrap_or(ServerStatus::Offline);
-        menu = menu.child(server_menu_row(
+        list = list.child(server_row(
             index,
             server,
             status,
@@ -146,36 +62,98 @@ pub fn render_mobile_menu(
         ));
     }
 
-    if !config.servers.is_empty() {
-        menu = menu.child(
-            div()
-                .id("mobile-add-server")
-                .flex()
-                .items_center()
-                .gap(px(theme.metrics.small_spacing))
-                .px(px(theme.metrics.small_spacing + 2.0))
-                .py(px(6.0))
-                .rounded(px(4.0))
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .on_click(cx.listener(MainView::open_server_dialog))
-                .child("+")
-                .child("Add server"),
-        );
-    }
+    list = list.child(
+        div()
+            .id("server-settings-add")
+            .flex()
+            .items_center()
+            .gap(px(theme.metrics.small_spacing))
+            .px(px(theme.metrics.small_spacing + 2.0))
+            .py(px(8.0))
+            .rounded(px(4.0))
+            .text_size(px(theme.metrics.small_font_size))
+            .text_color(theme.colors.accent.rgba())
+            .hover(|style| style.bg(theme.colors.hover.rgba()))
+            .on_click(cx.listener(MainView::open_server_dialog))
+            .child("+")
+            .child("Add server"),
+    );
 
-    menu
+    let panel = div()
+        .w(px(panel_width))
+        .opacity(appear)
+        .mt(px((1.0 - appear) * 14.0))
+        .flex()
+        .flex_col()
+        .gap(px(theme.metrics.spacing))
+        .p(px(theme.metrics.spacing + 4.0))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(theme.colors.chat_list.rgba())
+        .border_1()
+        .border_color(theme.colors.divider.rgba())
+        .child(
+            div().flex().items_center().justify_between().child(
+                div()
+                    .text_size(px(theme.metrics.title_font_size))
+                    .text_color(theme.colors.text_primary.rgba())
+                    .child("Servers"),
+            ),
+        )
+        .child(
+            div()
+                .id("server-settings-scroll")
+                .max_h(px((layout.height * 0.55).max(180.0)))
+                .overflow_y_scroll()
+                .child(list),
+        )
+        .child(
+            div().flex().items_center().justify_end().child(
+                div()
+                    .id("server-settings-done")
+                    .px(px(theme.metrics.spacing + 2.0))
+                    .py(px(5.0))
+                    .rounded(px(4.0))
+                    .bg(theme.colors.accent.rgba())
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_primary.rgba())
+                    .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+                    .on_click(cx.listener(MainView::close_server_settings))
+                    .child("Done"),
+            ),
+        );
+
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .bg(backdrop)
+        .occlude()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(MainView::dismiss_text_input),
+        )
+        .child(
+            div()
+                .id("server-settings-overlay")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .items_center()
+                .py(px(theme.metrics.spacing))
+                .child(panel.flex_shrink_0()),
+        )
 }
 
-fn server_menu_row(
+fn server_row(
     index: usize,
     server: &ServerConfig,
     status: ServerStatus,
     selected: bool,
     theme: &Theme,
     cx: &mut Context<MainView>,
-) -> impl IntoElement {
+) -> Stateful<Div> {
     let dot = match status {
         ServerStatus::Online => theme.colors.success.rgba(),
         ServerStatus::Connecting => theme.colors.warning.rgba(),
@@ -192,12 +170,12 @@ fn server_menu_row(
     let edit_view = cx.entity();
 
     div()
-        .id(("mobile-server-row", index))
+        .id(("server-settings-row", index))
         .flex()
         .items_center()
         .gap(px(theme.metrics.small_spacing))
         .px(px(theme.metrics.small_spacing + 2.0))
-        .py(px(6.0))
+        .py(px(8.0))
         .rounded(px(4.0))
         .bg(background)
         .hover(move |style| style.bg(hover))
@@ -236,14 +214,12 @@ fn server_menu_row(
         })
         .child(
             div()
-                .id(("mobile-server-edit", index))
+                .id(("server-settings-edit", index))
                 .flex()
                 .items_center()
                 .justify_center()
                 .size(px(22.0))
                 .rounded(px(4.0))
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
                 .hover(move |style| style.bg(theme.colors.hover.rgba()))
                 .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
@@ -255,94 +231,8 @@ fn server_menu_row(
         )
 }
 
-fn server_badge(
-    index: usize,
-    server: &ServerConfig,
-    status: ServerStatus,
-    selected: bool,
-    theme: &Theme,
-    cx: &mut Context<MainView>,
-) -> impl IntoElement {
-    let label = badge_label(server);
-    let online = status.is_online();
-
-    let background = if selected {
-        theme.colors.accent.rgba()
-    } else {
-        theme.colors.selected.rgba()
-    };
-    let border = if selected {
-        theme.colors.accent.rgba()
-    } else if online {
-        theme.colors.success.rgba()
-    } else {
-        theme.colors.divider.rgba()
-    };
-    let text = if selected {
-        theme.colors.text_primary.rgba()
-    } else {
-        theme.colors.text_secondary.rgba()
-    };
-    let hover_background = if selected {
-        theme.colors.accent_hover.rgba()
-    } else {
-        theme.colors.hover.rgba()
-    };
-    let hover_border = theme.colors.accent.rgba();
-    let text_size = if label.len() > 2 {
-        theme.metrics.small_font_size
-    } else {
-        theme.metrics.font_size
-    };
-    let opacity = if selected { 1.0 } else { status.opacity() };
-    let dot = match status {
-        ServerStatus::Online => theme.colors.success.rgba(),
-        ServerStatus::Connecting => theme.colors.warning.rgba(),
-        ServerStatus::Error => theme.colors.danger.rgba(),
-        ServerStatus::Offline => theme.colors.text_muted.rgba(),
-    };
-    let dot_border = theme.colors.rail.rgba();
-    let view = cx.entity();
-
-    div()
-        .id(("server-badge", index))
-        .relative()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(theme.metrics.avatar_size))
-        .rounded_full()
-        .border_1()
-        .border_color(border)
-        .bg(background)
-        .text_color(text)
-        .text_size(px(text_size))
-        .opacity(opacity)
-        .hover(move |style| {
-            style
-                .bg(hover_background)
-                .border_color(hover_border)
-                .opacity(1.0)
-        })
-        .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-            let _ = view.update(cx, |view, cx| view.select_server(index, cx));
-        })
-        .child(label)
-        .child(
-            div()
-                .absolute()
-                .bottom(px(0.0))
-                .right(px(0.0))
-                .size(px(10.0))
-                .rounded_full()
-                .bg(dot)
-                .border_2()
-                .border_color(dot_border),
-        )
-}
-
-/// Hand-drawn pencil for the mobile server edit action. Android's system font
-/// does not include the Unicode pencil glyph, which rendered as tofu.
+/// Hand-drawn pencil for the server edit action. Android's system font does
+/// not include the Unicode pencil glyph, which rendered as tofu.
 fn pencil_icon(color: Rgba, size: f32) -> impl IntoElement {
     canvas(
         |_, _, _| (),

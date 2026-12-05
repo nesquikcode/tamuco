@@ -9,7 +9,7 @@ const MIN_CONTENT_WIDTH: f32 = 240.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellMode {
-    /// Server rail, chat list and active chat side by side.
+    /// Chat list and active chat side by side.
     Desktop,
     /// Chat list first; the active chat replaces it after selection.
     Mobile,
@@ -20,7 +20,6 @@ pub struct Layout {
     pub mode: ShellMode,
     pub width: f32,
     pub height: f32,
-    pub server_rail_width: f32,
     pub chat_list_width: f32,
 }
 
@@ -35,25 +34,19 @@ impl Layout {
             ShellMode::Mobile
         };
 
-        let mut server_rail_width = (width * config.server_rail_ratio)
-            .clamp(config.server_rail_min, config.server_rail_max);
-        let mut chat_list_width =
+        // The old server rail no longer takes a column of its own: its width is
+        // folded into the chat list so the freed space is actually used.
+        let chat_list_base =
             (width * config.chat_list_ratio).clamp(config.chat_list_min, config.chat_list_max);
-
-        // Never let side panels eat the whole window.
+        let former_rail = (width * config.server_rail_ratio)
+            .clamp(config.server_rail_min, config.server_rail_max);
         let side_budget = (width - MIN_CONTENT_WIDTH).max(0.0);
-        if server_rail_width + chat_list_width > side_budget {
-            chat_list_width = (side_budget - server_rail_width).max(0.0);
-        }
-        if server_rail_width > side_budget {
-            server_rail_width = side_budget;
-        }
+        let chat_list_width = (chat_list_base + former_rail).min(side_budget).max(0.0);
 
         Self {
             mode,
             width,
             height,
-            server_rail_width,
             chat_list_width,
         }
     }
@@ -63,7 +56,7 @@ impl Layout {
     }
 
     pub fn content_width(&self) -> f32 {
-        (self.width - self.server_rail_width - self.chat_list_width).max(0.0)
+        (self.width - self.chat_list_width).max(0.0)
     }
 
     /// Width available to the active chat in the current shell mode.
@@ -83,7 +76,6 @@ mod tests {
     fn wide_window_is_desktop() {
         let layout = Layout::compute(1280.0, 800.0, &LayoutConfig::default());
         assert_eq!(layout.mode, ShellMode::Desktop);
-        assert!(layout.server_rail_width >= 56.0);
         assert!(layout.chat_list_width >= 220.0);
         assert!(layout.content_width() > 0.0);
     }
@@ -93,6 +85,17 @@ mod tests {
         let layout = Layout::compute(400.0, 700.0, &LayoutConfig::default());
         assert_eq!(layout.mode, ShellMode::Mobile);
         assert_eq!(layout.chat_width(), 400.0);
+    }
+
+    #[test]
+    fn chat_list_absorbs_the_removed_server_rail() {
+        let config = LayoutConfig::default();
+        let layout = Layout::compute(1280.0, 800.0, &config);
+        let base =
+            (1280.0 * config.chat_list_ratio).clamp(config.chat_list_min, config.chat_list_max);
+        let rail = (1280.0 * config.server_rail_ratio)
+            .clamp(config.server_rail_min, config.server_rail_max);
+        assert!((layout.chat_list_width - (base + rail)).abs() < 0.01);
     }
 
     #[test]

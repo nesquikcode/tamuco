@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use gpui::{Context, Div, Rgba, div, prelude::*, px};
 use uuid::Uuid;
 
@@ -28,7 +30,6 @@ pub fn render(
         server_index,
         chats,
         selected_chat,
-        false,
         net,
         cx,
     )
@@ -39,7 +40,6 @@ pub fn render_mobile(
     theme: &Theme,
     layout: Layout,
     server_index: Option<usize>,
-    menu_open: bool,
     chats: &[ClientChat],
     selected_chat: Option<Uuid>,
     net: &NetState,
@@ -53,7 +53,6 @@ pub fn render_mobile(
         server_index,
         chats,
         selected_chat,
-        menu_open,
         net,
         cx,
     )
@@ -67,135 +66,9 @@ fn panel(
     server_index: Option<usize>,
     chats: &[ClientChat],
     selected_chat: Option<Uuid>,
-    menu_open: bool,
     net: &NetState,
     cx: &mut Context<MainView>,
 ) -> Div {
-    let active_name = server_index
-        .or_else(|| (!config.servers.is_empty()).then_some(0))
-        .and_then(|index| config.servers.get(index))
-        .map(|server| server.name.clone())
-        .unwrap_or_else(|| "No server".to_string());
-
-    let account_name = account_label(config, server_index);
-    let account_initial = account_name
-        .chars()
-        .next()
-        .unwrap_or('?')
-        .to_uppercase()
-        .to_string();
-    let account_avatar = profile_avatar_path(config, server_index);
-    let has_account_avatar = account_avatar.is_some();
-
-    let account_button = div()
-        .id("account-settings")
-        .flex()
-        .items_center()
-        .gap(px(6.0))
-        .max_w(px(((width - theme.metrics.spacing * 2.0) * 0.55).max(120.0)))
-        .min_w(px(0.0))
-        .py(px(2.0))
-        .rounded(px(4.0))
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
-        .on_click(cx.listener(MainView::open_account_dialog))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(28.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .overflow_hidden()
-                .bg(theme.colors.input.rgba())
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .when_some(account_avatar, |this, path| {
-                    this.child(avatar::element(&path))
-                })
-                .when(!has_account_avatar, |this| this.child(account_initial)),
-        )
-        .child(
-            div()
-                .min_w(px(0.0))
-                .truncate()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
-                .child(account_name),
-        );
-
-    let server_button = {
-        // The name plate: switch server (mobile) or open server settings
-        // (desktop). Enlarged on touch-first layouts.
-        let mut name_part = div()
-            .id("active-server-name")
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .max_w(px((width * 0.45).max(100.0)))
-            .px(px(theme.metrics.small_spacing + 4.0))
-            .py(px(if !desktop { 8.0 } else { 3.0 }))
-            .text_size(px(if !desktop {
-                theme.metrics.font_size
-            } else {
-                theme.metrics.small_font_size
-            }))
-            .text_color(theme.colors.text_secondary.rgba())
-            .hover(|style| style.bg(theme.colors.hover.rgba()))
-            .child(div().truncate().child(active_name));
-        if desktop {
-            if let Some(index) = server_index {
-                name_part = name_part.on_click(cx.listener(
-                    move |view, _: &gpui::ClickEvent, window: &mut gpui::Window, cx| {
-                        view.open_server_edit(index, window, cx);
-                    },
-                ));
-            }
-        } else {
-            name_part = name_part.on_click(cx.listener(MainView::toggle_server_menu));
-        }
-
-        // One plate, two buttons: the name opens the server menu, the "+"
-        // adds a server (the mobile chat list has no server rail to hold a
-        // dedicated add button). A dark divider separates the halves.
-        let mut button = div()
-            .id("active-server-settings")
-            .flex()
-            .items_center()
-            .rounded(px(4.0))
-            .bg(if menu_open {
-                theme.colors.selected.rgba()
-            } else {
-                theme.colors.input.rgba()
-            })
-            .overflow_hidden()
-            .child(name_part);
-        if !desktop {
-            button = button
-                .child(
-                    div()
-                        .self_stretch()
-                        .w(px(1.0))
-                        .bg(theme.colors.divider.rgba()),
-                )
-                .child(
-                    div()
-                        .id("add-server-mobile")
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .px(px(theme.metrics.spacing))
-                        .py(px(8.0))
-                        .text_size(px(theme.metrics.title_font_size))
-                        .text_color(theme.colors.text_secondary.rgba())
-                        .hover(|style| style.bg(theme.colors.hover.rgba()))
-                        .on_click(cx.listener(MainView::open_server_dialog))
-                        .child("+"),
-                );
-        }
-        button
-    };
-
     div()
         .flex()
         .flex_col()
@@ -206,20 +79,6 @@ fn panel(
         .when(desktop, |this| {
             this.border_r_1().border_color(theme.colors.divider.rgba())
         })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h(px(theme.metrics.chat_header_height))
-                .px(px(theme.metrics.spacing))
-                .gap(px(theme.metrics.small_spacing))
-                .border_b_1()
-                .border_color(theme.colors.divider.rgba())
-                .child(account_button)
-                .child(server_button.flex_shrink_0()),
-        )
         .child(
             div()
                 .id("chat-scroll")
@@ -414,6 +273,36 @@ fn account_label(config: &ClientConfig, server_index: Option<usize>) -> String {
     }
 
     "Account".to_string()
+}
+
+/// `@handle` shown under the nickname. Falls back to the short client UUID
+/// when no explicit username is configured for the active server.
+fn account_handle(config: &ClientConfig, server_index: Option<usize>) -> String {
+    let index = active_server_index(config, server_index);
+
+    if let Some(username) = index.and_then(|index| config.username_for(index)) {
+        return format!("@{username}");
+    }
+    if let Some(uuid) = index
+        .and_then(|index| config.servers.get(index))
+        .and_then(|server| server.client_uuid)
+    {
+        return format!("@{}", display::short_uuid(uuid));
+    }
+
+    "@account".to_string()
+}
+
+/// Nickname, `@handle` and optional avatar for the active server.
+pub(crate) fn account_identity(
+    config: &ClientConfig,
+    server_index: Option<usize>,
+) -> (String, String, Option<PathBuf>) {
+    (
+        account_label(config, server_index),
+        account_handle(config, server_index),
+        profile_avatar_path(config, server_index),
+    )
 }
 
 pub(crate) fn chat_avatar(chat: &ClientChat, net: &NetState, theme: &Theme, size: f32) -> Div {
