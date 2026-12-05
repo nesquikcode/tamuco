@@ -1,4 +1,4 @@
-//! Right-side settings drawer.
+//! Left-side settings drawer.
 //!
 //! Opened by the three-bar button next to the "Tamuco" title. The drawer
 //! carries the account card and the settings shortcuts; picking an entry
@@ -144,13 +144,13 @@ pub fn render(
         .id("settings-drawer")
         .absolute()
         .top(px(0.0))
-        .right(px(-offset))
+        .left(px(-offset))
         .w(px(panel_width))
         .h_full()
         .flex()
         .flex_col()
         .bg(theme.colors.chat_list.rgba())
-        .border_l_1()
+        .border_r_1()
         .border_color(theme.colors.divider.rgba())
         .occlude()
         .child(card)
