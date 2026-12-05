@@ -130,8 +130,15 @@ transfer semantics ([`docs/stream.md`](src/protocol/docs/stream.md)).
 - `.github/workflows/build.yml` — builds and tests on every push/PR:
   client-desktop (Windows), server (Windows + Linux), three Android APKs
   (arm64-v8a, armeabi-v7a, universal), all in `--release` profile.
-- `.github/workflows/release.yml` — on a `v*` tag (or manually) builds
-  the same set and publishes a GitHub Release. Android APKs are signed
+- `.github/workflows/release.yml` — publishes a GitHub Release:
+  - every push to `main` produces a **dev pre-release** versioned
+    `dev-<short-sha>-<latest v tag>` (for example
+    `dev-e67ecd5-v0.1.0b`); that string is also stamped into the APKs as
+    `versionName`, while `versionCode` comes from the workflow run number
+  - a `v*` tag (or a manual run on a tag) produces a stable release named
+    after the tag; dev builds never replace the repository's latest release
+
+  Both paths build the same set of artifacts. Android APKs are signed
   with the keystore stored in GitHub secrets
   (`ANDROID_KEYSTORE_BASE64` / `_PASSWORD` / `_KEY_PASSWORD` /
   `_ALIAS`); without those secrets (e.g. fork PRs) a throwaway dev
