@@ -79,13 +79,14 @@ pub struct TextField {
 impl TextField {
     /// Builds a field sized by the theme's dialog defaults.
     pub fn new(
-        id: &'static str,
+        id: impl Into<SharedString>,
         theme: &Theme,
         value: impl Into<SharedString>,
         placeholder: impl Into<SharedString>,
     ) -> Self {
+        let id: SharedString = id.into();
         Self {
-            id: ElementId::Name(id.into()),
+            id: ElementId::Name(id.clone()),
             caret_prefix: format!("{id}-caret").into(),
             theme: theme.clone(),
             value: value.into(),

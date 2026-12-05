@@ -1,16 +1,24 @@
-//! Settings pages reachable from the right-side drawer.
+//! Settings pages reachable from the left-side drawer.
 //!
-//! Appearance is informational for now: the theme and UI scale are loaded
-//! from the config at start-up. The memory page is a placeholder for the
-//! planned conversation-memory controls, but keeping the entry here means the
-//! drawer navigation does not have to change when that lands.
+//! Appearance edits the current theme's hex colors in place. Every valid edit
+//! is applied to the live theme immediately and written back to the theme JSON,
+//! so there is no separate save step. The window background type is desktop
+//! only; Android hides it entirely.
+
+use std::path::Path;
 
 use gpui::{Context, Div, IntoElement, Rgba, SharedString, Stateful, div, prelude::*, px};
 
-use crate::client::config::{ClientConfig, WindowBackground};
-use crate::client::frames::main::MainView;
+#[cfg(feature = "desktop")]
+use crate::client::config::WindowBackground;
+use crate::client::config::{ClientConfig, save_json_atomic};
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
 use crate::client::layout::Layout;
-use crate::client::theme::Theme;
+use crate::client::theme::{HexColor, Theme, parse_hex_color};
+use crate::client::widgets::text_edit::TextCursor;
+use crate::client::widgets::text_input::TextField;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
@@ -27,18 +35,124 @@ impl SettingsPage {
     }
 }
 
+/// Editable snapshot of the theme file. Metrics stay unscaled so saving never
+/// folds the UI scale into the JSON; the preview is scaled when applied.
+pub struct ThemeEditDraft {
+    base: Theme,
+    rows: Vec<ColorRow>,
+    /// Last values written to disk; avoids rewriting the file when only the
+    /// caret moved.
+    saved: Vec<String>,
+    pub focused: Option<usize>,
+    cursor: TextCursor,
+    pub error: Option<String>,
+}
+
+struct ColorRow {
+    key: &'static str,
+    value: String,
+}
+
+impl ThemeEditDraft {
+    pub fn new(base: Theme) -> Self {
+        let rows: Vec<ColorRow> = base
+            .colors
+            .entries()
+            .iter()
+            .map(|(key, color)| ColorRow {
+                key,
+                value: color.0.clone(),
+            })
+            .collect();
+
+        let saved = rows.iter().map(|row| row.value.clone()).collect();
+        Self {
+            base,
+            rows,
+            saved,
+            focused: None,
+            cursor: TextCursor::default(),
+            error: None,
+        }
+    }
+
+    fn row(&self, index: usize) -> Option<(&'static str, &str)> {
+        self.rows
+            .get(index)
+            .map(|row| (row.key, row.value.as_str()))
+    }
+
+    fn cursor(&self) -> TextCursor {
+        self.cursor
+    }
+
+    pub fn field_mut(&mut self, index: usize) -> Option<(&mut String, &mut TextCursor)> {
+        let row = self.rows.get_mut(index)?;
+        Some((&mut row.value, &mut self.cursor))
+    }
+
+    /// Theme with every valid row applied. The error names the first invalid
+    /// row; invalid rows keep their previous value.
+    pub fn preview(&self) -> (Theme, Option<String>) {
+        let mut theme = self.base.clone();
+        let mut error = None;
+
+        for (index, row) in self.rows.iter().enumerate() {
+            match parse_hex_color(&row.value) {
+                Some(_) => {
+                    if let Some(slot) = theme.colors.color_mut(index) {
+                        *slot = HexColor::new(row.value.trim());
+                    }
+                }
+                None => {
+                    if error.is_none() {
+                        error = Some(format!(
+                            "{}: use #RGB, #RRGGBB or #RRGGBBAA",
+                            field_label(row.key)
+                        ));
+                    }
+                }
+            }
+        }
+
+        (theme, error)
+    }
+
+    pub fn persist(&mut self, theme: &Theme, dir: &Path) -> Result<(), String> {
+        let current: Vec<&str> = self.rows.iter().map(|row| row.value.trim()).collect();
+        let unchanged = current.len() == self.saved.len()
+            && current
+                .iter()
+                .zip(self.saved.iter())
+                .all(|(value, saved)| *value == saved.trim());
+        if unchanged {
+            return Ok(());
+        }
+
+        save_json_atomic(&theme.path_in(dir), theme)
+            .map_err(|err| format!("failed to save theme: {err}"))?;
+        self.saved = self
+            .rows
+            .iter()
+            .map(|row| row.value.trim().to_string())
+            .collect();
+        Ok(())
+    }
+}
+
 /// Full-window dimming overlay with the selected settings page.
 pub fn overlay(
     config: &ClientConfig,
     theme: &Theme,
     layout: Layout,
     page: SettingsPage,
+    edit: Option<&ThemeEditDraft>,
     appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let appear = appear.clamp(0.0, 1.0);
     let panel_width =
-        (460.0_f32.min((layout.width - 32.0).max(280.0)) * (0.92 + 0.08 * appear)).max(220.0);
+        (560.0_f32.min((layout.width - 32.0).max(280.0)) * (0.92 + 0.08 * appear)).max(220.0);
     let backdrop = Rgba {
         r: 0.0,
         g: 0.0,
@@ -47,7 +161,7 @@ pub fn overlay(
     };
 
     let body = match page {
-        SettingsPage::Appearance => appearance_body(config, theme),
+        SettingsPage::Appearance => appearance_body(config, theme, edit, cx),
         SettingsPage::Memory => memory_body(theme),
     };
 
@@ -101,14 +215,13 @@ pub fn overlay(
         )
 }
 
-fn appearance_body(config: &ClientConfig, theme: &Theme) -> Div {
-    let background = match config.appearance.background {
-        WindowBackground::Opaque => "Opaque",
-        WindowBackground::Transparent => "Transparent",
-        WindowBackground::Blurred => "Blurred",
-    };
-
-    div()
+fn appearance_body(
+    config: &ClientConfig,
+    theme: &Theme,
+    edit: Option<&ThemeEditDraft>,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let mut body = div()
         .flex()
         .flex_col()
         .gap(px(theme.metrics.small_spacing))
@@ -118,19 +231,169 @@ fn appearance_body(config: &ClientConfig, theme: &Theme) -> Div {
             &format!("{:.2}x", config.appearance.ui_scale),
             theme,
         ))
-        .child(info_row("Window background", background, theme))
         .child(info_row(
             "Themes folder",
             &config.appearance.themes_dir.display().to_string(),
             theme,
-        ))
+        ));
+
+    #[cfg(feature = "desktop")]
+    {
+        body = body.child(window_background_section(config, theme, cx));
+    }
+
+    if let Some(edit) = edit {
+        body = body
+            .child(
+                div()
+                    .pt(px(theme.metrics.small_spacing))
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .child("Colors"),
+            )
+            .child(
+                div()
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_muted.rgba())
+                    .child("Tap a value and type a hex color. Changes apply immediately."),
+            );
+
+        if let Some(error) = edit.error.as_deref() {
+            body = body.child(
+                div()
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.danger.rgba())
+                    .child(error.to_string()),
+            );
+        }
+
+        for index in 0..edit.rows.len() {
+            let focused = edit.focused == Some(index);
+            let (label, value) = edit.row(index).unwrap_or(("", ""));
+            let swatch = parse_hex_color(value).unwrap_or(theme.colors.text_muted.rgba());
+
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(theme.metrics.small_spacing))
+                    .child(
+                        div()
+                            .w(px(120.0))
+                            .flex_shrink_0()
+                            .truncate()
+                            .text_size(px(theme.metrics.small_font_size))
+                            .text_color(theme.colors.text_secondary.rgba())
+                            .child(field_label(label)),
+                    )
+                    .child(
+                        div()
+                            .size(px(18.0))
+                            .flex_shrink_0()
+                            .rounded(px(3.0))
+                            .border_1()
+                            .border_color(theme.colors.divider.rgba())
+                            .bg(swatch),
+                    )
+                    .child(
+                        TextField::new(
+                            format!("theme-color-{index}"),
+                            theme,
+                            value.to_string(),
+                            "#RRGGBB",
+                        )
+                        .focused(focused)
+                        .editing(edit.cursor())
+                        .height(30.0)
+                        .font_size(theme.metrics.small_font_size)
+                        .padding(theme.metrics.small_spacing)
+                        .grow()
+                        .on_activate(field_activate(cx, EditTarget::ThemeColor(index)))
+                        .on_drag(field_drag(cx, EditTarget::ThemeColor(index)))
+                        .on_context(field_context(cx, EditTarget::ThemeColor(index))),
+                    ),
+            );
+        }
+    }
+
+    body
+}
+
+#[cfg(feature = "desktop")]
+fn window_background_section(
+    config: &ClientConfig,
+    theme: &Theme,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let mut row = div()
+        .flex()
+        .flex_wrap()
+        .gap(px(theme.metrics.small_spacing));
+
+    for (index, background) in [
+        WindowBackground::Opaque,
+        WindowBackground::Transparent,
+        WindowBackground::Blurred,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let selected = config.appearance.background == background;
+        let bg = if selected {
+            theme.colors.accent.rgba()
+        } else {
+            theme.colors.input.rgba()
+        };
+        let hover = if selected {
+            theme.colors.accent_hover.rgba()
+        } else {
+            theme.colors.hover.rgba()
+        };
+
+        row = row.child(
+            div()
+                .id(("window-background", index))
+                .px(px(theme.metrics.spacing))
+                .py(px(5.0))
+                .rounded(px(4.0))
+                .bg(bg)
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .hover(move |style| style.bg(hover))
+                .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+                    view.set_window_background(background, window, cx);
+                }))
+                .child(background_label(background)),
+        );
+    }
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .pt(px(theme.metrics.small_spacing))
         .child(
             div()
-                .pt(px(theme.metrics.small_spacing))
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_secondary.rgba())
+                .child("Window background"),
+        )
+        .child(row)
+        .child(
+            div()
                 .text_size(px(theme.metrics.small_font_size))
                 .text_color(theme.colors.text_muted.rgba())
-                .child("Edit the client config to change the theme or scale, then restart."),
+                .child("Transparent and blurred show through where theme colors have alpha."),
         )
+}
+
+#[cfg(feature = "desktop")]
+fn background_label(background: WindowBackground) -> &'static str {
+    match background {
+        WindowBackground::Opaque => "Opaque",
+        WindowBackground::Transparent => "Transparent",
+        WindowBackground::Blurred => "Blurred",
+    }
 }
 
 fn memory_body(theme: &Theme) -> Div {
@@ -172,6 +435,19 @@ fn info_row(label: &'static str, value: &str, theme: &Theme) -> Div {
         )
 }
 
+fn field_label(key: &'static str) -> String {
+    key.split('_')
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn action_button(
     id: &'static str,
     label: impl Into<SharedString>,
@@ -199,4 +475,34 @@ fn action_button(
         .text_color(theme.colors.text_primary.rgba())
         .hover(move |style| style.bg(hover))
         .child(label.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_hex_is_applied_to_the_preview() {
+        let base = Theme::default();
+        let mut draft = ThemeEditDraft::new(base.clone());
+        draft.rows[3].value = "#123456".to_string();
+
+        let (theme, error) = draft.preview();
+
+        assert!(error.is_none());
+        assert_eq!(theme.colors.chat_list.0, "#123456");
+        assert_eq!(base.colors.chat_list.0, "#2b2d31");
+    }
+
+    #[test]
+    fn invalid_hex_keeps_the_previous_color() {
+        let base = Theme::default();
+        let mut draft = ThemeEditDraft::new(base.clone());
+        draft.rows[3].value = "not-a-color".to_string();
+
+        let (theme, error) = draft.preview();
+
+        assert!(error.is_some());
+        assert_eq!(theme.colors.chat_list.0, base.colors.chat_list.0);
+    }
 }

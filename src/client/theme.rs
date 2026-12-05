@@ -163,7 +163,8 @@ impl Default for ThemeColors {
 }
 
 impl ThemeColors {
-    fn entries(&self) -> [(&'static str, &HexColor); 19] {
+    /// Field names and values in the order used by the theme editor.
+    pub fn entries(&self) -> [(&'static str, &HexColor); 19] {
         [
             ("window_background", &self.window_background),
             ("top_bar", &self.top_bar),
@@ -185,6 +186,32 @@ impl ThemeColors {
             ("success", &self.success),
             ("warning", &self.warning),
         ]
+    }
+
+    /// Mutable color slot matching the order of [`ThemeColors::entries`].
+    pub fn color_mut(&mut self, index: usize) -> Option<&mut HexColor> {
+        Some(match index {
+            0 => &mut self.window_background,
+            1 => &mut self.top_bar,
+            2 => &mut self.rail,
+            3 => &mut self.chat_list,
+            4 => &mut self.chat,
+            5 => &mut self.input,
+            6 => &mut self.message_own,
+            7 => &mut self.message_other,
+            8 => &mut self.text_primary,
+            9 => &mut self.text_secondary,
+            10 => &mut self.text_muted,
+            11 => &mut self.accent,
+            12 => &mut self.accent_hover,
+            13 => &mut self.hover,
+            14 => &mut self.selected,
+            15 => &mut self.divider,
+            16 => &mut self.danger,
+            17 => &mut self.success,
+            18 => &mut self.warning,
+            _ => return None,
+        })
     }
 }
 

@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::audio::AudioPlayer;
-use crate::client::config::{ClientConfig, ServerConfig};
+use crate::client::config::{ClientConfig, ServerConfig, WindowBackground};
 use crate::client::frames::account_dialog::{self, AccountDialogDraft};
 use crate::client::frames::chat::{self, AudioUiState, PendingAttachment, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
@@ -76,6 +76,8 @@ pub(crate) enum EditTarget {
     Account,
     Server(server_dialog::DialogField),
     Chat(chat_dialog::ChatField),
+    /// One hex color row in the theme editor.
+    ThemeColor(usize),
     Message,
 }
 
@@ -121,6 +123,8 @@ pub struct MainView {
     server_settings_open: bool,
     /// Appearance or memory page opened from the drawer.
     settings_page: Option<SettingsPage>,
+    /// Editable copy of the active theme while the appearance page is open.
+    theme_edit: Option<settings::ThemeEditDraft>,
     /// Right-side settings drawer.
     menu_open: bool,
     menu_anim: Tween,
@@ -191,6 +195,7 @@ impl MainView {
             account_dialog: None,
             server_settings_open: false,
             settings_page: None,
+            theme_edit: None,
             menu_open: false,
             menu_anim: Tween::new(0.0),
             recovery_server: None,
@@ -1201,8 +1206,81 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.settings_page = Some(page);
+        self.theme_edit = if page == SettingsPage::Appearance {
+            let (themes_dir, theme_name) = {
+                let config = cx.global::<ClientConfig>();
+                (
+                    config.appearance.themes_dir.clone(),
+                    config.appearance.theme.clone(),
+                )
+            };
+            let (base, _warnings) = Theme::load_or_create(&themes_dir, &theme_name);
+            Some(settings::ThemeEditDraft::new(base))
+        } else {
+            None
+        };
         self.begin_open_overlay();
         window.focus(&self.key_focus, cx);
+        cx.notify();
+    }
+
+    /// Applies the draft theme to the running app and saves it when all rows
+    /// hold valid hex colors. Invalid rows keep the last valid values.
+    fn apply_theme_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.theme_edit.as_ref() else {
+            return;
+        };
+        let (theme, error) = draft.preview();
+        let (ui_scale, themes_dir) = {
+            let config = cx.global::<ClientConfig>();
+            (
+                config.appearance.ui_scale,
+                config.appearance.themes_dir.clone(),
+            )
+        };
+        let save_error = if error.is_none() {
+            match self.theme_edit.as_mut() {
+                Some(draft) => draft.persist(&theme, &themes_dir).err(),
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        cx.set_global(theme.scaled(ui_scale));
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.error = error.or(save_error);
+        }
+    }
+
+    /// Switches the OS window background. Desktop only in the UI; Android
+    /// never shows the control.
+    pub fn set_window_background(
+        &mut self,
+        background: WindowBackground,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let save_error = {
+            let config = cx.global_mut::<ClientConfig>();
+            let previous = config.appearance.background;
+            config.appearance.background = background;
+            match config.save() {
+                Ok(()) => None,
+                Err(err) => {
+                    config.appearance.background = previous;
+                    Some(err.to_string())
+                }
+            }
+        };
+
+        if let Some(error) = save_error {
+            if let Some(draft) = self.theme_edit.as_mut() {
+                draft.error = Some(format!("failed to save config: {error}"));
+            }
+        } else {
+            window.set_background_appearance(crate::client::app::window_background(background));
+        }
         cx.notify();
     }
 
@@ -1674,6 +1752,13 @@ impl MainView {
                 .filter(|draft| draft.focused)
                 .map(|draft| EditTarget::Chat(draft.field));
         }
+        if self.settings_page == Some(SettingsPage::Appearance) {
+            return self
+                .theme_edit
+                .as_ref()
+                .and_then(|draft| draft.focused)
+                .map(EditTarget::ThemeColor);
+        }
         if self.selected_chat.is_some() && self.message_focused {
             return Some(EditTarget::Message);
         }
@@ -1773,6 +1858,11 @@ impl MainView {
                     ),
                 }
             }
+            EditTarget::ThemeColor(index) => {
+                let draft = self.theme_edit.as_mut()?;
+                let (text, cursor) = draft.field_mut(index)?;
+                (text, cursor, TextLimit::chars(9), text_edit::hex_char)
+            }
             EditTarget::Message => (
                 &mut self.message_draft,
                 &mut self.message_cursor,
@@ -1812,6 +1902,11 @@ impl MainView {
                 if let Some(draft) = self.chat_dialog.as_mut() {
                     draft.field = field;
                     draft.focused = true;
+                }
+            }
+            EditTarget::ThemeColor(index) => {
+                if let Some(draft) = self.theme_edit.as_mut() {
+                    draft.focused = Some(index);
                 }
             }
             EditTarget::Message => self.message_focused = true,
@@ -1909,6 +2004,11 @@ impl MainView {
             }
             EditTarget::Chat(_) => {
                 if let Some(draft) = self.chat_dialog.as_mut() {
+                    draft.error = None;
+                }
+            }
+            EditTarget::ThemeColor(_) => {
+                if let Some(draft) = self.theme_edit.as_mut() {
                     draft.error = None;
                 }
             }
@@ -2038,6 +2138,9 @@ impl MainView {
 
         if changed {
             self.clear_edit_feedback(target);
+            if matches!(target, EditTarget::ThemeColor(_)) {
+                self.apply_theme_edit(cx);
+            }
             cx.notify();
         }
         changed
@@ -2102,6 +2205,9 @@ impl MainView {
                     text_edit::select_all(text, cursor)
                 });
             }
+        }
+        if matches!(menu.target, EditTarget::ThemeColor(_)) {
+            self.apply_theme_edit(cx);
         }
         cx.notify();
     }
@@ -3242,7 +3348,15 @@ impl Render for MainView {
         }
 
         if let Some(page) = self.settings_page {
-            root = root.child(settings::overlay(&config, &theme, layout, page, appear, cx));
+            root = root.child(settings::overlay(
+                &config,
+                &theme,
+                layout,
+                page,
+                self.theme_edit.as_ref(),
+                appear,
+                cx,
+            ));
         }
 
         if let Some(draft) = self.account_dialog.as_ref() {
@@ -3300,7 +3414,13 @@ impl Render for MainView {
                 }
                 ClosingOverlay::Settings(page) => {
                     root = root.child(settings::overlay(
-                        &config, &theme, layout, *page, appear, cx,
+                        &config,
+                        &theme,
+                        layout,
+                        *page,
+                        self.theme_edit.as_ref(),
+                        appear,
+                        cx,
                     ));
                 }
                 ClosingOverlay::Chat(draft) => {

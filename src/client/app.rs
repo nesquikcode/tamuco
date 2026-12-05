@@ -146,7 +146,7 @@ fn initial_bounds(cx: &App, config: &ClientConfig) -> Bounds<Pixels> {
     Bounds::centered(None, size(px(width), px(height)), cx)
 }
 
-fn window_background(background: WindowBackground) -> WindowBackgroundAppearance {
+pub(crate) fn window_background(background: WindowBackground) -> WindowBackgroundAppearance {
     match background {
         WindowBackground::Opaque => WindowBackgroundAppearance::Opaque,
         WindowBackground::Transparent => WindowBackgroundAppearance::Transparent,

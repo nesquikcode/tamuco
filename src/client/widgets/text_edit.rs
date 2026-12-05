@@ -110,6 +110,11 @@ pub fn username_char(ch: char) -> bool {
     ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-')
 }
 
+/// Theme colors: hex digits with an optional leading `#`.
+pub fn hex_char(ch: char) -> bool {
+    ch.is_ascii_hexdigit() || ch == '#'
+}
+
 /// Byte offset of a character index; `text.len()` when past the end.
 pub fn byte_index(text: &str, char_index: usize) -> usize {
     text.char_indices()
