@@ -313,3 +313,55 @@ rect is empty would be discarded in full, so skipping the draw is exact too.
 Cost: one `Bounds<ScaledPixels>` per quad per frame (16 bytes) and one scissor
 state set per run where the mask changes; runs inside one scroll view share a
 mask, so the number of draw calls does not grow in the common case.
+
+## Cutting a flat quad around a later opaque fill
+
+The `covers` rule above only dropped a quad when a later opaque quad contained
+*all* of it. On the theme screen that leaves most of the waste: the scrim
+(1080x2292, alpha 0.50) sits under an opaque panel that spans almost the whole
+screen, and the chat-list pane (1080x2145) sits under the same panel, so ~4.2M
+of the frame's 7.9M shaded pixels are painted and then replaced.
+
+A flat quad is one colour with hard edges at its own bounds, which is exactly
+the case where splitting the geometry is exact: draw the part the fill does not
+reach, in pieces that do not overlap.
+
+### `src/wgpu_renderer.rs`
+
+- `opaque_rect(quad)` replaces "is this a plain opaque quad" in the cover test.
+  It returns the rectangle a quad fills with an opaque colour: the bounds
+  inset by `max_radius + 1` when the quad is rounded, so the antialiasing ramp
+  of both the straight edges and the arcs stays outside it, then intersected
+  with its (mask-clipped) bounds. A bordered or translucent quad returns
+  `None`; the reasoning about which part of a border ring is fully opaque is
+  not worth it. Every pixel of the returned rect is therefore painted by that
+  quad, and only such a rect can make an earlier quad's pixels dead.
+- `subtract(bounds, cover)` returns the rectangles of `bounds` outside `cover`
+  (up to four: left, right, above, below). They do not overlap, so the pieces
+  paint each remaining pixel once; a translucent quad cut this way does not
+  double-blend.
+- `prepare_quads` cuts a `Solid`/`SolidBlended` quad around the *largest* cover
+  that comes after it, found in one reverse pass (`largest_after`), and leaves
+  complex quads alone: their edge is part of what they draw, so cutting them
+  would show a seam. Following only the largest cover bounds the work per quad
+  and the number of pieces, and the normal screen has one panel over one
+  background; a smaller cover is simply not cut around, which leaves savings on
+  the table but cannot change a pixel.
+- `PreparedQuads` now carries `ranges`: the instance range each *scene* quad
+  expanded into (a flat quad can become up to four instances, or none). The
+  draw loop maps `PrimitiveBatch::Quads(range)` through `quad_instance_range`,
+  because the batch range indexes the scene, not the instance buffer.
+- Borderless flat quads have no SDF edge, so a cut at an arbitrary coordinate
+  is invisible; the cut edges also lie inside the cover's fully opaque interior
+  by construction (the cover was inset), so even a fractional seam would be
+  painted over.
+
+Expected on the theme screen: the scrim shrinks from 2.475M to two ~48x2292
+strips (0.22M) and the pane from 2.3M to two strips (0.21M), ~4.2M fewer shaded
+pixels. The probe should show `q` falling from ~7.9M to ~3.6M with `qx` barely
+moving, and no visual difference: the only quads that lose pixels are ones an
+opaque fill later covers completely.
+
+Cost: a few hundred bounds tests on ~200 quads, negligible next to the pixels
+saved. Unit tests `subtract_keeps_everything_outside_the_cover` and
+`opaque_rects_are_conservative` check the split and the inset rule.

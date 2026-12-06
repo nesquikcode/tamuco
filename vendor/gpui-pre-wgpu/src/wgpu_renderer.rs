@@ -162,6 +162,10 @@ struct InstanceBindings {
     /// Per quad of `scene.quads`, in the same order: its content mask as a
     /// rectangle, which becomes the scissor of the run it belongs to.
     quad_masks: Vec<Bounds<ScaledPixels>>,
+    /// For each quad of `scene.quads`, the instances it expanded into. A flat
+    /// quad cut around a later opaque cover is more than one instance, and a
+    /// quad that cannot reach the target is none.
+    quad_ranges: Vec<Range<u32>>,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -2033,12 +2037,17 @@ impl WgpuRendererCore {
                         // else, and the two need different pipelines, so it is
                         // drawn as the runs of equal `QuadKind` it consists of.
                         // Splitting the batch cannot reorder anything.
+                        // The batch covers a range of *scene* quads, which a
+                        // flat quad may have expanded into several instances
+                        // (or none), so map it onto the instance range first.
+                        let instances =
+                            quad_instance_range(&instance_bindings.quad_ranges, range.clone());
                         self.draw_quads(
                             &instance_bindings.quads,
                             &instance_bindings.quad_kinds,
                             &instance_bindings.quad_masks,
                             size,
-                            range,
+                            instances,
                             &mut pass,
                         );
                         // Only quads carry a scissor; every other batch covers
@@ -2168,12 +2177,17 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
-        let (quads, quad_kinds) = prepare_quads(scene);
+        let PreparedQuads {
+            quads,
+            kinds: quad_kinds,
+            ranges: quad_ranges,
+        } = prepare_quads(scene);
         let quad_masks = quads.iter().map(|quad| quad.content_mask.bounds).collect();
         Ok(InstanceBindings {
             quads: self.write_instance_binding("quads_bind_group", instance_offset, &quads)?,
             quad_kinds,
             quad_masks,
+            quad_ranges,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -3274,24 +3288,130 @@ fn scissor_for(mask: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> Optio
     ])
 }
 
-/// Whether `cover` contains all of `bounds`.
-fn covers(cover: &Bounds<ScaledPixels>, bounds: &Bounds<ScaledPixels>) -> bool {
-    let cover_left = cover.origin.x.0;
-    let cover_top = cover.origin.y.0;
-    let cover_right = cover_left + cover.size.width.0;
-    let cover_bottom = cover_top + cover.size.height.0;
-    let left = bounds.origin.x.0;
-    let top = bounds.origin.y.0;
-    let right = left + bounds.size.width.0;
-    let bottom = top + bounds.size.height.0;
-    cover_left <= left && cover_top <= top && right <= cover_right && bottom <= cover_bottom
+/// The quads of one frame after classification, clipping and splitting, plus
+/// the instance range each *scene* quad was expanded into. A flat quad can
+/// become up to four instances when a later opaque quad covers part of it, and
+/// none at all when nothing of it can reach the target.
+struct PreparedQuads {
+    quads: Vec<Quad>,
+    kinds: Vec<QuadKind>,
+    ranges: Vec<Range<u32>>,
+}
+
+/// The rectangle a quad fills with an opaque colour, if it has one.
+///
+/// A plain fill reaches every pixel of its (mask-clipped) bounds. A rounded one
+/// is only fully opaque inside its corner radius: outside that the edge is an
+/// antialiasing ramp, half a pixel wide on the straight edges and wider around
+/// the corners. Insetting by `radius + 1` therefore leaves both the rounded
+/// corners and the ramp untouched, which is conservative: the rest of the quad
+/// is still drawn as before, only its interior may be treated as a cover.
+fn opaque_rect(quad: &Quad) -> Option<Bounds<ScaledPixels>> {
+    let color = quad.background.as_solid()?;
+    if color.a < 1.0 {
+        return None;
+    }
+    let borderless = quad.border_widths.top.0 == 0.0
+        && quad.border_widths.right.0 == 0.0
+        && quad.border_widths.bottom.0 == 0.0
+        && quad.border_widths.left.0 == 0.0;
+    if !borderless {
+        return None;
+    }
+    let radius = quad
+        .corner_radii
+        .top_left
+        .0
+        .max(quad.corner_radii.top_right.0)
+        .max(quad.corner_radii.bottom_left.0)
+        .max(quad.corner_radii.bottom_right.0);
+    let inset = if radius > 0.0 { radius + 1.0 } else { 0.0 };
+    let width = quad.bounds.size.width.0 - 2.0 * inset;
+    let height = quad.bounds.size.height.0 - 2.0 * inset;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    // Outside its content mask the quad paints nothing, so the part of its
+    // interior that is masked away cannot cover anything either.
+    let rect = Bounds {
+        origin: Point {
+            x: (quad.bounds.origin.x.0 + inset).into(),
+            y: (quad.bounds.origin.y.0 + inset).into(),
+        },
+        size: Size {
+            width: width.into(),
+            height: height.into(),
+        },
+    }
+    .intersect(&quad.content_mask.bounds);
+    if rect.size.width.0 <= 0.0 || rect.size.height.0 <= 0.0 {
+        return None;
+    }
+    Some(rect)
+}
+
+fn quad_area(bounds: &Bounds<ScaledPixels>) -> f32 {
+    bounds.size.width.0.max(0.0) * bounds.size.height.0.max(0.0)
+}
+
+/// Whether the two rectangles share any area.
+fn overlaps(a: &Bounds<ScaledPixels>, b: &Bounds<ScaledPixels>) -> bool {
+    let left = a.origin.x.0.max(b.origin.x.0);
+    let top = a.origin.y.0.max(b.origin.y.0);
+    let right = (a.origin.x.0 + a.size.width.0).min(b.origin.x.0 + b.size.width.0);
+    let bottom = (a.origin.y.0 + a.size.height.0).min(b.origin.y.0 + b.size.height.0);
+    right > left && bottom > top
+}
+
+/// `bounds` minus `cover`, as the rectangles that remain. The pieces do not
+/// overlap, so drawing all of them paints exactly the part of `bounds` the
+/// cover does not reach.
+fn subtract(
+    bounds: &Bounds<ScaledPixels>,
+    cover: &Bounds<ScaledPixels>,
+) -> Vec<Bounds<ScaledPixels>> {
+    let x0 = bounds.origin.x.0;
+    let y0 = bounds.origin.y.0;
+    let x1 = x0 + bounds.size.width.0;
+    let y1 = y0 + bounds.size.height.0;
+    let cx0 = cover.origin.x.0;
+    let cy0 = cover.origin.y.0;
+    let cx1 = cx0 + cover.size.width.0;
+    let cy1 = cy0 + cover.size.height.0;
+    // Only the part of the cover inside the quad can be cut away.
+    let (kx0, ky0, kx1, ky1) = (cx0.max(x0), cy0.max(y0), cx1.min(x1), cy1.min(y1));
+    if kx1 <= kx0 || ky1 <= ky0 {
+        return vec![*bounds];
+    }
+
+    let mut pieces = Vec::with_capacity(4);
+    let mut push = |px0: f32, py0: f32, px1: f32, py1: f32| {
+        if px1 > px0 && py1 > py0 {
+            pieces.push(Bounds {
+                origin: Point {
+                    x: px0.into(),
+                    y: py0.into(),
+                },
+                size: Size {
+                    width: (px1 - px0).into(),
+                    height: (py1 - py0).into(),
+                },
+            });
+        }
+    };
+    push(x0, y0, kx0, y1);
+    push(kx1, y0, x1, y1);
+    push(kx0, y0, kx1, ky0);
+    push(kx0, ky1, kx1, y1);
+    pieces
 }
 
 /// Classifies every quad of `scene`, clips the plain ones to their content
-/// mask and drops the quads that cannot change a pixel. Returns the instance
-/// data to upload and one kind per instance, in the same order, so `draw_quads`
-/// can split the batch into runs.
-fn prepare_quads(scene: &Scene) -> (Vec<Quad>, Vec<QuadKind>) {
+/// mask, cuts them around the later opaque quads that cover part of them and
+/// drops the parts that cannot change a pixel. Returns the instance data to
+/// upload plus the instance range of every scene quad, so the draw loop can map
+/// a batch of scene quads onto its instances.
+fn prepare_quads(scene: &Scene) -> PreparedQuads {
     let mut quads = Vec::with_capacity(scene.quads.len());
     let mut kinds = Vec::with_capacity(scene.quads.len());
     for quad in &scene.quads {
@@ -3320,26 +3440,73 @@ fn prepare_quads(scene: &Scene) -> (Vec<Quad>, Vec<QuadKind>) {
         });
     }
 
-    // A quad drawn earlier is invisible when a later opaque quad covers all of
-    // it: the later `over` replaces every pixel of it. Only plain opaque quads
-    // can be such a cover, because their fill reaches every pixel of their
-    // clipped bounds; a translucent or rounded one lets something of the
-    // covered quad show through. The unclipped `bounds` of the covered quad is
-    // tested, which is conservative: its visible area can only be smaller.
+    // What each quad fills completely, in draw order: only such a rect can
+    // make an earlier quad's pixels dead, and only a rect that comes later can.
+    let cover_rects: Vec<Option<Bounds<ScaledPixels>>> = quads.iter().map(opaque_rect).collect();
+
+    // The biggest cover *after* each quad, built in one reverse pass. Following
+    // only the biggest one bounds both the work per quad and the number of
+    // pieces, and a screen is normally dominated by one panel over one
+    // background. Cutting around a smaller cover as well would save more but
+    // nothing here can change correctness: a quad is only ever cut around a
+    // rect that is fully opaque later in the same frame.
+    let mut largest_after: Vec<Option<Bounds<ScaledPixels>>> = vec![None; quads.len()];
+    let mut largest: Option<Bounds<ScaledPixels>> = None;
+    for index in (0..quads.len()).rev() {
+        largest_after[index] = largest;
+        if let Some(rect) = cover_rects[index] {
+            if largest.map_or(true, |best| quad_area(&rect) > quad_area(&best)) {
+                largest = Some(rect);
+            }
+        }
+    }
+
+    let mut prepared = PreparedQuads {
+        quads: Vec::with_capacity(quads.len()),
+        kinds: Vec::with_capacity(quads.len()),
+        ranges: Vec::with_capacity(quads.len()),
+    };
     for index in 0..quads.len() {
-        if kinds[index] == QuadKind::Hidden {
+        let kind = kinds[index];
+        let start = prepared.quads.len() as u32;
+        if kind == QuadKind::Hidden {
+            prepared.ranges.push(start..start);
             continue;
         }
         let bounds = quads[index].bounds;
-        let covered = quads[index + 1..]
-            .iter()
-            .zip(&kinds[index + 1..])
-            .any(|(cover, kind)| *kind == QuadKind::Solid && covers(&cover.bounds, &bounds));
-        if covered {
-            kinds[index] = QuadKind::Hidden;
+
+        // A flat quad is hard-edged and a single colour, so cutting it into
+        // rectangles cannot show a seam. A rounded or bordered one cannot be
+        // cut: its edge is part of what it draws. A quad the cover contains
+        // entirely produces no piece at all, which is the same as dropping it:
+        // the later opaque fill replaces every pixel of it.
+        let pieces = match (kind, largest_after[index]) {
+            (QuadKind::Solid | QuadKind::SolidBlended, Some(cover))
+                if overlaps(&bounds, &cover) =>
+            {
+                subtract(&bounds, &cover)
+            }
+            _ => vec![bounds],
+        };
+
+        for piece in pieces {
+            let mut instance = quads[index];
+            instance.bounds = piece;
+            prepared.quads.push(instance);
+            prepared.kinds.push(kind);
         }
+        prepared.ranges.push(start..prepared.quads.len() as u32);
     }
-    (quads, kinds)
+    prepared
+}
+
+/// The instances a batch of scene quads expanded into. Batches are ranges over
+/// `scene.quads`, whose instance ranges are contiguous and in the same order.
+fn quad_instance_range(ranges: &[Range<u32>], range: Range<usize>) -> Range<usize> {
+    if range.is_empty() {
+        return 0..0;
+    }
+    ranges[range.start].start as usize..ranges[range.end - 1].end as usize
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
@@ -3935,10 +4102,11 @@ mod tests {
         assert_eq!(scissor_for(&mask(0.0, 0.0, 0.0, 10.0), target), None);
     }
 
-    /// A quad that a later opaque quad clips to nothing must not be drawn, and
-    /// one that is only partly covered must keep its visible rect.
+    /// Cutting a quad around a later opaque fill must keep exactly the area the
+    /// fill does not reach: no piece may overlap the cover, and the pieces must
+    /// not overlap each other, or a translucent quad would double-blend.
     #[test]
-    fn opaque_covers_hide_only_fully_covered_quads() {
+    fn subtract_keeps_everything_outside_the_cover() {
         let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds {
             origin: Point {
                 x: x.into(),
@@ -3951,9 +4119,96 @@ mod tests {
         };
         let full = bounds(0.0, 0.0, 100.0, 100.0);
 
-        assert!(covers(&full, &bounds(10.0, 10.0, 20.0, 20.0)));
-        assert!(covers(&full, &full));
-        assert!(!covers(&bounds(50.0, 0.0, 50.0, 100.0), &full));
-        assert!(!covers(&full, &bounds(0.0, 0.0, 100.5, 100.0)));
+        // A cover that contains the quad leaves nothing to draw.
+        assert!(subtract(&full, &bounds(-10.0, -10.0, 200.0, 200.0)).is_empty());
+        assert!(subtract(&full, &full).is_empty());
+
+        // A cover that misses the quad leaves it whole.
+        assert_eq!(subtract(&full, &bounds(200.0, 0.0, 10.0, 10.0)), vec![full]);
+
+        // A cover in the middle leaves a ring, split into four rectangles.
+        let pieces = subtract(&full, &bounds(20.0, 30.0, 40.0, 20.0));
+        assert_eq!(pieces.len(), 4);
+        let total: f32 = pieces.iter().map(|piece| quad_area(piece)).sum();
+        assert!((total - (quad_area(&full) - 40.0 * 20.0)).abs() < 0.01);
+        for (index, piece) in pieces.iter().enumerate() {
+            assert!(!overlaps(piece, &bounds(20.0, 30.0, 40.0, 20.0)));
+            for other in &pieces[index + 1..] {
+                assert!(!overlaps(piece, other));
+            }
+        }
+
+        // A cover against one edge leaves one.
+        let pieces = subtract(&full, &bounds(0.0, 0.0, 100.0, 25.0));
+        assert_eq!(pieces.len(), 1);
+        assert!((quad_area(&pieces[0]) - 75.0 * 100.0).abs() < 0.01);
+    }
+
+    /// Only a quad whose own pixels are fully opaque can hide an earlier quad,
+    /// and a rounded one only does so inside its corner radius.
+    #[test]
+    fn opaque_rects_are_conservative() {
+        let solid_quad = |color: gpui::Hsla| {
+            let bounds = Bounds {
+                origin: Point {
+                    x: 0.0.into(),
+                    y: 0.0.into(),
+                },
+                size: Size {
+                    width: 100.0.into(),
+                    height: 100.0.into(),
+                },
+            };
+            Quad {
+                order: 0,
+                border_style: BorderStyle::Solid,
+                bounds,
+                content_mask: ContentMask { bounds },
+                background: color.into(),
+                border_color: color,
+                corner_radii: Corners::default(),
+                border_widths: Edges::default(),
+            }
+        };
+
+        // Plain opaque: the whole quad.
+        let plain = solid_quad(gpui::red());
+        assert_eq!(
+            opaque_rect(&plain).map(|rect| quad_area(&rect)),
+            Some(10_000.0)
+        );
+
+        // Translucent: never a cover, since what is underneath shows through.
+        assert!(
+            opaque_rect(&solid_quad(gpui::Hsla {
+                a: 0.5,
+                ..gpui::red()
+            }))
+            .is_none()
+        );
+
+        // Rounded: only the interior, inset by the radius plus one pixel of
+        // antialiasing ramp.
+        let mut rounded = solid_quad(gpui::red());
+        rounded.corner_radii = Corners {
+            top_left: 10.0.into(),
+            top_right: 10.0.into(),
+            bottom_left: 10.0.into(),
+            bottom_right: 10.0.into(),
+        };
+        let rect = opaque_rect(&rounded).expect("a rounded opaque quad has an interior");
+        assert_eq!(quad_area(&rect), 78.0 * 78.0);
+
+        // A bordered quad is left alone: its outer ring is drawn by the border
+        // and reasoning about which part of that ring is full opaque is not
+        // worth it.
+        let mut bordered = rounded;
+        bordered.border_widths = Edges {
+            top: 2.0.into(),
+            right: 2.0.into(),
+            bottom: 2.0.into(),
+            left: 2.0.into(),
+        };
+        assert!(opaque_rect(&bordered).is_none());
     }
 }
