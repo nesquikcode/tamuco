@@ -37,6 +37,10 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 
 # Client
 sha2 = { version = "0.11.1", optional = true }
+# `log` facade. Enabled by `mobile` (android_logger routes it to logcat) and by
+# the dev-only `debug-overlay` feature, whose capture logger wraps whichever
+# logger the platform installs.
+log = { version = "0.4", optional = true }
 
 # Server + Client
 hmac = { version = "0.13.0", optional = true }
@@ -59,7 +63,6 @@ ctrlc = { version = "3.4.7", optional = true }
 gpui-mobile = { git = "https://github.com/itsbalamurali/gpui-mobile", branch = "main", optional = true }
 android-activity = { version = "0.6", features = ["native-activity"], optional = true }
 android_logger = { version = "0.15", optional = true }
-log = { version = "0.4", optional = true }
 # Only to reach InputMethodManager.isActive() from the pub JNI helpers of
 # gpui-mobile (keyboard.rs): tells whether the IME is really shown, which a
 # local flag cannot know once the user dismisses it with the system button.
@@ -69,6 +72,10 @@ jni = { version = "0.22", optional = true }
 desktop = ["dep:gpui", "dep:gpui-windows", "dep:image", "gpui/font-kit", "gpui/wayland", "gpui/x11", "gpui/windows-manifest"]
 mobile = ["dep:gpui", "dep:image", "dep:gpui-mobile", "dep:android-activity", "dep:android_logger", "dep:log", "dep:jni", "gpui-mobile/path_provider"]
 client = ["dep:sha2"]
+# Dev-only renderer metrics overlay in the left drawer. Never part of `default`:
+# CI adds it to branch (dev) builds only, so tagged releases have no overlay and
+# no capture logger.
+debug-overlay = ["dep:log"]
 server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]
 
 # Vendored copy of gpui-pre-wgpu 0.3.12 with a configurable path rasterization

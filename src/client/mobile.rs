@@ -88,6 +88,10 @@ pub fn private_dir() -> PathBuf {
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(app: android_activity::AndroidApp) {
+    // The dev overlay installs first so its wrapper owns the global logger and
+    // forwards to logcat itself; the vendor init below then becomes a no-op.
+    #[cfg(feature = "debug-overlay")]
+    crate::client::debug_overlay::install_logger();
     gpui_mobile::android::init_logger();
     gpui_mobile::android::jni::install_panic_hook();
 

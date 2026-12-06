@@ -22,8 +22,11 @@ pub fn render(
     layout: Layout,
     server_index: Option<usize>,
     progress: f32,
+    debug_overlay_open: bool,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
+    #[cfg(not(feature = "debug-overlay"))]
+    let _ = debug_overlay_open;
     let progress = progress.clamp(0.0, 1.0);
     let panel_width = (layout.width * 0.84)
         .clamp(260.0, 360.0)
@@ -164,6 +167,21 @@ pub fn render(
         )
         .child(card)
         .child(options);
+
+    // Dev-only Debug section. A flexible spacer keeps it against the bottom
+    // edge, below the settings list rather than inside it.
+    #[cfg(feature = "debug-overlay")]
+    let panel = {
+        let mut panel = panel;
+        panel = panel
+            .child(div().flex_1())
+            .child(crate::client::debug_overlay::drawer_section(
+                theme,
+                debug_overlay_open,
+                cx,
+            ));
+        panel
+    };
 
     div()
         .absolute()

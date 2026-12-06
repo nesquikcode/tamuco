@@ -64,7 +64,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build (release)
-        run: cargo build --release --features client,desktop --bin client-desktop
+        run: cargo build --release --features "client,desktop${{ github.ref_type != 'tag' && ',debug-overlay' || '' }}" --bin client-desktop
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
@@ -144,8 +144,12 @@ jobs:
       - name: Compile native libraries (arm64-v8a + armeabi-v7a)
         run: |
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
-          cargo ndk -t arm64-v8a -P 34 -o android/app/src/main/jniLibs build --lib --release --features mobile,client
-          cargo ndk -t armv7-linux-androideabi -P 34 -o android/app/src/main/jniLibs build --lib --release --features mobile,client
+          # Dev builds (branch refs) carry the renderer metrics overlay; tagged
+          # releases never do.
+          FEATURES="mobile,client"
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then FEATURES="$FEATURES,debug-overlay"; fi
+          cargo ndk -t arm64-v8a -P 34 -o android/app/src/main/jniLibs build --lib --release --features "$FEATURES"
+          cargo ndk -t armv7-linux-androideabi -P 34 -o android/app/src/main/jniLibs build --lib --release --features "$FEATURES"
 
       - name: Drop companion cdylibs from jniLibs
         run: |

@@ -122,6 +122,10 @@ pub struct MainView {
     /// Right-side settings drawer.
     menu_open: bool,
     menu_anim: Tween,
+    /// Dev-only renderer metrics overlay, toggled from the drawer's Debug
+    /// section. Never rendered in builds without `debug-overlay`.
+    #[cfg(feature = "debug-overlay")]
+    debug_overlay_open: bool,
     /// Server whose first-connection recovery password is being requested.
     recovery_server: Option<usize>,
     recovery_password: String,
@@ -218,6 +222,8 @@ impl MainView {
             theme_edit: None,
             menu_open: false,
             menu_anim: Tween::new(0.0),
+            #[cfg(feature = "debug-overlay")]
+            debug_overlay_open: false,
             recovery_server: None,
             recovery_password: String::new(),
             recovery_error: None,
@@ -1280,6 +1286,31 @@ impl MainView {
     ) {
         self.set_menu_open(false);
         self.open_settings_page_now(SettingsPage::Memory, window, cx);
+    }
+
+    /// Toggles the panel from the drawer's Debug section. The drawer stays
+    /// open so the overlay can be observed behind it.
+    #[cfg(feature = "debug-overlay")]
+    pub(crate) fn toggle_debug_overlay(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.debug_overlay_open = !self.debug_overlay_open;
+        cx.notify();
+    }
+
+    /// Drops the captured renderer lines. The ring refills every ~2 s.
+    #[cfg(feature = "debug-overlay")]
+    pub(crate) fn clear_debug_overlay(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::client::debug_overlay::clear_captured();
+        cx.notify();
     }
 
     fn open_settings_page_now(
@@ -3427,6 +3458,10 @@ impl Render for MainView {
             .child(body)
             .when(!mobile, |root| root.child(status_bar(&config, &theme)));
 
+        #[cfg(feature = "debug-overlay")]
+        let debug_overlay_open = self.debug_overlay_open;
+        #[cfg(not(feature = "debug-overlay"))]
+        let debug_overlay_open = false;
         if self.menu_open || menu_progress > 0.001 {
             root = root.child(menu::render(
                 &config,
@@ -3434,6 +3469,7 @@ impl Render for MainView {
                 layout,
                 server_index,
                 menu_progress,
+                debug_overlay_open,
                 cx,
             ));
         }
@@ -3637,6 +3673,14 @@ impl Render for MainView {
                 panel = panel.child(item.child(label));
             }
             root = root.child(panel);
+        }
+
+        // Dev-only renderer metrics. Added last so it covers dialogs too; it has
+        // no hitbox, hitbox-dependent state or focus handle, so it changes
+        // nothing else about the frame.
+        #[cfg(feature = "debug-overlay")]
+        if self.debug_overlay_open {
+            root = root.child(crate::client::debug_overlay::overlay(&theme, layout));
         }
 
         // Keep the animation clock running while either transition is active.

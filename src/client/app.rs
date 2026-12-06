@@ -42,6 +42,8 @@ fn load_config() -> ClientConfig {
 /// Runs the shared client UI inside the windowed desktop GPUI app.
 #[cfg(target_os = "windows")]
 pub fn run() {
+    #[cfg(feature = "debug-overlay")]
+    crate::client::debug_overlay::install_logger();
     let platform = gpui_windows::WindowsPlatform::new(false)
         .expect("failed to initialise the Windows platform");
     let app = Application::new_inaccessible(std::rc::Rc::new(platform));
