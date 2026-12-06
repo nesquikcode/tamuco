@@ -50,42 +50,53 @@ rasterizing them onto a transparent intermediate and compositing that once.
 - `get_current_texture` (`acquire`);
 - encoding/submitting the frame (`render`);
 - `queue.present` (`present`);
+- everything between the previous present and this acquire (`other`: the
+  event-loop pace plus layout and prepaint);
 - the wall-clock gap between consecutive draws (`interval`, with the max).
 
 Every two seconds (always on Android, or with `GPUI_FRAME_STATS=1` elsewhere)
 it logs one `gpui-wgpu frames=… fps=… acquire=…ms render=…ms present=…ms
-interval=…ms max_interval=…ms probe_gpu=…ms probe_present=…ms` line. The
-renderer creation log also includes the surface size, format, present mode and
-alpha mode. This distinguishes a CPU-bound frame, a vsync wait and a throttled
-swapchain without a profiler.
+other=…ms interval=…ms max_interval=…ms probe_drain=…ms probe_gpu=…ms
+probe_present=…ms` line. The renderer creation log also includes the surface
+size, format, present mode and alpha mode. This distinguishes a CPU-bound frame,
+a vsync wait and a throttled swapchain without a profiler.
 
-`present` can block for two very different reasons: the GPU has not finished
-the submitted frame, or the compositor has no free buffer. To tell them apart,
-once per summary window the renderer waits for that frame's `SubmissionIndex`
-(`Device::poll` with a 250 ms cap) *before* presenting. The resulting
-`probe_gpu` is the real GPU cost of the scene, and `probe_present` is what the
-same frame then spent in present. `probe_gpu=-1.00` means the window did not
-get a probe sample.
+`present`/`acquire` can block for two very different reasons: the GPU has not
+finished the queued frames, or the compositor has no free buffer. To tell them
+apart, once per summary window the renderer first drains the queue
+(`poll(Wait)` with no index, logged as `probe_drain` — on its own that is how
+deep the swapchain queue was), then draws one frame, waits for its
+`SubmissionIndex` and logs that wait as `probe_gpu`. Because the queue was
+drained, `probe_gpu` is one frame of GPU work; without the drain a deep queue
+makes a 2 ms frame look like 140 ms of shader time. `probe_gpu=-1.00` means the
+window did not get a probe sample.
 
-## Android presents with FIFO
+## Android present mode and frame pacing
 
 `gpui-mobile` asks for `PresentMode::Mailbox`. On the Mali-G57 of a realme 8i
 that makes `vkQueuePresentKHR` block for 20–27 ms per animated frame while the
 CPU encode costs ~1.5 ms, which serialises the tick with the swapchain and
-leaves the UI at ~27 fps. The renderer therefore configures
-`PresentMode::Fifo` on Android: FIFO is mandated by the spec, is vsync-aligned
-and keeps a steady cadence.
+leaves the UI at ~27 fps.
 
-Measured after the switch (`present` fell to ~1 ms, UI still ~28 fps):
-`acquire=14-24ms render=1.1ms present=1.0ms interval=35ms`. The stall had moved
-from `present` to `get_current_texture`, which waits both for the image's
-previous submission and for a free swapchain image. With `latency = 2` wgpu asks
-for only three images, so the image acquired right after a vsync was still owned
-by the compositor and `acquire` waited one full display interval. Together with
-the pacer's own `AChoreographer` wait that is *two* waits per frame: 2 × 16.7 ms
-= 33 ms, matching the observed 35 ms and the ~28 fps. The renderer now asks for
-`desired_maximum_frame_latency = 3` (four images) on Android so a spare buffer
-is always free and only the pacer gates the frame.
+`Fifo` moved that wait: `present` fell to ~1 ms but `acquire=14-24ms
+render=1.1ms present=1.0ms interval=35ms other=13ms`, still ~28 fps. Both
+`Fifo` and `Mailbox` hand the frame rate to the compositor: `acquire` blocks
+until SurfaceFlinger releases the image it latched at the last vsync, and the
+platform frame pacer *also* waits for `AChoreographer`, so the loop pays two
+display intervals per frame (2 × 16.7 ms ≈ 33 ms, matching the measured 35 ms
+and the 100-150 ms of buffered frames the user sees as input lag).
+
+Asking for four images (`desired_maximum_frame_latency = 3`) does not lift the
+wait, because the depth of the Android buffer queue, not the swapchain, is what
+runs out.
+
+The renderer therefore prefers `PresentMode::Immediate` on Android, falling
+back to `Fifo` when the driver does not advertise it. `Immediate` makes both
+`acquire` and `present` non-blocking, so the frame pacer becomes the only gate —
+which is what the platform intended — and the compositor latches the newest
+finished buffer at each vsync, so the UI does not tear; a frame that misses a
+latch is replaced instead of queued. The creation log lists the supported
+modes and the one that was picked (`present modes=[…] -> …`).
 
 The creation log also reports `transparent=` and `latency=`, so a translucent
 window (which forces SurfaceFlinger into GPU composition) is visible in the

@@ -127,12 +127,18 @@ Vulkan), a release build during a drawer animation reports
 `acquire=0.15ms render=1.1-1.9ms present=20-27ms interval=36-38ms` — about
 27 fps. The whole stall is in `vkQueuePresentKHR`, while the CPU encodes the
 frame in under 2 ms. Switching Android to `Fifo` moved the stall to
-`acquire=14-24ms render=1.1ms present=1.0ms interval=35ms`, still ~28 fps: the
+`acquire=14-24ms render=1.1ms present=1.0ms interval=35ms other=13ms`, still ~28 fps: the
 pacer waits for `AChoreographer` and the swapchain then waits for a free image,
-so the loop pays two display intervals per frame (2 × 16.7 ≈ 33 ms). The
-renderer now requests four swapchain images (`desired_maximum_frame_latency = 3`)
-so `acquire` no longer blocks and only the pacer gates the frame. See
+so the loop pays two display intervals per frame (2 × 16.7 ≈ 33 ms). The user
+sees this as 100-150 ms of latency: at 35 ms per frame the three- or four-image
+pipeline is about three frames deep. Asking for a fourth image
+(`desired_maximum_frame_latency = 3`) did not lift the wait — the depth of the
+Android buffer queue, not the swapchain image count, is what runs out. The
+renderer now prefers `PresentMode::Immediate` on Android (falling back to
+`Fifo`), so `acquire`/`present` stop blocking and only the platform pacer gates
+the frame. See
 `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` for the frame-time series.
+
 
 **P3. The window is always opaque, but the renderer clears to transparent.**
 `jni.rs:774` and `host.rs:322` open the window with `transparent = false`;
@@ -478,11 +484,16 @@ choose the real fix.
   `present` (20-27 ms) while CPU encode is 1.1-1.9 ms, so the ~10 ms left in
   `interval` is the vsync wait, not hidden client work.
 - **Done:** `Fifo` on Android moved the 20-27 ms stall out of `present` (now
-  ~1 ms) but `acquire` then waited a whole interval for a free image. Request
-  four swapchain images so the pacer is the only vsync gate.
-- **Measured:** `probe_gpu` is not the scene's GPU cost under FIFO — it also
-  waits for the gated submission, so it tracks queue depth rather than shader
-  time. Keep it only while the swapchain is being tuned.
+  ~1 ms) but `acquire` then waited a whole interval for a free image, so the
+  loop paid the pacer's vsync *and* the swapchain's. A fourth image did not
+  help: the Android buffer queue is the limit, not the image count.
+- **Done:** Android now prefers `PresentMode::Immediate` (FIFO when the driver
+  does not advertise it) so the swapchain never blocks and the pacer is the
+  single gate. The creation log prints the supported modes and the pick.
+- **Measured:** `probe_gpu` is not the scene's GPU cost while the swapchain
+  blocks — it also waits for the gated submission, so it tracks queue depth
+  rather than shader time. The probe now drains the queue first
+  (`probe_drain`) and only then times one frame.
 - Still open: pipeline the vsync callback (arm the next one while demand
   exists) instead of posting it from inside the frame.
 - Still open: pass the real refresh rate to the pacer instead of the 60 Hz

@@ -258,10 +258,20 @@ struct FrameStats {
     acquire: Duration,
     render: Duration,
     present: Duration,
+    /// Time from the previous frame's `present` to this frame's acquire,
+    /// i.e. everything the host spent between two draws (event-loop pacing,
+    /// layout and prepaint).
+    other: Duration,
     interval: Duration,
     max_interval: Duration,
+    /// Once per window: time the queue needed to drain the frames still in
+    /// flight before the probed one was submitted. On its own it is the queue
+    /// depth; paired with `probe_gpu` it tells the depth apart from the cost
+    /// of one frame.
+    probe_drain: Option<Duration>,
     /// Once per window: how long the GPU took to finish the probed frame,
-    /// measured by waiting for its submission before presenting it.
+    /// measured after draining, so this is one frame of GPU time rather than
+    /// the backlog of a deep queue.
     probe_gpu: Option<Duration>,
     /// `present` duration of the same probed frame.
     probe_present: Option<Duration>,
@@ -291,12 +301,14 @@ impl FrameStats {
         acquire: Duration,
         render: Duration,
         present: Duration,
+        other: Duration,
         interval: Option<Duration>,
     ) {
         self.frames += 1;
         self.acquire += acquire;
         self.render += render;
         self.present += present;
+        self.other += other;
         if let Some(interval) = interval {
             self.interval += interval;
             self.max_interval = self.max_interval.max(interval);
@@ -310,6 +322,9 @@ impl FrameStats {
 
         let frames = self.frames.max(1) as f64;
         let per_frame_ms = |total: Duration| total.as_secs_f64() * 1000.0 / frames;
+        let probe_drain = self
+            .probe_drain
+            .map_or(-1.0, |drain| drain.as_secs_f64() * 1000.0);
         let probe_gpu = self
             .probe_gpu
             .map_or(-1.0, |gpu| gpu.as_secs_f64() * 1000.0);
@@ -320,14 +335,16 @@ impl FrameStats {
         // session does not flood its log while an animation runs.
         if cfg!(target_os = "android") || std::env::var_os("GPUI_FRAME_STATS").is_some() {
             log::info!(
-                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms",
+                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms other={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_drain={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms",
                 self.frames,
                 self.frames as f64 / elapsed.as_secs_f64(),
                 per_frame_ms(self.acquire),
                 per_frame_ms(self.render),
                 per_frame_ms(self.present),
+                per_frame_ms(self.other),
                 per_frame_ms(self.interval),
                 self.max_interval.as_secs_f64() * 1000.0,
+                probe_drain,
                 probe_gpu,
                 probe_present,
             );
@@ -560,11 +577,34 @@ impl WgpuRenderer {
 
         // Android: the platform lobby asks for `Mailbox`, but on Mali the
         // present call then blocks until the compositor releases a buffer,
-        // serialising the CPU and GPU. FIFO is mandated by the Vulkan spec,
-        // is vsync-aligned and gives a steady cadence; the frame pacer
-        // already limits demand.
+        // serialising the CPU and GPU.
+        //
+        // `Fifo` fixed that `present` (20-27 ms -> 1 ms) but moved the wait
+        // into `acquire`, which now blocks until the compositor releases the
+        // image it latched at the last vsync. Together with the platform
+        // frame pacer's own `AChoreographer` wait that is two display
+        // intervals per frame: measured `interval=35 ms` at ~28 fps, with
+        // ~13 ms spent outside `draw()` and ~20 ms inside `get_current_texture`.
+        //
+        // `Immediate` makes the swapchain non-blocking so the only gate is the
+        // one the platform meant: the pacer's vsync. SurfaceFlinger still
+        // composites on vsync and only ever shows a finished buffer, so the
+        // UI does not tear; a frame the pacer produced but the compositor
+        // could not latch is simply replaced by a newer one.
         #[cfg(target_os = "android")]
-        let present_mode = wgpu::PresentMode::Fifo;
+        let present_mode = {
+            let wanted = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Fifo];
+            let mode = wanted
+                .into_iter()
+                .find(|mode| surface_caps.present_modes.contains(mode))
+                .unwrap_or(wgpu::PresentMode::Fifo);
+            log::info!(
+                "gpui-wgpu present modes={:?} -> {:?}",
+                surface_caps.present_modes,
+                mode
+            );
+            mode
+        };
         #[cfg(not(target_os = "android"))]
         let present_mode = config
             .preferred_present_mode
@@ -1346,6 +1386,23 @@ impl WgpuRenderer {
 
         let acquire = acquire_started.elapsed();
 
+        // Once per summary window, measure the GPU on an empty queue: drain
+        // the frames still in flight first, so the probe below times one
+        // frame of work instead of the whole backlog. Without the drain a
+        // throttled present makes `probe_gpu` report the queue depth, which
+        // is how a deep swapchain can look like a slow shader.
+        let probing = self.frame_stats.wants_probe();
+        let probe_drain = if probing {
+            let drain_started = Instant::now();
+            let _ = core.resources.device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(Duration::from_millis(250)),
+            });
+            Some(drain_started.elapsed())
+        } else {
+            None
+        };
+
         // The acquired texture is the authority on frame dimensions; the surface
         // configuration is only a request.
         let size = Size {
@@ -1376,8 +1433,9 @@ impl WgpuRenderer {
         // Once per summary window, wait for this frame's GPU work to finish
         // before presenting. `present` can block either because the GPU is
         // still busy or because the compositor has no free buffer; measuring
-        // the GPU separately tells the two apart.
-        let probe_gpu = if self.frame_stats.wants_probe() {
+        // the GPU separately tells the two apart. The queue was drained just
+        // above, so this is the cost of this frame alone.
+        let probe_gpu = if probing {
             let probe_started = Instant::now();
             let _ = core.resources.device.poll(wgpu::PollType::Wait {
                 submission_index: Some(submission),
@@ -1392,11 +1450,18 @@ impl WgpuRenderer {
         core.resources.queue.present(frame);
         let present = present_started.elapsed();
 
-        if probe_gpu.is_some() {
+        if probing {
+            self.frame_stats.probe_drain = probe_drain;
             self.frame_stats.probe_gpu = probe_gpu;
             self.frame_stats.probe_present = Some(present);
         }
-        self.frame_stats.record(acquire, render, present, interval);
+        // Everything the host spent between the previous present and this
+        // acquire: event-loop pacing plus layout and prepaint.
+        let other = interval
+            .map(|interval| interval.saturating_sub(acquire + render + present))
+            .unwrap_or_default();
+        self.frame_stats
+            .record(acquire, render, present, other, interval);
         true
     }
 }
