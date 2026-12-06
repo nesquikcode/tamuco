@@ -232,7 +232,11 @@ pub fn overlay(theme: &Theme, layout: Layout) -> Div {
         })
         .border_1()
         .border_color(theme.colors.divider.rgba())
-        .font_family("monospace")
+        // Deliberately no `font_family("monospace")`: Android has no such
+        // family in its font database, and gpui only warns and falls back when
+        // its fallback stack is non-empty. There the family does not resolve
+        // and `TextSystem::resolve_font_uncached` panics, taking the app down
+        // as soon as the panel appears. The app's own font is fine for numbers.
         .text_size(px(font))
         .text_color(theme.colors.text_primary.rgba())
         .child(
