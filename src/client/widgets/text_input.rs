@@ -7,19 +7,21 @@
 //! a field that is already focused must not close the keyboard when it is
 //! tapped again.
 //!
-//! Multi-line fields split the value on `\n` and render one row per line, so
-//! manual line breaks (Shift+Enter on desktop, IME Enter on Android) stay
-//! visible and selectable.
+//! Multi-line fields let the text system wrap the value to the field width
+//! while hard line breaks (`\n`) start new paragraphs, so manual breaks
+//! (Shift+Enter on desktop, IME Enter on Android) and automatic wrapping stay
+//! visible, selectable and hit-testable.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, App, Bounds, ElementId, IntoElement, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Pixels, Point, RenderOnce, Rgba, SharedString, Window, canvas, div, prelude::*,
-    px,
+    Animation, AnimationExt, App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId,
+    IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderOnce,
+    Rgba, SharedString, StyledText, TextLayout, Window, canvas, div, fill, point, prelude::*, px,
+    size,
 };
 
 use crate::client::theme::Theme;
@@ -294,6 +296,9 @@ impl RenderOnce for TextField {
             .left(px(0.0))
             .size_full(),
         );
+        // Filled by [`WrappedTextField`] during prepaint; the pointer handlers
+        // use the same wrapped layout to map a click to a character.
+        let wrapped_layout: Rc<RefCell<Option<TextLayout>>> = Rc::new(RefCell::new(None));
 
         if empty {
             let mut row = div()
@@ -314,7 +319,24 @@ impl RenderOnce for TextField {
             let range = cursor.range();
             let chars: Vec<char> = value.chars().collect();
 
-            if multiline {
+            if multiline && !masked {
+                area = area.child(
+                    div()
+                        .w_full()
+                        .min_w(px(0.0))
+                        .text_size(px(font_size))
+                        .text_color(text_color)
+                        .child(WrappedTextField {
+                            text: StyledText::new(value.clone()),
+                            value: value.clone(),
+                            cursor,
+                            focused,
+                            selection_color,
+                            caret_color: theme.colors.text_primary.rgba(),
+                            layout_out: wrapped_layout.clone(),
+                        }),
+                );
+            } else if multiline {
                 for (line_ix, line) in line_ranges(&chars).into_iter().enumerate() {
                     let caret_at = (focused && cursor.cursor >= line.0 && cursor.cursor <= line.1)
                         .then_some(cursor.cursor);
@@ -353,19 +375,26 @@ impl RenderOnce for TextField {
         if let Some(on_activate) = on_activate {
             let value = value.clone();
             let bounds = text_bounds.clone();
+            let wrapped_layout = wrapped_layout.clone();
             field = field.on_mouse_down(MouseButton::Left, move |event, window, cx| {
                 // Keep the dialog backdrop or chat pane from treating this as a
                 // tap outside the field.
                 cx.stop_propagation();
-                let index = cursor_index(
-                    window,
-                    &value,
-                    masked,
-                    font_size,
-                    multiline,
-                    bounds.get(),
-                    event.position,
-                );
+                let index = {
+                    let layout = wrapped_layout.borrow();
+                    match layout.as_ref() {
+                        Some(layout) => wrapped_cursor_index(layout, &value, event.position),
+                        None => cursor_index(
+                            window,
+                            &value,
+                            masked,
+                            font_size,
+                            multiline,
+                            bounds.get(),
+                            event.position,
+                        ),
+                    }
+                };
                 on_activate(index, event, window, cx);
             });
         }
@@ -373,19 +402,26 @@ impl RenderOnce for TextField {
         if let Some(on_drag) = on_drag {
             let value = value.clone();
             let bounds = text_bounds.clone();
+            let wrapped_layout = wrapped_layout.clone();
             field = field.on_mouse_move(move |event, window, cx| {
                 if !event.dragging() {
                     return;
                 }
-                let index = cursor_index(
-                    window,
-                    &value,
-                    masked,
-                    font_size,
-                    multiline,
-                    bounds.get(),
-                    event.position,
-                );
+                let index = {
+                    let layout = wrapped_layout.borrow();
+                    match layout.as_ref() {
+                        Some(layout) => wrapped_cursor_index(layout, &value, event.position),
+                        None => cursor_index(
+                            window,
+                            &value,
+                            masked,
+                            font_size,
+                            multiline,
+                            bounds.get(),
+                            event.position,
+                        ),
+                    }
+                };
                 on_drag(index, event, window, cx);
             });
         }
@@ -393,23 +429,224 @@ impl RenderOnce for TextField {
         if let Some(on_context) = on_context {
             let value = value.clone();
             let bounds = text_bounds;
+            let wrapped_layout = wrapped_layout.clone();
             field = field.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                let index = cursor_index(
-                    window,
-                    &value,
-                    masked,
-                    font_size,
-                    multiline,
-                    bounds.get(),
-                    event.position,
-                );
+                let index = {
+                    let layout = wrapped_layout.borrow();
+                    match layout.as_ref() {
+                        Some(layout) => wrapped_cursor_index(layout, &value, event.position),
+                        None => cursor_index(
+                            window,
+                            &value,
+                            masked,
+                            font_size,
+                            multiline,
+                            bounds.get(),
+                            event.position,
+                        ),
+                    }
+                };
                 on_context(index, event, window, cx);
             });
         }
 
         field
     }
+}
+
+/// Multi-line body rendered through the text system: soft wraps and hard line
+/// breaks come from the same layout that the caret, selection and pointer
+/// hit-testing use.
+struct WrappedTextField {
+    text: StyledText,
+    value: SharedString,
+    cursor: TextCursor,
+    focused: bool,
+    selection_color: Rgba,
+    caret_color: Rgba,
+    /// Kept in sync during prepaint so the field's pointer handlers can map a
+    /// click to a character with the exact layout that was painted.
+    layout_out: Rc<RefCell<Option<TextLayout>>>,
+}
+
+impl Element for WrappedTextField {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.text.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.text
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+        *self.layout_out.borrow_mut() = Some(self.text.layout().clone());
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let layout = self.text.layout().clone();
+        paint_selection(
+            &layout,
+            &self.value,
+            self.cursor.range(),
+            self.selection_color,
+            window,
+        );
+        self.text.paint(
+            id,
+            inspector_id,
+            bounds,
+            request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+        if self.focused {
+            paint_caret(
+                &layout,
+                &self.value,
+                self.cursor.cursor,
+                self.caret_color,
+                window,
+            );
+        }
+    }
+}
+
+impl IntoElement for WrappedTextField {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+/// Paints the selection highlight underneath the glyphs. Selection endpoints
+/// are character indices; a selection that crosses a soft wrap or a hard line
+/// break fills the rest of the row and the start of the following rows.
+fn paint_selection(
+    layout: &TextLayout,
+    value: &str,
+    range: Range<usize>,
+    color: Rgba,
+    window: &mut Window,
+) {
+    if range.start >= range.end {
+        return;
+    }
+    let (Some(start), Some(end)) = (
+        layout.position_for_index(char_to_byte(value, range.start)),
+        layout.position_for_index(char_to_byte(value, range.end)),
+    ) else {
+        return;
+    };
+
+    let bounds = layout.bounds();
+    let line_height = layout.line_height();
+    if (f32::from(end.y) - f32::from(start.y)).abs() < 0.5 {
+        paint_rect(window, start, end.x - start.x, line_height, color);
+        return;
+    }
+    if f32::from(end.y) < f32::from(start.y) {
+        return;
+    }
+
+    paint_rect(window, start, bounds.right() - start.x, line_height, color);
+    let mut y = start.y + line_height;
+    while f32::from(y) + 0.5 < f32::from(end.y) {
+        paint_rect(
+            window,
+            point(bounds.left(), y),
+            bounds.size.width,
+            line_height,
+            color,
+        );
+        y += line_height;
+    }
+    paint_rect(
+        window,
+        point(bounds.left(), end.y),
+        end.x - bounds.left(),
+        line_height,
+        color,
+    );
+}
+
+fn paint_caret(layout: &TextLayout, value: &str, cursor: usize, color: Rgba, window: &mut Window) {
+    let Some(position) = layout.position_for_index(char_to_byte(value, cursor)) else {
+        return;
+    };
+    paint_rect(window, position, px(1.0), layout.line_height(), color);
+}
+
+fn paint_rect(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    width: Pixels,
+    height: Pixels,
+    color: Rgba,
+) {
+    if width <= px(0.0) || height <= px(0.0) {
+        return;
+    }
+    window.paint_quad(fill(Bounds::new(origin, size(width, height)), color));
+}
+
+/// Maps a wrapped-layout byte index back to the character index the owning
+/// view stores in its [`TextCursor`].
+fn wrapped_cursor_index(layout: &TextLayout, value: &str, position: Point<Pixels>) -> usize {
+    let byte = match layout.index_for_position(position) {
+        Ok(byte) | Err(byte) => byte,
+    };
+    byte_to_char(value, byte)
+}
+
+fn char_to_byte(value: &str, index: usize) -> usize {
+    value
+        .char_indices()
+        .nth(index)
+        .map(|(byte, _)| byte)
+        .unwrap_or(value.len())
+}
+
+fn byte_to_char(value: &str, byte: usize) -> usize {
+    let mut byte = byte.min(value.len());
+    while byte > 0 && !value.is_char_boundary(byte) {
+        byte -= 1;
+    }
+    value[..byte].chars().count()
 }
 
 /// The value sliced into `(start, end)` character ranges, excluding the `\n`
