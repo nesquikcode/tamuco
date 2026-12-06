@@ -731,6 +731,43 @@ mask. `q` is the area after masks, so `qx - q` is exactly the area the scissor
 removes from rasterization; when it is small, the remaining cost is real
 shading rather than clipped-away geometry.
 
+### 7.6 Round four: chat media, typography and input wrapping
+
+The budget in §6 assumes the chat list paints text and rounded pills only; a
+message with a photo broke it. `media_tile` drew the *downloaded original* with
+`img(path)`, so a multi-megapixel JPEG became a full-resolution texture that was
+sampled again for every `ObjectFit::Cover` paint. Two photos in view roughly
+halved the frame rate on the reference phone, which is the shape of a large
+texture upload plus an oversized sample per frame, not of extra geometry (the
+tile itself is one quad).
+
+- `thumbnail::chat_image` now keeps a process-global cache of downscaled images
+  (`chat:<sha256>`, longest side 512 px, 64 entries, FIFO eviction). The decode
+  runs on a detached worker thread; the UI thread only does a hash lookup and
+  two short locks. Until the worker finishes, the message keeps drawing the small
+  JPEG preview embedded in the message, so no frame waits on it. Failures are
+  remembered, so a corrupt file is not re-decoded every 500 ms poll.
+- Media tiles are sized by `media_dimensions(width, height, max_width)`, which
+  scales uniformly and preserves the source aspect ratio exactly. The previous
+  independent `clamp(120..320)` / `clamp(80..320)` could distort it. On a phone
+  the tile plus the message-list padding stays under 75% of the chat pane; the
+  320 px cap remains for wide desktop panes.
+- Bubble padding moved from the bubble to its children: text keeps
+  `spacing - 2` horizontally and `small_spacing - 2` vertically, each attachment
+  sits in a 2 px inset, so the visible gap to the border shrank by 2 px without
+  changing the outer bubble geometry.
+- The Android message font is `font_size * 0.85` (floored at 14 px) and the
+  bubble width ratio gets a `0.8` floor on phones. Existing installs keep
+  `ui_scale = 1.35` in their config, so lowering `DEFAULT_UI_SCALE` would never
+  reach them; the multiplier is applied at render time instead.
+
+The multi-line message field is now measured by the text system
+(`StyledText` / `WrappedLineLayout`): previously it split the value on `\n` only,
+so a long message was measured as a single row, the caret sat at the wrong x,
+and a click mapped to the wrong character. Rendering, the caret, the selection
+and pointer hit-testing now read the same wrapped layout. Shift+Enter still
+inserts a hard break (`handle_edit_key`) and plain Enter still sends.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -848,6 +885,10 @@ shading rather than clipped-away geometry.
   without patching wgpu.
 - Keep the current font fallback strategy: the tofu problem is solved by not
   relying on system glyphs for UI icons.
+- **Done:** chat photos and videos draw a cached 512 px thumbnail instead of
+  the original file (§7.6); the embedded preview covers the decode window.
+- **Done:** the multi-line message field wraps through the text system, so soft
+  wraps, hard breaks, the caret and selection share one layout (§7.6).
 
 ---
 
