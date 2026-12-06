@@ -135,3 +135,22 @@ device:
 The steady-state limit is therefore GPU work per frame; the lost vsync wake is a
 second, smaller defect. `probe_scene` exists to attribute those 34 ms without a
 rebuild per hypothesis.
+
+## `GPUI_SKIP`: leave a primitive kind out of the frame
+
+`GPUI_SKIP=quads,shadows,paths,sprites` (any subset) drops those batches from
+the main pass. With `probe_scene`/`probe_gpu` it turns "the frame costs 35 ms"
+into "the frame costs 35 ms because of shadows" from one launch per kind instead
+of a rebuild per hypothesis. The creation log prints `skip=…`, and
+`probe_scene` still describes the composed scene rather than the drawn subset.
+Skipped kinds are simply missing from the picture; this is diagnostic only.
+
+A release APK cannot be given an environment variable, so on Android the same
+comma-separated list is read from a file at launch:
+
+```
+adb push skip.txt /sdcard/Android/data/dev.tamuco.client/files/gpui_skip
+```
+
+`/data/local/tmp/tamuco_skip` is tried as a second location. Delete the file to
+get the normal renderer back.

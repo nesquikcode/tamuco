@@ -1882,21 +1882,31 @@ impl WgpuRendererCore {
 
             for batch in scene.batches() {
                 match batch {
-                    PrimitiveBatch::Quads(range) => self.draw_instances(
-                        &instance_bindings.quads,
-                        &self.resources().pipelines.quads,
-                        instance_range(range),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::Shadows(range) => self.draw_instances(
-                        &instance_bindings.shadows,
-                        &self.resources().pipelines.shadows,
-                        instance_range(range),
-                        &mut pass,
-                    ),
+                    PrimitiveBatch::Quads(range) => {
+                        if self.rendering_params.skip.quads {
+                            continue;
+                        }
+                        self.draw_instances(
+                            &instance_bindings.quads,
+                            &self.resources().pipelines.quads,
+                            instance_range(range),
+                            &mut pass,
+                        )
+                    }
+                    PrimitiveBatch::Shadows(range) => {
+                        if self.rendering_params.skip.shadows {
+                            continue;
+                        }
+                        self.draw_instances(
+                            &instance_bindings.shadows,
+                            &self.resources().pipelines.shadows,
+                            instance_range(range),
+                            &mut pass,
+                        )
+                    }
                     PrimitiveBatch::Paths(range) => {
                         let paths = &scene.paths[range];
-                        if paths.is_empty() {
+                        if paths.is_empty() || self.rendering_params.skip.paths {
                             continue;
                         }
 
@@ -1947,6 +1957,9 @@ impl WgpuRendererCore {
                         &mut pass,
                     ),
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                        if self.rendering_params.skip.sprites {
+                            continue;
+                        }
                         self.draw_sprites(
                             &instance_bindings.monochrome_sprites,
                             texture_id,
@@ -1956,6 +1969,9 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                        if self.rendering_params.skip.sprites {
+                            continue;
+                        }
                         let resources = self.resources();
                         self.draw_sprites(
                             &instance_bindings.subpixel_sprites,
@@ -1970,6 +1986,9 @@ impl WgpuRendererCore {
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                        if self.rendering_params.skip.sprites {
+                            continue;
+                        }
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
                             texture_id,
@@ -2991,6 +3010,82 @@ struct RenderingParameters {
     gamma_ratios: [f32; 4],
     grayscale_enhanced_contrast: f32,
     subpixel_enhanced_contrast: f32,
+    /// Diagnostic `GPUI_SKIP` switches, see `SkipKinds`.
+    skip: SkipKinds,
+}
+
+/// Android has no way to hand an environment variable to a release APK, so the
+/// same list can be dropped into a file with `adb push` and read on the next
+/// launch.
+#[cfg(target_os = "android")]
+fn android_skip_file() -> Option<String> {
+    const PATHS: [&str; 2] = [
+        "/sdcard/Android/data/dev.tamuco.client/files/gpui_skip",
+        "/data/local/tmp/tamuco_skip",
+    ];
+    PATHS
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+}
+
+/// Primitive kinds that `GPUI_SKIP` can leave out of the main pass.
+///
+/// `probe_scene` says how many pixels each kind covers and `probe_gpu` says how
+/// long the frame took; skipping one kind for a launch then turns the pair into
+/// a measurement instead of an estimate, without a rebuild per hypothesis.
+/// Nothing is drawn for a skipped kind, so the screen is incomplete by design.
+#[derive(Default, Clone, Copy)]
+struct SkipKinds {
+    quads: bool,
+    shadows: bool,
+    paths: bool,
+    sprites: bool,
+}
+
+impl SkipKinds {
+    /// Environment on desktop, a file on Android: a release APK cannot be
+    /// given an environment variable, but it can read a file that `adb push`
+    /// drops into its own external files directory before the next launch.
+    fn from_env() -> Self {
+        let requested = std::env::var("GPUI_SKIP").ok();
+        let requested = requested.or_else(android_skip_file);
+        Self::parse(requested.as_deref().unwrap_or_default())
+    }
+
+    fn parse(requested: &str) -> Self {
+        let mut skip = Self::default();
+        for kind in requested.split(',') {
+            match kind.trim() {
+                "quads" => skip.quads = true,
+                "shadows" => skip.shadows = true,
+                "paths" => skip.paths = true,
+                "sprites" => skip.sprites = true,
+                _ => {}
+            }
+        }
+        skip
+    }
+
+    fn describe(self) -> String {
+        let mut names = Vec::new();
+        if self.quads {
+            names.push("quads");
+        }
+        if self.shadows {
+            names.push("shadows");
+        }
+        if self.paths {
+            names.push("paths");
+        }
+        if self.sprites {
+            names.push("sprites");
+        }
+        if names.is_empty() {
+            "none".to_owned()
+        } else {
+            names.join("+")
+        }
+    }
 }
 
 impl RenderingParameters {
@@ -3041,12 +3136,14 @@ impl RenderingParameters {
         };
 
         let adapter_info = adapter.get_info();
+        let skip = SkipKinds::from_env();
         log::info!(
-            "gpui-wgpu: {} ({:?}), path_sample_count={}, direct_paths={}",
+            "gpui-wgpu: {} ({:?}), path_sample_count={}, direct_paths={}, skip={}",
             adapter_info.name,
             adapter_info.backend,
             path_sample_count,
             direct_paths,
+            skip.describe(),
         );
 
         let gamma = env::var("ZED_FONTS_GAMMA")
@@ -3074,6 +3171,7 @@ impl RenderingParameters {
             gamma_ratios,
             grayscale_enhanced_contrast,
             subpixel_enhanced_contrast,
+            skip,
         }
     }
 }

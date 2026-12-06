@@ -473,6 +473,22 @@ present, buffer ready. `ready -> actual` is the real end-to-end latency and
 `desired - ready` is how early the client finished, so one command already
 shows whether the frames are late *and* how deep the queue is.
 
+### Attributing the GPU cost (`GPUI_SKIP`)
+
+`probe_scene` names what is in the frame; `GPUI_SKIP` removes one kind so the
+next `probe_gpu` difference is that kind's cost. On a release APK the list
+comes from a file, because the app cannot be given an environment variable:
+
+```
+adb shell "echo shadows > /sdcard/Android/data/dev.tamuco.client/files/gpui_skip"
+# relaunch the app, animate the drawer, read logcat for probe_gpu
+adb shell rm /sdcard/Android/data/dev.tamuco.client/files/gpui_skip   # back to normal
+```
+
+Kinds: `quads` (every fill, including full-window scrims), `shadows`, `paths`,
+`sprites` (text and icons). The creation line reports `skip=…`, so a log whose
+numbers look too good can be traced back to the skip list that produced it.
+
 ### Perfetto timeline
 
 `docs/perfetto-android.cfg` records 20 s of `sched`, CPU/GPU clocks, dma-fence
