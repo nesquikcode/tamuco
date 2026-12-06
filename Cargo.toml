@@ -76,3 +76,9 @@ server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]
 # `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` for the exact diff.
 [patch.crates-io]
 gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+
+# Vendored copy of the gpui-mobile git dependency with the Tamuco frame pacing
+# fixes (vsync-gated frames, bounded backstop, loud wake failures). See
+# `vendor/gpui-mobile/TAMUCO_PATCHES.md` for the exact diff.
+[patch."https://github.com/itsbalamurali/gpui-mobile"]
+gpui-mobile = { path = "vendor/gpui-mobile" }

@@ -1,0 +1,91 @@
+# Tamuco patches to `gpui-mobile`
+
+This directory is a vendored copy of the `gpui-mobile` git dependency
+(`https://github.com/itsbalamurali/gpui-mobile`, branch `main`, checkout
+`5f6afdb`, package version `0.1.0`), wired in through
+
+```toml
+[patch."https://github.com/itsbalamurali/gpui-mobile"]
+gpui-mobile = { path = "vendor/gpui-mobile" }
+```
+
+in the workspace `Cargo.toml`. The dependency line itself is unchanged, so the
+patch applies to the same git source on desktop and Android.
+
+Upstream is unchanged except for the frame pacing work below. Everything else
+still tracks the git branch, so re-applying these edits when the crate is
+updated is a small, well-contained diff.
+
+## Why: animations ran at 28 fps on a 60 Hz phone
+
+Measured on a realme 8i (60 Hz, Mali-G57 MC2, Vulkan, FIFO, 1080x2292). Every
+animation settled at ~28 fps; a two-second frame summary read
+`interval=35 ms`, `acquire=20 ms`, `render=1.1 ms`, `present=1.1 ms`,
+`other=13 ms`. `probe_gpu`, measured after draining the queue, showed the GPU
+needs only 14 ms for that frame, so the window was not GPU-bound. Two platform
+bugs combined to make the swapchain, not the display, set the cadence:
+
+1. `frame_pacer.rs` (`schedule`): once `now - last_frame_at >= interval` the
+   pacer marked the frame due immediately and posted no `AChoreographer`
+   callback. At a 35 ms interval that branch is taken every frame, so the
+   pacer never waits for a vsync; the loop then called
+   `get_current_texture()` ~7 ms after a vsync, blocking ~20 ms for the next
+   one (the `acquire=20 ms` above).
+2. `android/frame_source.rs` (`poll_timeout`): while a callback was posted and
+   nothing else was due, the pacer returned `None`, so the loop slept up to
+   `IDLE_POLL_CAP` = 1 s. Every lost wake cost a full-second gap (visible as
+   the `max_interval` outliers).
+
+## Changes
+
+### `src/frame_pacer.rs`
+
+- `schedule` (:95-114): the `interval_elapsed` branch no longer serves the
+  frame at once. Every demand after the first frame posts a vsync callback and
+  the frame is served by `on_vsync`, even when the previous frame overran the
+  interval. Only the very first frame after an idle period (`last_frame_at` is
+  `None`) is still due immediately: there is no pending callback and waiting
+  would only delay the window appearing. This is the actual Tamuco fix: the
+  swapchain cadence now follows the display instead of the GPU, and the frame
+  reaches `get_current_texture` at the vsync that releases the buffer rather
+  than ~7 ms after it. `take_frame` / `on_vsync` semantics are unchanged.
+- `posted_at` field + `on_vsync` / `resume` / `schedule` bookkeeping: records
+  when the callback was posted for the watchdog.
+- `poll_timeout` (:167-177): while a callback is posted it returns
+  `Some(2 * interval)` instead of `None` (see `frame_source.rs` below).
+- `repost_lost_callback` (:183-197): new watchdog. A posted callback that has
+  not fired within two display intervals is presumed dropped: `posted` is
+  cleared and a fresh callback is posted. Returns `true` when it re-posted so
+  the loop can log once.
+- Module docs (:14-24) describe the new policy instead of the old
+  "overrunning frames are served at once" rationale.
+- Tests: `a_frame_that_overran_the_interval_is_served_at_once` is renamed to
+  `a_frame_that_overran_the_interval_waits_for_the_next_vsync` and now asserts
+  the callback is posted and the frame waits for `on_vsync`. This is a direct
+  consequence of the policy change: at the measured 35 ms cadence the old
+  assertion was exactly the bug (no callback, no vsync wait), so it cannot
+  stay. `demand_posts_one_callback_until_it_fires` now expects
+  `Some(INTERVAL * 2)` from `poll_timeout` instead of `None`, per the new
+  1 s -> 34 ms backstop. Added `a_lost_callback_is_reposted_after_two_intervals`
+  for the watchdog.
+
+### `src/android/frame_source.rs`
+
+- `REFRESH_INTERVAL` doc (:57-61): describes the watchdog/backstop roles
+  instead of the removed "stop waiting for vsyncs" behaviour.
+- `install` (:91-101): `error!` when `ALooper_forThread()` is null. Before,
+  `wake_looper` silently no-opped and frames only started on unrelated events.
+- `wake_looper` (:186-201): a null looper logs one `warn!` (guarded by a
+  static `AtomicBool`), not one per frame.
+- `poll_timeout` (:249-278): the watchdog is checked before sleeping, so a
+  callback that survives two intervals is re-posted and logged once at `warn`.
+  With the pacer change above the loop now sleeps at most ~34 ms instead of
+  1 s while a frame is posted.
+- `poll_timeout` doc (:243-248) updated to match.
+
+## What is not verifiable here
+
+No device, emulator, adb or GUI is used. The numbers above come from the
+existing on-device telemetry; the patch's effect (28 fps -> 60 fps and the
+`acquire` wait disappearing) still has to be measured on the realme 8i. Unit
+tests cover the pacer state machine only.
