@@ -262,18 +262,45 @@ struct SceneSummary {
     mono_sprites: (u32, f64),
     subpixel_sprites: (u32, f64),
     polychrome_sprites: (u32, f64),
+    /// The biggest quads by *visible* area, so the pixels in `quads.1` have
+    /// names instead of being a sum.
+    largest_quads: Vec<QuadSummary>,
+}
+
+/// One of the largest quads of the probed frame.
+struct QuadSummary {
+    width: f32,
+    height: f32,
+    x: f32,
+    y: f32,
+    /// Solid alpha, or -1 for a gradient.
+    alpha: f32,
 }
 
 impl SceneSummary {
     fn of(scene: &Scene) -> Self {
-        fn covered(bounds: &Bounds<ScaledPixels>) -> f64 {
-            (bounds.size.width.0 as f64).max(0.0) * (bounds.size.height.0 as f64).max(0.0)
+        fn visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> f64 {
+            let clipped = bounds.intersect(mask);
+            (clipped.size.width.0 as f64).max(0.0) * (clipped.size.height.0 as f64).max(0.0)
         }
 
         let mut summary = Self::default();
         for quad in &scene.quads {
-            summary.quads = (summary.quads.0 + 1, summary.quads.1 + covered(&quad.bounds));
+            let area = visible(&quad.bounds, &quad.content_mask.bounds);
+            summary.quads = (summary.quads.0 + 1, summary.quads.1 + area);
+            summary.largest_quads.push(QuadSummary {
+                width: quad.bounds.size.width.0,
+                height: quad.bounds.size.height.0,
+                x: quad.bounds.origin.x.0,
+                y: quad.bounds.origin.y.0,
+                alpha: quad.background.as_solid().map_or(-1.0, |solid| solid.a),
+            });
         }
+        summary
+            .largest_quads
+            .sort_by(|a, b| (b.width * b.height).total_cmp(&(a.width * a.height)));
+        summary.largest_quads.truncate(6);
+
         for shadow in &scene.shadows {
             // The shadow shader grows the quad by `3 * blur_radius` per side.
             let margin = 3.0 * shadow.blur_radius.0 as f64;
@@ -284,26 +311,26 @@ impl SceneSummary {
         for path in &scene.paths {
             summary.paths = (
                 summary.paths.0 + 1,
-                summary.paths.1 + covered(&path.bounds),
+                summary.paths.1 + visible(&path.bounds, &path.content_mask.bounds),
                 summary.paths.2 + path.vertices.len() as u32,
             );
         }
         for sprite in &scene.monochrome_sprites {
             summary.mono_sprites = (
                 summary.mono_sprites.0 + 1,
-                summary.mono_sprites.1 + covered(&sprite.bounds),
+                summary.mono_sprites.1 + visible(&sprite.bounds, &sprite.content_mask.bounds),
             );
         }
         for sprite in &scene.subpixel_sprites {
             summary.subpixel_sprites = (
                 summary.subpixel_sprites.0 + 1,
-                summary.subpixel_sprites.1 + covered(&sprite.bounds),
+                summary.subpixel_sprites.1 + visible(&sprite.bounds, &sprite.content_mask.bounds),
             );
         }
         for sprite in &scene.polychrome_sprites {
             summary.polychrome_sprites = (
                 summary.polychrome_sprites.0 + 1,
-                summary.polychrome_sprites.1 + covered(&sprite.bounds),
+                summary.polychrome_sprites.1 + visible(&sprite.bounds, &sprite.content_mask.bounds),
             );
         }
         summary
@@ -368,6 +395,12 @@ struct FrameStats {
     probe_present: Option<Duration>,
     /// Composition of the same probed frame, so `probe_gpu` has a cause.
     probe_scene: Option<SceneSummary>,
+    /// Frames of this window whose `acquire` exceeded 8 ms, and whose
+    /// `present` exceeded 2 ms. A mean of 20 ms can come from every frame
+    /// waiting or from one frame waiting a very long time; these counters
+    /// tell the two apart.
+    slow_acquire: u32,
+    slow_present: u32,
 }
 
 impl FrameStats {
@@ -432,12 +465,14 @@ impl FrameStats {
         // session does not flood its log while an animation runs.
         if cfg!(target_os = "android") || std::env::var_os("GPUI_FRAME_STATS").is_some() {
             log::info!(
-                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms other={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_drain={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms probe_scene={}",
+                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms acquire>8ms={} render={:.2}ms present={:.2}ms present>2ms={} other={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_drain={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms probe_scene={}",
                 self.frames,
                 self.frames as f64 / elapsed.as_secs_f64(),
                 per_frame_ms(self.acquire),
+                self.slow_acquire,
                 per_frame_ms(self.render),
                 per_frame_ms(self.present),
+                self.slow_present,
                 per_frame_ms(self.other),
                 per_frame_ms(self.interval),
                 self.max_interval.as_secs_f64() * 1000.0,
@@ -446,6 +481,22 @@ impl FrameStats {
                 probe_present,
                 probe_scene,
             );
+            if let Some(summary) = &self.probe_scene {
+                for quad in &summary.largest_quads {
+                    log::info!(
+                        "gpui-wgpu probe quad {:.0}x{:.0}@{:.0},{:.0} alpha={}",
+                        quad.width,
+                        quad.height,
+                        quad.x,
+                        quad.y,
+                        if quad.alpha < 0.0 {
+                            "gradient".to_owned()
+                        } else {
+                            format!("{:.2}", quad.alpha)
+                        },
+                    );
+                }
+            }
         }
 
         *self = FrameStats {
@@ -1483,6 +1534,9 @@ impl WgpuRenderer {
         };
 
         let acquire = acquire_started.elapsed();
+        if acquire > Duration::from_millis(8) {
+            self.frame_stats.slow_acquire += 1;
+        }
 
         // Once per summary window, measure the GPU on an empty queue: drain
         // the frames still in flight first, so the probe below times one
@@ -1550,6 +1604,9 @@ impl WgpuRenderer {
         let present_started = Instant::now();
         core.resources.queue.present(frame);
         let present = present_started.elapsed();
+        if present > Duration::from_millis(2) {
+            self.frame_stats.slow_present += 1;
+        }
 
         if probing {
             self.frame_stats.probe_drain = probe_drain;
@@ -3014,6 +3071,31 @@ struct RenderingParameters {
     skip: SkipKinds,
 }
 
+/// Reads an Android system property without a `libc` dependency. `adb shell
+/// setprop debug.tamuco.skip quads` sets it on a production device.
+#[cfg(target_os = "android")]
+fn android_property(name: &str) -> Option<String> {
+    use std::ffi::{CStr, CString};
+    use std::os::raw::{c_char, c_int};
+
+    unsafe extern "C" {
+        fn __system_property_get(name: *const c_char, value: *mut c_char) -> c_int;
+    }
+
+    let name = CString::new(name).ok()?;
+    // `PROP_VALUE_MAX`, the buffer `__system_property_get` documents.
+    let mut value = [0 as c_char; 92];
+    let len = unsafe { __system_property_get(name.as_ptr(), value.as_mut_ptr()) };
+    if len <= 0 {
+        return None;
+    }
+    Some(
+        unsafe { CStr::from_ptr(value.as_ptr()) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
 /// Android has no way to hand an environment variable to a release APK, so the
 /// same list can be dropped into a file with `adb push` and read on the next
 /// launch.
@@ -3043,13 +3125,24 @@ struct SkipKinds {
 }
 
 impl SkipKinds {
-    /// Environment on desktop, a file on Android: a release APK cannot be
-    /// given an environment variable, but it can read a file that `adb push`
-    /// drops into its own external files directory before the next launch.
-    fn from_env() -> Self {
-        let requested = std::env::var("GPUI_SKIP").ok();
-        let requested = requested.or_else(android_skip_file);
-        Self::parse(requested.as_deref().unwrap_or_default())
+    /// Environment on desktop, a system property or a file on Android: a
+    /// release APK cannot be given an environment variable, but `adb shell
+    /// setprop debug.tamuco.skip quads` works without root and a file that
+    /// `adb push` drops into the app's own external files directory survives
+    /// a restart too.
+    fn from_env() -> (Self, &'static str) {
+        if let Ok(requested) = std::env::var("GPUI_SKIP") {
+            return (Self::parse(&requested), "environment");
+        }
+        #[cfg(target_os = "android")]
+        if let Some(requested) = android_property("debug.tamuco.skip") {
+            return (Self::parse(&requested), "system property");
+        }
+        #[cfg(target_os = "android")]
+        if let Some(requested) = android_skip_file() {
+            return (Self::parse(&requested), "file");
+        }
+        (Self::default(), "none")
     }
 
     fn parse(requested: &str) -> Self {
@@ -3136,14 +3229,15 @@ impl RenderingParameters {
         };
 
         let adapter_info = adapter.get_info();
-        let skip = SkipKinds::from_env();
+        let (skip, skip_source) = SkipKinds::from_env();
         log::info!(
-            "gpui-wgpu: {} ({:?}), path_sample_count={}, direct_paths={}, skip={}",
+            "gpui-wgpu: {} ({:?}), path_sample_count={}, direct_paths={}, skip={} ({})",
             adapter_info.name,
             adapter_info.backend,
             path_sample_count,
             direct_paths,
             skip.describe(),
+            skip_source,
         );
 
         let gamma = env::var("ZED_FONTS_GAMMA")

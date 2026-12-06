@@ -55,11 +55,14 @@ rasterizing them onto a transparent intermediate and compositing that once.
 - the wall-clock gap between consecutive draws (`interval`, with the max).
 
 Every two seconds (always on Android, or with `GPUI_FRAME_STATS=1` elsewhere)
-it logs one `gpui-wgpu frames=… fps=… acquire=…ms render=…ms present=…ms
-other=…ms interval=…ms max_interval=…ms probe_drain=…ms probe_gpu=…ms
-probe_present=…ms probe_scene=…` line. The renderer creation log also includes the
-surface size, format, present mode and alpha mode. This distinguishes a CPU-bound
-frame, a vsync wait and a throttled swapchain without a profiler.
+it logs one `gpui-wgpu frames=… fps=… acquire=…ms acquire>8ms=… render=…ms
+present=…ms present>2ms=… other=…ms interval=…ms max_interval=…ms
+probe_drain=…ms probe_gpu=…ms probe_present=…ms probe_scene=…` line. The renderer
+creation log also includes the surface size, format, present mode and alpha mode.
+This distinguishes a CPU-bound frame, a vsync wait and a throttled swapchain
+without a profiler. `acquire>8ms` / `present>2ms` count the frames of the window
+that waited that long, because a mean of 20 ms can mean every frame waited or one
+frame waited a second, and those have different causes.
 
 `present`/`acquire` can block for two very different reasons: the GPU has not
 finished the queued frames, or the compositor has no free buffer. To tell them
@@ -74,11 +77,16 @@ window did not get a probe sample.
 `probe_scene` describes the same probed frame as `kind<count>/<M>M` pairs
 (`q` quads, `s` shadows grown by `3 × blur_radius`, `p` paths plus their vertex
 count, `m`/`u`/`c` monochrome/subpixel/polychrome sprites), where `M` is million
-device pixels and a 1080x2292 screen is 2.5M. Without it a slow `probe_gpu` can
-only be attributed by rebuilding with one feature removed; with it, a
-full-window scrim, a blurred shadow and an icon pass are distinguishable in one
-log line. Example: `probe_gpu=34.9ms probe_scene=q61/12.4M,s3/9.6M,p8/0.4M/392v,m214/0.6M,u0/0.0M,c0/0.0M`
-means the frame touched about nine full screens of quads alone.
+device pixels and a 1080x2292 screen is 2.5M. Areas are what the GPU actually
+rasters: quad and sprite bounds are clipped to their `content_mask` first, so a
+scrolled-out row adds nothing. Behind the summary the renderer also logs the six
+largest quads of the probed frame as `probe quad <w>x<h>@<x>,<y> alpha=…`, which
+names the layers that make up the pixels instead of leaving a sum.
+
+Measured on a realme 8i: an almost empty chat list reports `q9/5.0M` and costs
+`probe_gpu=13.9ms`; the theme editor reports `q100-204/20-25M` and costs
+34-38 ms. Shadows and text are not involved at either size (`s0/0.0M`,
+`m≈400/0.3M`), and 20-25M is eight to ten full screens of quads.
 
 ## Android present mode and frame pacing
 
@@ -136,21 +144,55 @@ The steady-state limit is therefore GPU work per frame; the lost vsync wake is a
 second, smaller defect. `probe_scene` exists to attribute those 34 ms without a
 rebuild per hypothesis.
 
+## Second measurement: the ceiling is not only the GPU
+
+`probe_scene` on a release build then answered what the first trace could not,
+and the answer is not "the GPU is always saturated":
+
+| scene | quads | `probe_gpu` | fps |
+| --- | --- | --- | --- |
+| almost empty chat list | 9 / 5.0M px | 13.9-15.3 ms | ~28 |
+| theme editor (19 colour rows) | 100-204 / 20-25M px | 34-38 ms | ~28 |
+
+`interval` is ~35 ms in both cases with `acquire≈20 ms`, `render=1.1 ms`,
+`present=1.1 ms`, `other≈13 ms`. On the empty screen the GPU finishes a frame in
+14 ms — inside one 60 Hz interval — and the loop still shows 28 fps. So there are
+two independent ceilings:
+
+1. a pipeline ceiling at ~35 ms that exists with almost nothing on screen, and
+2. a GPU ceiling that lands on the same ~35 ms once a frame covers eight to ten
+   screens of quads (20-25M px at 1.3 ms per million).
+
+Removing only the overdraw would not raise the frame rate on an empty screen;
+fixing only the pipeline would leave the theme editor slow. Both have to go, and
+`acquire>8ms` in the summary now separates "every frame waits" from "one frame
+waited a second".
+
 ## `GPUI_SKIP`: leave a primitive kind out of the frame
 
 `GPUI_SKIP=quads,shadows,paths,sprites` (any subset) drops those batches from
 the main pass. With `probe_scene`/`probe_gpu` it turns "the frame costs 35 ms"
 into "the frame costs 35 ms because of shadows" from one launch per kind instead
-of a rebuild per hypothesis. The creation log prints `skip=…`, and
+of a rebuild per hypothesis. The creation log prints `skip=…` and where the list
+came from (`environment`, `system property`, `file` or `none`), so a log whose
+numbers look too good can be traced to the switch that produced it.
 `probe_scene` still describes the composed scene rather than the drawn subset.
 Skipped kinds are simply missing from the picture; this is diagnostic only.
 
-A release APK cannot be given an environment variable, so on Android the same
-comma-separated list is read from a file at launch:
+A release APK cannot be given an environment variable, so on Android the list is
+read from a system property first:
+
+```
+adb shell setprop debug.tamuco.skip quads
+```
+
+and from a file if the property is unset (an earlier build only supported the
+file, so both paths are kept):
 
 ```
 adb push skip.txt /sdcard/Android/data/dev.tamuco.client/files/gpui_skip
 ```
 
-`/data/local/tmp/tamuco_skip` is tried as a second location. Delete the file to
-get the normal renderer back.
+`/data/local/tmp/tamuco_skip` is tried as a second location. Both are read once
+at renderer creation, so the app must be restarted after changing them; clearing
+the property or deleting the file restores the normal renderer.
