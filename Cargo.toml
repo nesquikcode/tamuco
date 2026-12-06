@@ -44,7 +44,7 @@ rand = { version = "0.10.4", optional = true }
 smol = { version = "2.0.2", optional = true }
 strum = { version = "0.28.0", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
-snow = { version = "0.10.0", features = []}
+snow = { version = "0.10.2", features = []}
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 serde_bytes = "0.11.19"
 postcard = "1.2.0"
