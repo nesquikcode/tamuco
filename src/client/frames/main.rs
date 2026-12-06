@@ -3400,9 +3400,20 @@ impl Render for MainView {
             .and_then(|server| server.client_uuid);
         // Keep text and attachments inside the configured share of the chat
         // pane. The message list adds horizontal padding, so remove it here.
-        let message_max_width = ((layout.chat_width() - theme.metrics.spacing * 2.0)
-            * config.layout.message_width_ratio)
-            .max(120.0);
+        // Mobile bubbles get a wider floor: with the Android UI scale applied
+        // the default ratio leaves only a couple of words per line.
+        let message_ratio = if mobile {
+            config.layout.message_width_ratio.max(0.8)
+        } else {
+            config.layout.message_width_ratio
+        };
+        let message_max_width =
+            ((layout.chat_width() - theme.metrics.spacing * 2.0) * message_ratio).max(120.0);
+        // Photos and videos must stay inside 75% of the pane, including the
+        // 2 px inset the tile has on each side of the bubble and the message
+        // list's horizontal padding.
+        let media_max_width =
+            (layout.chat_width() * 0.75 - theme.metrics.spacing * 2.0 - 4.0).max(96.0);
 
         self.sync_chat_list(server_index, &chats);
         let view = cx.weak_entity();
@@ -3425,6 +3436,7 @@ impl Render for MainView {
                     server_index,
                     own_uuid,
                     message_max_width,
+                    media_max_width,
                     self.message_error.as_deref(),
                     &net,
                     mobile,

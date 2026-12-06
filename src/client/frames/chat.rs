@@ -224,12 +224,20 @@ pub fn render(
     server_index: Option<usize>,
     own_uuid: Option<Uuid>,
     max_message_width: f32,
+    media_max_width: f32,
     error: Option<&str>,
     net: &Arc<NetState>,
     mobile: bool,
     cx: &mut Context<MainView>,
 ) -> Div {
     let can_send = !draft.trim().is_empty() || !attachments.is_empty();
+    // Android renders the default font size too large for chat bubbles, so the
+    // message text is scaled down a little (but never below a readable floor).
+    let message_font_size = if mobile {
+        (theme.metrics.font_size * 0.85).max(14.0)
+    } else {
+        theme.metrics.font_size
+    };
 
     div()
         .flex()
@@ -249,6 +257,8 @@ pub fn render(
             server_index,
             own_uuid,
             max_message_width,
+            media_max_width,
+            message_font_size,
             audio_state,
             slider_bounds,
             net,
@@ -385,6 +395,8 @@ fn message_list(
     server_index: Option<usize>,
     own_uuid: Option<Uuid>,
     max_message_width: f32,
+    media_max_width: f32,
+    message_font_size: f32,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &Arc<NetState>,
@@ -453,6 +465,8 @@ fn message_list(
                 server_index,
                 own_uuid,
                 max_message_width,
+                media_max_width,
+                message_font_size,
                 audio_state.as_ref(),
                 &slider_bounds,
                 net.as_ref(),
@@ -476,6 +490,8 @@ fn message_list(
                     message,
                     server_index,
                     max_message_width,
+                    media_max_width,
+                    message_font_size,
                     audio_state.as_ref(),
                     &slider_bounds,
                     net.as_ref(),
@@ -513,6 +529,8 @@ fn pending_row(
     message: &PendingMessage,
     server_index: Option<usize>,
     max_message_width: f32,
+    media_max_width: f32,
+    message_font_size: f32,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
@@ -523,44 +541,46 @@ fn pending_row(
         .flex_col()
         .gap(px(2.0))
         .max_w(px(max_message_width))
-        .px(px(theme.metrics.spacing))
-        .py(px(theme.metrics.small_spacing))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.message_own.rgba());
 
     let attachment_width = message
         .attachments
         .iter()
-        .map(attachment_min_width)
+        .map(|attachment| attachment_min_width(attachment, media_max_width))
         .fold(0.0_f32, f32::max);
     if attachment_width > 0.0 {
-        bubble = bubble.min_w(px(attachment_width + theme.metrics.spacing * 2.0));
+        bubble = bubble.min_w(px(attachment_width + 4.0));
     }
 
     let text = message.content.text.trim();
     if !text.is_empty() {
         bubble = bubble.child(
             div()
-                .text_size(px(theme.metrics.font_size))
+                .px(px((theme.metrics.spacing - 2.0).max(4.0)))
+                .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(text.to_string()),
         );
     }
 
     for attachment in message.attachments.iter() {
-        bubble = bubble.child(attachment_view(
+        bubble = bubble.child(div().p(px(2.0)).child(attachment_view(
             theme,
             attachment,
             server_index,
+            media_max_width,
             audio_state,
             slider_bounds,
             net,
             view,
-        ));
+        )));
     }
 
     bubble = bubble.child(
         div()
+            .p(px(2.0))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -718,6 +738,8 @@ fn message_row(
     server_index: Option<usize>,
     own_uuid: Option<Uuid>,
     max_message_width: f32,
+    media_max_width: f32,
+    message_font_size: f32,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
@@ -731,8 +753,6 @@ fn message_row(
         .flex_col()
         .gap(px(2.0))
         .max_w(px(max_message_width))
-        .px(px(theme.metrics.spacing))
-        .py(px(theme.metrics.small_spacing))
         .rounded(px(theme.metrics.corner_radius))
         .bg(if own {
             theme.colors.message_own.rgba()
@@ -740,38 +760,41 @@ fn message_row(
             theme.colors.message_other.rgba()
         });
 
-    // Attachment frames have fixed widths and must not be squeezed by the
-    // normal text width cap. The bubble is at least as wide as its widest
-    // attachment (plus its own padding), even when that exceeds the cap.
+    // Media and file tiles have their own width budget and must not be
+    // squeezed by the normal text width cap. The bubble is at least as wide as
+    // its widest attachment plus the 2 px inset on each side.
     let attachment_width = message
         .attachments
         .iter()
-        .map(attachment_min_width)
+        .map(|attachment| attachment_min_width(attachment, media_max_width))
         .fold(0.0_f32, f32::max);
     if attachment_width > 0.0 {
-        bubble = bubble.min_w(px(attachment_width + theme.metrics.spacing * 2.0));
+        bubble = bubble.min_w(px(attachment_width + 4.0));
     }
 
     let text = message.content.text.trim();
     if !text.is_empty() {
         bubble = bubble.child(
             div()
-                .text_size(px(theme.metrics.font_size))
+                .px(px((theme.metrics.spacing - 2.0).max(4.0)))
+                .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(text.to_string()),
         );
     }
 
     for attachment in message.attachments.iter() {
-        bubble = bubble.child(attachment_view(
+        bubble = bubble.child(div().p(px(2.0)).child(attachment_view(
             theme,
             attachment,
             server_index,
+            media_max_width,
             audio_state,
             slider_bounds,
             net,
             view,
-        ));
+        )));
     }
 
     div()
@@ -790,13 +813,15 @@ fn message_row(
         .child(bubble)
 }
 
-fn attachment_min_width(attachment: &Attachments) -> f32 {
+fn attachment_min_width(attachment: &Attachments, max_media_width: f32) -> f32 {
     match attachment {
         Attachments::Photo { width, height, .. }
         | Attachments::PhotoFile { width, height, .. }
-        | Attachments::Video { width, height, .. } => media_dimensions(*width, *height).0,
-        Attachments::Audio { .. } => AUDIO_TILE_WIDTH,
-        Attachments::File { .. } => FILE_TILE_WIDTH,
+        | Attachments::Video { width, height, .. } => {
+            media_dimensions(*width, *height, max_media_width).0
+        }
+        Attachments::Audio { .. } => AUDIO_TILE_WIDTH.min(max_media_width),
+        Attachments::File { .. } => FILE_TILE_WIDTH.min(max_media_width),
         Attachments::PhotoUrl { .. } => 0.0,
     }
 }
@@ -805,6 +830,7 @@ fn attachment_view(
     theme: &Theme,
     attachment: &Attachments,
     server_index: Option<usize>,
+    max_media_width: f32,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
@@ -835,6 +861,7 @@ fn attachment_view(
                 video: false,
                 duration_ms: 0,
             },
+            max_media_width,
             server_index,
             net,
             view,
@@ -859,6 +886,7 @@ fn attachment_view(
                 video: false,
                 duration_ms: 0,
             },
+            max_media_width,
             server_index,
             net,
             view,
@@ -888,6 +916,7 @@ fn attachment_view(
                 video: true,
                 duration_ms: *duration_ms,
             },
+            max_media_width,
             server_index,
             net,
             view,
@@ -903,6 +932,7 @@ fn attachment_view(
             name,
             *size,
             *duration_ms,
+            max_media_width,
             server_index,
             audio_state,
             slider_bounds,
@@ -913,7 +943,16 @@ fn attachment_view(
             file_sha256,
             name,
             size,
-        } => file_tile(theme, file_sha256, name, *size, server_index, net, view),
+        } => file_tile(
+            theme,
+            file_sha256,
+            name,
+            *size,
+            max_media_width,
+            server_index,
+            net,
+            view,
+        ),
         Attachments::PhotoUrl { .. } => attachment_label_chip(theme, "Фотография"),
     };
 
@@ -974,6 +1013,7 @@ struct MediaTile<'a> {
 fn media_tile(
     theme: &Theme,
     media: MediaTile<'_>,
+    max_media_width: f32,
     server_index: Option<usize>,
     net: &NetState,
     view: &WeakEntity<MainView>,
@@ -982,7 +1022,7 @@ fn media_tile(
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
     let progress = server_index.and_then(|server| net.download_progress(server, media.sha256));
 
-    let (width, height) = media_dimensions(media.width, media.height);
+    let (width, height) = media_dimensions(media.width, media.height, max_media_width);
     let mut tile = div()
         .id(("media-tile", attachment_id(media.sha256)))
         .relative()
@@ -994,9 +1034,16 @@ fn media_tile(
         .cursor_pointer();
 
     let cached_path = server_index.and_then(|_| net.cached_file(media.sha256));
-    if let Some(path) = cached_path {
+    // The downloaded original can be many megapixels wide; sampling it straight
+    // into a texture costs several milliseconds per frame once a message is on
+    // screen. Use the cached 512 px thumbnail instead and keep the embedded
+    // preview until the worker thread has produced it.
+    let chat_image = cached_path
+        .as_deref()
+        .and_then(|path| thumbnail::chat_image(media.sha256, path));
+    if let Some(image) = chat_image {
         tile = tile.child(
-            img(path)
+            img(image)
                 .object_fit(ObjectFit::Cover)
                 .size_full()
                 .rounded(px(theme.metrics.corner_radius)),
@@ -1061,13 +1108,18 @@ fn media_tile(
     .into_any_element()
 }
 
-fn media_dimensions(width: u16, height: u16) -> (f32, f32) {
+/// Scales a photo or video tile to fit `max_width` while preserving its exact
+/// aspect ratio. The longest side is also capped at `MEDIA_THUMBNAIL_SIZE` so a
+/// large photo does not fill the whole desktop pane.
+fn media_dimensions(width: u16, height: u16, max_width: f32) -> (f32, f32) {
     let source_width = f32::from(width.max(1));
     let source_height = f32::from(height.max(1));
-    let scale = (MEDIA_THUMBNAIL_SIZE / source_width).min(MEDIA_THUMBNAIL_SIZE / source_height);
-    let width = (source_width * scale).clamp(120.0, MEDIA_THUMBNAIL_SIZE);
-    let height = (source_height * scale).clamp(80.0, MEDIA_THUMBNAIL_SIZE);
-    (width, height)
+    let max_width = max_width.clamp(64.0, MEDIA_THUMBNAIL_SIZE);
+    let scale = (max_width / source_width).min(MEDIA_THUMBNAIL_SIZE / source_height);
+    (
+        (source_width * scale).max(1.0),
+        (source_height * scale).max(1.0),
+    )
 }
 
 fn video_play_badge(theme: &Theme) -> Div {
@@ -1098,6 +1150,7 @@ fn file_tile(
     sha256: &str,
     name: &str,
     size: u64,
+    max_media_width: f32,
     server_index: Option<usize>,
     net: &NetState,
     view: &WeakEntity<MainView>,
@@ -1144,7 +1197,8 @@ fn file_tile(
         .flex()
         .items_center()
         .gap(px(theme.metrics.small_spacing))
-        .w(px(FILE_TILE_WIDTH))
+        // The name column shrinks, so the tile can follow the pane on phones.
+        .w(px(FILE_TILE_WIDTH.min(max_media_width)))
         .p(px(6.0))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.input.rgba())
@@ -1202,6 +1256,7 @@ fn audio_tile(
     name: &str,
     size: u64,
     duration_ms: u64,
+    max_media_width: f32,
     server_index: Option<usize>,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
@@ -1279,7 +1334,8 @@ fn audio_tile(
         .flex()
         .items_center()
         .gap(px(theme.metrics.small_spacing))
-        .w(px(AUDIO_TILE_WIDTH))
+        // The metadata column shrinks, so the player can follow the pane.
+        .w(px(AUDIO_TILE_WIDTH.min(max_media_width)))
         .p(px(8.0))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.input.rgba())
@@ -1307,7 +1363,8 @@ fn audio_tile(
             div()
                 .flex()
                 .flex_col()
-                .flex_shrink_0()
+                .flex_shrink(1.0)
+                .min_w(px(0.0))
                 .items_end()
                 .gap(px(1.0))
                 .text_size(px(theme.metrics.small_font_size))
@@ -2015,5 +2072,33 @@ mod tests {
         ));
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn media_dimensions_preserves_aspect_ratio() {
+        // Landscape photo is limited by the bubble width.
+        let (width, height) = media_dimensions(4000, 3000, 240.0);
+        assert!((width - 240.0).abs() < 0.01, "width was {width}");
+        assert!((height - 180.0).abs() < 0.01, "height was {height}");
+
+        // Tall portrait is limited by the thumbnail height cap and still keeps
+        // its 1:2 ratio.
+        let (width, height) = media_dimensions(2000, 4000, 240.0);
+        assert!((width - 160.0).abs() < 0.01, "width was {width}");
+        assert!(
+            (height - MEDIA_THUMBNAIL_SIZE).abs() < 0.01,
+            "height was {height}"
+        );
+    }
+
+    #[test]
+    fn media_dimensions_caps_wide_panes_at_thumbnail_size() {
+        // A desktop pane offers far more width than a thumbnail should use.
+        let (width, height) = media_dimensions(1920, 1080, 900.0);
+        assert!(
+            (width - MEDIA_THUMBNAIL_SIZE).abs() < 0.01,
+            "width was {width}"
+        );
+        assert!((height - 180.0).abs() < 0.01, "height was {height}");
     }
 }
