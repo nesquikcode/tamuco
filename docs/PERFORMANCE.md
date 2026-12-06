@@ -129,11 +129,13 @@ Vulkan), a release build during a drawer animation reports
 frame in under 2 ms. Switching Android to `Fifo` moved the stall to
 `acquire=14-24ms render=1.1ms present=1.0ms interval=35ms other=13ms`, still ~28 fps: the
 pacer waits for `AChoreographer` and the swapchain then waits for a free image,
-so the loop pays two display intervals per frame (2 × 16.7 ≈ 33 ms). The user
-sees this as 100-150 ms of latency: at 35 ms per frame the three- or four-image
-pipeline is about three frames deep. Asking for a fourth image
-(`desired_maximum_frame_latency = 3`) did not lift the wait — the depth of the
-Android buffer queue, not the swapchain image count, is what runs out.
+so it looked like the loop paid two display intervals per frame
+(2 × 16.7 ≈ 33 ms). The user sees this as 100-150 ms of latency: at 35 ms per
+frame the three- or four-image pipeline is about three frames deep. Asking for a
+fourth image (`desired_maximum_frame_latency = 3`) did not lift the wait — the
+depth of the Android buffer queue, not the swapchain image count, is what runs
+out. The "two vsyncs" reading did not survive the first trace: the gaps are not
+quantised to the panel's 8.3/16.7 ms grid (section 7.1).
 
 **Measured outcome (build `470ef04`).** The device Vulkan surface advertises
 only `present modes=[Mailbox, Fifo]`, so the renderer's `Immediate` preference
@@ -168,9 +170,11 @@ hitch. Keep it, but avoid resizing the surface for the keyboard when the client
 already shrinks its root by `keyboard_height`
 (`src/client/frames/main.rs:3180-3186`).
 
-**P5. No frame timing.** There is no instrumentation for render start, render
-duration, present duration, or dropped vsyncs. Only a 5 s heartbeat
-(`jni.rs:656-666`). See section 7.
+**P5. No frame timing.** ~~There is no instrumentation for render start, render
+duration, present duration, or dropped vsyncs.~~ Fixed: the renderer logs a
+two-second frame summary (`acquire`/`render`/`present`/`other`, `interval`, the
+drained `probe_drain`/`probe_gpu`, and `probe_scene` composition) and section 7
+has the Perfetto recipe. Only the 5 s heartbeat (`jni.rs:656-666`) is unchanged.
 
 ---
 
@@ -423,9 +427,10 @@ three measurements before changing behaviour:
    average, p95, and max once per second. On Android this goes to logcat. This
    answers: are animation frames 16.7 ms or 30-50 ms, and how much of that is
    client CPU?
-2. **Scene primitive counts.** Log `quads / shadows / paths / sprites` sizes
-   once per second while animating. Confirms whether a canvas path is present
-   during the slow animations.
+2. **Scene primitive counts.** `probe_scene` in the renderer's frame summary
+   prints per-kind instance counts and covered device pixels for the probed
+   frame, so a slow `probe_gpu` is attributed to quads/shadows/paths/sprites
+   rather than to "the scene".
 3. **GPU/present cost.** Vendor `gpui-pre-wgpu` and add wall-clock timing around
    `render_frame` (CPU encode), `queue.submit`, and `queue.present`. If
    `submit + present` tracks the frame interval, it is GPU/swapchain; if the
@@ -508,12 +513,73 @@ What each track answers:
 Success criteria: an empty chat list with the drawer sliding must hold 60 fps
 (16.7 ms p95) and a dialog opening must not exceed one dropped frame.
 
+### 7.1 First trace: what it showed
+
+One 20 s capture from a `v8a` release build (`target/perfetto/tamuco.pftrace`,
+17.75 s of app frames, 352 `AcquireNextImageKHR`/`QueuePresentKHR` pairs) on the
+realme 8i. Queries below are reproducible with `perfetto.trace_processor`.
+
+**Frame cadence.** Inter-frame gap p50 31.8 ms, p90 45.0 ms, with a mode at
+35 ms. Animated stretches run at 22-35 ms per frame (~28 fps); 130-500 ms gaps
+are idle periods with no frame demand (not stalls). The panel switches between
+an 8.3 ms and a 16.7 ms vsync period.
+
+**The app is not CPU bound.** Inside a 32 ms inter-frame gap the `android_main`
+thread is in `Running` for p50 7.0 ms / p90 16.1 ms, and the renderer's own
+submit (`render`) is 1.1 ms. Nothing on the CPU path is saturated.
+
+**The vsync wake is lost.** This is the one clean, fixable defect the trace
+shows. `gpui-vsync` (`AChoreographer` callback → `frame_source::on_vsync` →
+`ALooper_wake`) ends only 41 of the 1397 runnable transitions of `android_main`
+over the capture. On 94 of the 301 sleeps longer than 15 ms the
+`AChoreographer_frameCallback` slice fires 1.3-7.0 ms *inside* the sleep and the
+thread still does not wake: median callback → next
+`AcquireNextImageKHR` is 22.4 ms (p90 31.0 ms). Those sleeps mostly end on a
+`sched_waking` from the Mali driver thread (`mali-cmar-backe`: 192 of 301),
+i.e. the loop redraws when the device side releases it, not when it asked for
+the frame.
+
+**Device side backpressure exists too.** 43 of 352 `AcquireNextImageKHR` block,
+avg 19.2 ms, max 45.4 ms (`waitForBufferRelease` has the same durations, it is
+the body of the acquire). The swapchain has 4 images, `QueuedBuffer` runs 1-4
+(avg 2.05) and SurfaceFlinger latched this layer with an unsignaled present
+fence 295 times, so the GPU/compositor is at or past the frame budget during
+those windows. The app's drained GPU probe agrees: `probe_gpu` 34-37 ms for one
+frame with an otherwise empty queue.
+
+**What the trace cannot answer on this SoC.** `power/gpu_frequency` produces no
+data, there are no `mali/*` ftrace events, and the frame timeline only covers
+the splash reveal (34 frames, ~116 fps), so neither the GPU clock nor
+SurfaceFlinger's per-frame jank classification is available for our frames.
+`actual_frame_timeline_slice.layer_name` is NULL because
+`android.surfaceflinger.layers` was not in the config.
+
+Read together: the frame is late mostly because the loop asks for a frame, is
+told a vsync passed, and then sleeps about 20 ms past it; the GPU is close to
+the budget but not the only limit (most acquires are sub-millisecond). The next
+step is to fix the wake path and instrument the remaining wait, not to optimize
+CPU work.
+
 ---
 
 ## 8. Prioritized roadmap
 
-**P0 — instrumentation (small, safe).** Section 7. One build, one trace, then
-choose the real fix.
+**P0 — instrumentation (small, safe).** Section 7.
+- **Done:** in-app frame summary (`acquire`/`render`/`present`/`other`,
+  `interval`, drained `probe_drain`/`probe_gpu`), Perfetto capture config and
+  recipe, first release trace read end to end (section 7.1).
+- **Next:** log the event loop's own numbers per iteration — the timeout handed
+  to `ALooper_pollOnce`, whether `take_frame()` fired, and the time spent
+  between `present` and the next `acquire`. The trace can see the sleep but not
+  which of the three wait sources (vsync callback, delayed task, swapchain)
+  ended it. This needs the `gpui-mobile` platform crate under our control;
+  vendor the single crate (`vendor/gpui-mobile` + `[patch]`) rather than
+  guessing from the outside.
+- **Done:** `probe_scene` in the frame summary — per-kind instance counts and
+  covered device pixels (quads, shadows with their blur margin, paths with
+  vertex count, mono/subpixel/polychrome sprites) for the same frame that
+  `probe_gpu` timed, so a slow frame is attributed by category instead of by a
+  rebuild per hypothesis.
 
 **P1 — remove the path-pass fixed cost (biggest deterministic win).**
 - Vendor `gpui-pre-wgpu` via `[patch.crates-io]`; add a path sample-count
@@ -523,17 +589,26 @@ choose the real fix.
   and dialog animations GPU-light even before touching the client.
 - **DONE:** `vendor/gpui-pre-wgpu` (see `TAMUCO_PATCHES.md`). Android now
   defaults to 1x direct paths, so frames with canvases no longer allocate or
-  touch the full-window intermediate/MSAA targets. Needs an on-device
-  measurement to quantify (P0 is still open).
+  touch the full-window intermediate/MSAA targets.
+- **Measured after the patch:** `probe_gpu` is still 34-37 ms for one drained
+  frame on an empty chat list, so the direct-path change did not remove the
+  dominant cost — it removed a cost that was never the top one on this scene.
+  Whatever costs 34 ms is in the main pass and covers the whole window, which is
+  what `probe_scene` now reports (candidates: full-window translucent quads,
+  blurred shadows, the root clear with an inherited alpha).
 
 **P2 — frame pipeline polish.**
 - **Measured:** the pacer is *not* capped at 60 Hz — it waits on the real
   `AChoreographer` vsync, so a 120 Hz panel can serve 120 frames/s. The
   hardcoded `REFRESH_INTERVAL = 16.667 ms` is only the "frame overran the
   interval, serve it now" threshold, not a cap.
-- **Measured:** the frame-time summary puts the whole animated-frame stall in
-  `present` (20-27 ms) while CPU encode is 1.1-1.9 ms, so the ~10 ms left in
-  `interval` is the vsync wait, not hidden client work.
+- **Measured:** the frame-time summary put the first animated-frame stall in
+  `present` (20-27 ms) with CPU encode at 1.1-1.9 ms.
+- **Corrected by the trace (section 7.1):** the leftover time is *not* a vsync
+  wait — inter-frame gaps are 22-35 ms and not quantised to the 8.3/16.7 ms
+  panel grid, `acquire` is sub-millisecond on most frames, and the main thread
+  sleeps ~20 ms inside its own loop after using ~7 ms of CPU. The steady-state
+  limit is GPU work per frame, not pacing.
 - **Done:** `Fifo` on Android moved the 20-27 ms stall out of `present` (now
   ~1 ms) but `acquire` then waited a whole interval for a free image, so the
   loop paid the pacer's vsync *and* the swapchain's. A fourth image did not
