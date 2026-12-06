@@ -130,6 +130,8 @@ struct WgpuPipelines {
     /// Tamuco: plain opaque quads, drawn without blending and without reading
     /// the instance record per pixel.
     quads_solid: wgpu::RenderPipeline,
+    /// Tamuco: plain translucent quads, the same cheap shader with blending.
+    quads_solid_blend: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_rasterization: wgpu::RenderPipeline,
     paths: wgpu::RenderPipeline,
@@ -262,6 +264,14 @@ enum RendererState {
 #[derive(Default)]
 struct SceneSummary {
     quads: (u32, f64),
+    /// `quads` split by what the fragment stage has to do for them: plain
+    /// opaque, plain translucent (blended), and everything else (rounded,
+    /// bordered, gradient or patterned). The areas add up to `quads.1`, so a
+    /// large `b` next to a large `probe_gpu` names the scrim instead of leaving
+    /// it as an unexplained share of the total.
+    plain_quads: (u32, f64),
+    translucent_quads: (u32, f64),
+    complex_quads: (u32, f64),
     shadows: (u32, f64),
     /// Count, covered pixels, vertex count of every path together.
     paths: (u32, f64, u32),
@@ -294,6 +304,12 @@ impl SceneSummary {
         for quad in &scene.quads {
             let area = visible(&quad.bounds, &quad.content_mask.bounds);
             summary.quads = (summary.quads.0 + 1, summary.quads.1 + area);
+            let class = match quad_class(quad) {
+                QuadClass::Plain => &mut summary.plain_quads,
+                QuadClass::Translucent => &mut summary.translucent_quads,
+                QuadClass::Complex => &mut summary.complex_quads,
+            };
+            *class = (class.0 + 1, class.1 + area);
             summary.largest_quads.push(QuadSummary {
                 width: quad.bounds.size.width.0,
                 height: quad.bounds.size.height.0,
@@ -351,9 +367,15 @@ impl std::fmt::Display for SceneSummary {
 
         write!(
             f,
-            "q{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
+            "q{}/{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
             self.quads.0,
             mpx(self.quads.1),
+            self.plain_quads.0,
+            mpx(self.plain_quads.1),
+            self.translucent_quads.0,
+            mpx(self.translucent_quads.1),
+            self.complex_quads.0,
+            mpx(self.complex_quads.1),
             self.shadows.0,
             mpx(self.shadows.1),
             self.paths.0,
@@ -1166,6 +1188,24 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        // Tamuco: the same cheap shader with the normal blend state, for plain
+        // fills with alpha < 1 (a scrim, a dimmed panel). For a flat colour
+        // `fs_quad` returns exactly `blend_color(solid, 1.0)` too; only the
+        // per-pixel instance read and the border branches are gone, not the
+        // blend.
+        let quads_solid_blend = create_pipeline(
+            "quads_solid_blend",
+            "vs_quad_solid",
+            "fs_quad_solid",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
         let shadows = create_pipeline(
             "shadows",
             "vs_shadow",
@@ -1302,6 +1342,7 @@ impl WgpuRendererCore {
         WgpuPipelines {
             quads,
             quads_solid,
+            quads_solid_blend,
             shadows,
             path_rasterization,
             paths,
@@ -2257,11 +2298,13 @@ impl WgpuRendererCore {
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let pipeline = match kind {
-            // A quad whose visible area is empty is not drawn at all; skipping
-            // it is exact because it could not change a pixel.
+            // A quad whose visible area is empty, or which a later opaque quad
+            // covers, is not drawn at all; skipping it is exact because it
+            // could not change a pixel.
             QuadKind::Hidden => return,
             QuadKind::General => &self.resources().pipelines.quads,
             QuadKind::Solid => &self.resources().pipelines.quads_solid,
+            QuadKind::SolidBlended => &self.resources().pipelines.quads_solid_blend,
         };
         self.draw_instances(instances, pipeline, instance_range(range), pass);
     }
@@ -3111,40 +3154,81 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 /// How one quad of the frame is drawn, decided once on the CPU.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuadKind {
-    /// Rounded, bordered, gradient, patterned or translucent: the general
-    /// shader, with its per-pixel instance read and blending.
+    /// Rounded, bordered, gradient or patterned: the general shader, with its
+    /// per-pixel instance read and the corner/border branches.
     General,
     /// A flat opaque fill with no border and no corner radius. Its bounds are
     /// replaced with `bounds ∩ content_mask`, so only the visible part is
     /// rasterized, and it is drawn by the no-blend pipeline: `over` with alpha
     /// 1 replaces the destination, so the result is identical.
     Solid,
-    /// Nothing of it falls inside its content mask, so it cannot change a pixel.
+    /// The same plain shape with alpha < 1. It still has to blend, so it uses
+    /// the same cheap shader with blending enabled; for a flat colour the
+    /// general shader reduces to exactly that.
+    SolidBlended,
+    /// Nothing of it is drawn: it falls outside its content mask, or a later
+    /// opaque quad covers all of it.
     Hidden,
 }
 
-/// Classifies every quad of `scene` and clips the plain opaque ones to their
-/// content mask. Returns the instance data to upload and one kind per instance,
-/// in the same order, so `draw_quads` can split the batch into runs.
+/// What the fragment stage has to do for a quad, decided from its shape alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuadClass {
+    /// Flat opaque colour, no border, no corner radius.
+    Plain,
+    /// Flat colour with alpha < 1, no border, no corner radius.
+    Translucent,
+    /// Anything whose colour can vary inside the quad, or whose edges are
+    /// rounded or drawn as a border.
+    Complex,
+}
+
+/// `as_solid` is `None` for a gradient or a pattern.
+fn quad_class(quad: &Quad) -> QuadClass {
+    let Some(solid) = quad.background.as_solid() else {
+        return QuadClass::Complex;
+    };
+    let unrounded = quad.corner_radii.top_left.0 == 0.0
+        && quad.corner_radii.top_right.0 == 0.0
+        && quad.corner_radii.bottom_left.0 == 0.0
+        && quad.corner_radii.bottom_right.0 == 0.0;
+    let borderless = quad.border_widths.top.0 == 0.0
+        && quad.border_widths.right.0 == 0.0
+        && quad.border_widths.bottom.0 == 0.0
+        && quad.border_widths.left.0 == 0.0;
+    if !(unrounded && borderless) {
+        return QuadClass::Complex;
+    }
+    if solid.a >= 1.0 {
+        QuadClass::Plain
+    } else {
+        QuadClass::Translucent
+    }
+}
+
+/// Whether `cover` contains all of `bounds`.
+fn covers(cover: &Bounds<ScaledPixels>, bounds: &Bounds<ScaledPixels>) -> bool {
+    let cover_left = cover.origin.x.0;
+    let cover_top = cover.origin.y.0;
+    let cover_right = cover_left + cover.size.width.0;
+    let cover_bottom = cover_top + cover.size.height.0;
+    let left = bounds.origin.x.0;
+    let top = bounds.origin.y.0;
+    let right = left + bounds.size.width.0;
+    let bottom = top + bounds.size.height.0;
+    cover_left <= left && cover_top <= top && right <= cover_right && bottom <= cover_bottom
+}
+
+/// Classifies every quad of `scene`, clips the plain ones to their content
+/// mask and drops the quads that cannot change a pixel. Returns the instance
+/// data to upload and one kind per instance, in the same order, so `draw_quads`
+/// can split the batch into runs.
 fn prepare_quads(scene: &Scene) -> (Vec<Quad>, Vec<QuadKind>) {
     let mut quads = Vec::with_capacity(scene.quads.len());
     let mut kinds = Vec::with_capacity(scene.quads.len());
     for quad in &scene.quads {
-        // `as_solid` is `None` for a gradient or a pattern; a translucent solid
-        // still has to blend with what is under it.
-        let opaque = quad
-            .background
-            .as_solid()
-            .is_some_and(|color| color.a >= 1.0);
-        let unrounded = quad.corner_radii.top_left.0 == 0.0
-            && quad.corner_radii.top_right.0 == 0.0
-            && quad.corner_radii.bottom_left.0 == 0.0
-            && quad.corner_radii.bottom_right.0 == 0.0;
-        let borderless = quad.border_widths.top.0 == 0.0
-            && quad.border_widths.right.0 == 0.0
-            && quad.border_widths.bottom.0 == 0.0
-            && quad.border_widths.left.0 == 0.0;
-        if !(opaque && unrounded && borderless) {
+        let class = quad_class(quad);
+        if class == QuadClass::Complex {
             quads.push(*quad);
             kinds.push(QuadKind::General);
             continue;
@@ -3162,7 +3246,30 @@ fn prepare_quads(scene: &Scene) -> (Vec<Quad>, Vec<QuadKind>) {
         let mut clipped = *quad;
         clipped.bounds = visible;
         quads.push(clipped);
-        kinds.push(QuadKind::Solid);
+        kinds.push(match class {
+            QuadClass::Plain => QuadKind::Solid,
+            _ => QuadKind::SolidBlended,
+        });
+    }
+
+    // A quad drawn earlier is invisible when a later opaque quad covers all of
+    // it: the later `over` replaces every pixel of it. Only plain opaque quads
+    // can be such a cover, because their fill reaches every pixel of their
+    // clipped bounds; a translucent or rounded one lets something of the
+    // covered quad show through. The unclipped `bounds` of the covered quad is
+    // tested, which is conservative: its visible area can only be smaller.
+    for index in 0..quads.len() {
+        if kinds[index] == QuadKind::Hidden {
+            continue;
+        }
+        let bounds = quads[index].bounds;
+        let covered = quads[index + 1..]
+            .iter()
+            .zip(&kinds[index + 1..])
+            .any(|(cover, kind)| *kind == QuadKind::Solid && covers(&cover.bounds, &bounds));
+        if covered {
+            kinds[index] = QuadKind::Hidden;
+        }
     }
     (quads, kinds)
 }

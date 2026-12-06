@@ -237,3 +237,44 @@ Cost: one `Vec<Quad>` (160 bytes per quad, ~32 KB for 200 quads) and one
 Measurement: `probe_scene` still reports the composed scene, so `q`/`M` stay
 comparable between builds. On the theme screen ~10M of the 20-25M shaded
 pixels are plain fills, which is where the win should show up in `probe_gpu`.
+
+## Plain translucent quads, occlusion culling, per-class area in the probe
+
+Three follow-ups to the section above, all exact by construction.
+
+### `src/wgpu_renderer.rs` + `src/shaders.wgsl`
+
+- `quad_class` (was the inline test in `prepare_quads`) returns `Plain`
+  (flat colour, alpha >= 1, no border, no radius), `Translucent` (the same with
+  alpha < 1) or `Complex`. Both plain classes use
+  `vs_quad_solid`/`fs_quad_solid`, already added above. The scrim of every
+  dialog is a `Translucent` quad covering the whole window (2.475M device
+  pixels), so this is the one that keeps a full-screen translucent fill out of
+  the per-pixel instance read and the border branches. `fs_quad`'s fast path
+  returns `blend_color(background_color, 1.0)` for it, which is the same
+  expression the vertex stage now computes.
+- A second pipeline `quads_solid_blend` is the same entry points with the normal
+  `blend_state` (`Some(color_target)`); `blend: None` would drop the blend and
+  change the picture, so the two plain classes need different pipelines.
+- `QuadKind::SolidBlended` draws it; `draw_quad_run` picks the pipeline.
+- `covers` + the second pass in `prepare_quads`: a quad is `Hidden` when a
+  *later* `Solid` quad's clipped rect contains all of its `bounds`. A later
+  opaque fill replaces every one of those pixels, and only a plain opaque quad
+  reaches every pixel of its clipped rect; a translucent or rounded cover lets
+  something through. The unclipped `bounds` of the covered quad is tested, which
+  is conservative. Scene order is draw order here: `Scene::finish` sorts each
+  primitive vector by `order`, and the batches consume those vectors in that
+  order, so a higher index is always drawn later. Cost is O(n^2) on ~200 quads.
+- Deliberately **not** done: splitting a border-only quad into four rectangles.
+  `fs_quad` antialiases both border edges with a one-pixel SDF ramp (and the
+  device has no MSAA at sample count 1), so four hard-edged rectangles would be
+  visibly different at fractional positions. Borders stay on the general path.
+- `SceneSummary`: the quad area is now also split into `qo` (plain opaque),
+  `qb` (plain translucent) and `qc` (complex), using the same `quad_class`, so a
+  slow frame names an area instead of leaving it inside `q`. The three add up to
+  `q`'s area. `probe_scene` prints them right after `q<count>/<M>M`.
+
+Expected: on a dialog the scrim and all flat panel/field fills leave the general
+shader; stacked opaque backgrounds (a pane behind a panel) are dropped entirely.
+Nothing changes visually, so a diff of two screenshots at the same scroll offset
+should be empty; a non-empty diff means the classification is wrong.

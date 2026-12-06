@@ -673,6 +673,42 @@ visually identical; the remaining overdraw (settings scrim, both panes during
 the slide, borders on rounded dialogs) needs either a design decision
 (full-screen settings page) or the renderer changes in (b).
 
+### 7.4 Round two: frame pacing and plain-quad shading
+
+Measured on the build above: simple dialogs became visibly smoother, the theme
+editor stayed heavy. Two changes went in after that.
+
+**Frame pacing (`vendor/gpui-mobile`).** `schedule` used to serve a frame
+immediately once the previous one had overrun the interval, so at a 35 ms
+interval the pacer never posted an `AChoreographer` callback and the loop
+entered `get_current_texture` ~7 ms *after* a vsync. Now every demand after the
+first frame posts one callback and the frame is served on it; the loop reaches
+the swapchain at the vsync that releases the buffer. `poll_timeout` returns two
+intervals while a callback is posted (a lost wake costs 34 ms, not 1 s) and a
+callback that survives two intervals is re-posted once with a warning. Expected
+outcome: `acquire` falls from ~20 ms towards 0 and `interval` from 35 ms towards
+16.7 ms wherever the frame itself fits the budget. Where the frame does not fit
+(the theme page), the cadence stays GPU-bound; that is a fill-rate problem, not
+a pacing one.
+
+**Renderer.** `prepare_quads` now sorts every quad into three classes by shape
+alone: plain opaque (flat colour, alpha 1, no border, no radius), plain
+translucent (the same with alpha < 1) and complex. The first two are drawn by
+`vs_quad_solid`/`fs_quad_solid`, which convert the colour once per instance and
+return it from the fragment stage; for both classes `fs_quad` would return the
+same `blend_color(solid, 1.0)`. Plain quads also get `bounds ∩ content_mask`,
+which is exact for a filled axis-aligned rectangle, and a quad fully inside a
+*later* plain opaque quad's clipped rect is skipped: that later `over` replaces
+every one of its pixels. Borders stay on the general path on purpose: the shader
+antialiases the inner and outer border edges with a one-pixel ramp, so replacing
+a 1 px border with four skinny rectangles would visibly harden those edges.
+
+`probe_scene` now splits the quad area into `qo` (plain opaque), `qb` (plain
+translucent) and `qc` (complex, i.e. rounded, bordered, gradient or patterned),
+so a slow frame names the scrim (`qb`) or the borders (`qc`) instead of leaving
+them inside one number. The next measurement on the theme page should be read as
+`q…,qo…,qb…,qc…` plus the six `probe quad` lines and `probe_gpu`.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -714,6 +750,10 @@ the slide, borders on rounded dialogs) needs either a design decision
   of opaque quads fully covered by a later opaque one. All three are exact by
   construction and worth an estimated 10-15 ms on the theme screen; verify with
   `probe_gpu` and the `probe quad` lines rather than by eye.
+  **Done:** plain quads, plain translucent quads (blend, cheap shader) and
+  opaque-cover culling are in (§7.4). A scissor is still open: the mask is a
+  shader discard, so a complex quad in a scroll view still rasterizes its full
+  bounds.
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**
 - **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded
@@ -738,6 +778,8 @@ the slide, borders on rounded dialogs) needs either a design decision
 - Next, one build each: `latency 3 → 2`; a pacer that gates the frame at the
   vsync even when it is late; an `acquire` split into fence and image in the
   two-second summary so the wait has an owner.
+  **Done:** the vsync-gated pacer, the 2-interval backstop and the lost-callback
+  watchdog are in the vendored `gpui-mobile` (§7.4).
 - Still open: pipeline the vsync callback (arm the next one while demand
   exists) instead of posting it from inside the frame.
 - Still open: pass the real refresh rate to the pacer instead of the 60 Hz
