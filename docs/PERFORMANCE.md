@@ -126,10 +126,13 @@ not support it and sets `desired_maximum_frame_latency: 2` (wgpu then asks for
 Vulkan), a release build during a drawer animation reports
 `acquire=0.15ms render=1.1-1.9ms present=20-27ms interval=36-38ms` — about
 27 fps. The whole stall is in `vkQueuePresentKHR`, while the CPU encodes the
-frame in under 2 ms. The renderer now configures `Fifo` on Android and logs
-`probe_gpu` once per summary window (see `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md`):
-a probe close to `present` means real GPU execution, a probe near zero means
-the present call was blocked on the swapchain. The next logcat decides which.
+frame in under 2 ms. Switching Android to `Fifo` moved the stall to
+`acquire=14-24ms render=1.1ms present=1.0ms interval=35ms`, still ~28 fps: the
+pacer waits for `AChoreographer` and the swapchain then waits for a free image,
+so the loop pays two display intervals per frame (2 × 16.7 ≈ 33 ms). The
+renderer now requests four swapchain images (`desired_maximum_frame_latency = 3`)
+so `acquire` no longer blocks and only the pacer gates the frame. See
+`vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` for the frame-time series.
 
 **P3. The window is always opaque, but the renderer clears to transparent.**
 `jni.rs:774` and `host.rs:322` open the window with `transparent = false`;
@@ -474,9 +477,12 @@ choose the real fix.
 - **Measured:** the frame-time summary puts the whole animated-frame stall in
   `present` (20-27 ms) while CPU encode is 1.1-1.9 ms, so the ~10 ms left in
   `interval` is the vsync wait, not hidden client work.
-- **In progress:** configure `Fifo` on Android and log `probe_gpu` to tell GPU
-  execution apart from a blocked present. Next release build decides whether to
-  keep FIFO, revert to Mailbox, or reduce GPU work.
+- **Done:** `Fifo` on Android moved the 20-27 ms stall out of `present` (now
+  ~1 ms) but `acquire` then waited a whole interval for a free image. Request
+  four swapchain images so the pacer is the only vsync gate.
+- **Measured:** `probe_gpu` is not the scene's GPU cost under FIFO — it also
+  waits for the gated submission, so it tracks queue depth rather than shader
+  time. Keep it only while the swapchain is being tuned.
 - Still open: pipeline the vsync callback (arm the next one while demand
   exists) instead of posting it from inside the frame.
 - Still open: pass the real refresh rate to the pacer instead of the 60 Hz

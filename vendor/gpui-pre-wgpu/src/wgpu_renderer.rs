@@ -571,6 +571,18 @@ impl WgpuRenderer {
             .filter(|mode| surface_caps.present_modes.contains(mode))
             .unwrap_or(wgpu::PresentMode::Fifo);
 
+        // Android: the frame pacer already waits for `AChoreographer`, so the
+        // swapchain must not add a second wait of its own. wgpu asks for
+        // `latency + 1` images; with the platform default of 3 the image we
+        // acquire right after a vsync was still in use, so `acquire` blocked
+        // for a whole display interval (~21 ms measured) and the loop ran at
+        // half the refresh rate. One extra image keeps a spare buffer free
+        // while the compositor owns the one being scanned out.
+        #[cfg(target_os = "android")]
+        let desired_maximum_frame_latency = 3;
+        #[cfg(not(target_os = "android"))]
+        let desired_maximum_frame_latency = 2;
+
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: surface_format,
@@ -578,7 +590,7 @@ impl WgpuRenderer {
             width: clamped_width.max(1),
             height: clamped_height.max(1),
             present_mode,
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency,
             alpha_mode,
             view_formats: vec![],
         };

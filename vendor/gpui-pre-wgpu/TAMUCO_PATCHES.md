@@ -74,10 +74,18 @@ that makes `vkQueuePresentKHR` block for 20–27 ms per animated frame while the
 CPU encode costs ~1.5 ms, which serialises the tick with the swapchain and
 leaves the UI at ~27 fps. The renderer therefore configures
 `PresentMode::Fifo` on Android: FIFO is mandated by the spec, is vsync-aligned
-and keeps a steady cadence, and the platform's frame pacer already limits how
-often a frame is requested. The `probe_gpu` sample below tells whether the same
-stall is real GPU execution (probe close to `present`) or a blocked present
-(probe near zero); if it is the latter, FIFO should recover the frame rate.
+and keeps a steady cadence.
+
+Measured after the switch (`present` fell to ~1 ms, UI still ~28 fps):
+`acquire=14-24ms render=1.1ms present=1.0ms interval=35ms`. The stall had moved
+from `present` to `get_current_texture`, which waits both for the image's
+previous submission and for a free swapchain image. With `latency = 2` wgpu asks
+for only three images, so the image acquired right after a vsync was still owned
+by the compositor and `acquire` waited one full display interval. Together with
+the pacer's own `AChoreographer` wait that is *two* waits per frame: 2 × 16.7 ms
+= 33 ms, matching the observed 35 ms and the ~28 fps. The renderer now asks for
+`desired_maximum_frame_latency = 3` (four images) on Android so a spare buffer
+is always free and only the pacer gates the frame.
 
 The creation log also reports `transparent=` and `latency=`, so a translucent
 window (which forces SurfaceFlinger into GPU composition) is visible in the
