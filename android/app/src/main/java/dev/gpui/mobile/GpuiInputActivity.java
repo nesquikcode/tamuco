@@ -24,6 +24,17 @@ import android.widget.EditText;
 public class GpuiInputActivity extends NativeActivity {
     private InputProxy input;
 
+    /**
+     * Whether the IME currently covers this window, as measured by the last
+     * layout pass. Back presses consult this: while it is true a Back press
+     * dismisses the IME and nothing else, matching every other Android app
+     * (and the rotated Back button the system shows in 3-button navigation).
+     *
+     * Written on the UI thread, read by the native event loop through
+     * {@link #nativeImeVisible(boolean)}, hence {@code volatile}.
+     */
+    private volatile boolean imeVisible;
+
     @Override protected void onCreate(Bundle state) {
         // NativeActivity's dlopen alone does not register JNI native methods.
         try {
@@ -45,37 +56,62 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     /**
-     * Reports the IME height in dp to the native layer.
+     * Reports the IME height in dp to the native layer and whether the IME is
+     * visible at all.
      *
-     * When the window *was* resized by `adjustResize`, the decor is already
-     * shorter than the display and the IME does not overlap the surface, so
-     * the reported height is 0 and the UI must not shrink twice.
+     * The visibility is measured from the real window insets rather than from
+     * the height heuristic: when the window *was* resized by `adjustResize`,
+     * the decor is already shorter than the display and the IME does not
+     * overlap the surface, so the reported height is 0 and the UI must not
+     * shrink twice — yet Back still has to know the IME is showing.
      */
     private void publishKeyboardHeight() {
         View decor = getWindow().getDecorView();
         if (decor == null) return;
 
         int fullHeight = getResources().getDisplayMetrics().heightPixels;
+        // The height heuristic only applies while the decor still spans the
+        // display: if `adjustResize` already shrank it, the IME does not
+        // overlap the surface and the UI must not shrink a second time.
+        boolean fullWindow = fullHeight <= 0 || decor.getHeight() >= fullHeight * 0.85f;
         int keyboard = 0;
+        boolean imeVisible = false;
+        boolean insetsKnown = false;
 
-        if (fullHeight > 0 && decor.getHeight() >= fullHeight * 0.85f) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                WindowInsets insets = decor.getRootWindowInsets();
-                if (insets != null) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowInsets insets = decor.getRootWindowInsets();
+            if (insets != null) {
+                insetsKnown = true;
+                // Visibility is independent of the resize: even when the decor
+                // is already short, Back still has to know the IME is showing.
+                imeVisible = insets.isVisible(WindowInsets.Type.ime());
+                if (fullWindow) {
                     keyboard = insets.getInsets(WindowInsets.Type.ime()).bottom;
                 }
             }
-            if (keyboard == 0) {
-                Rect visible = new Rect();
-                decor.getWindowVisibleDisplayFrame(visible);
-                int covered = decor.getHeight() - visible.bottom;
-                // Ignore the navigation bar / gesture area.
-                if (covered > decor.getHeight() * 0.15f) keyboard = covered;
+        }
+        if (keyboard == 0 && fullWindow) {
+            Rect visible = new Rect();
+            decor.getWindowVisibleDisplayFrame(visible);
+            int covered = decor.getHeight() - visible.bottom;
+            // Ignore the navigation bar / gesture area.
+            if (covered > decor.getHeight() * 0.15f) {
+                keyboard = covered;
+                // Before Android 11 there is no WindowInsets.Type.ime(), and
+                // even on newer versions the root insets can be missing on the
+                // very first layout: the covered area is the fallback signal.
+                if (!insetsKnown) imeVisible = true;
             }
         }
 
+        this.imeVisible = imeVisible;
         float density = getResources().getDisplayMetrics().density;
         float heightDp = density > 0f ? keyboard / density : 0f;
+        try {
+            nativeImeVisible(imeVisible);
+        } catch (UnsatisfiedLinkError ignored) {
+            // The native side may not be loaded yet; the next layout retries.
+        }
         try {
             nativeKeyboardHeight(heightDp);
         } catch (UnsatisfiedLinkError ignored) {
@@ -105,12 +141,31 @@ public class GpuiInputActivity extends NativeActivity {
             input.requestFocus();
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
             imm.restartInput(input);
-            imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+            if (imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)) {
+                // Treat the IME as visible from the moment it is requested, so
+                // a Back press during the show animation also only dismisses
+                // the keyboard. The next layout pass confirms or clears it.
+                imeVisible = true;
+                try {
+                    nativeImeVisible(true);
+                } catch (UnsatisfiedLinkError ignored) {
+                    // Native side not loaded yet.
+                }
+            }
         });
     }
 
     public void gpuiHideKeyboard(long session) {
         runOnUiThread(() -> {
+            // The app asked for the keyboard to go away, so stop treating the
+            // next Back press as an IME press at once, even before the layout
+            // pass reports the new insets.
+            imeVisible = false;
+            try {
+                nativeImeVisible(false);
+            } catch (UnsatisfiedLinkError ignored) {
+                // Native side not loaded yet.
+            }
             if (input == null) return;
             input.reset(session);
             InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
@@ -131,6 +186,8 @@ public class GpuiInputActivity extends NativeActivity {
         private long session;
         private int depth;
         private boolean marked;
+        /** A Back press that was spent hiding the IME; its key-up is ours too. */
+        private boolean consumedBack;
 
         InputProxy() {
             super(GpuiInputActivity.this);
@@ -157,6 +214,7 @@ public class GpuiInputActivity extends NativeActivity {
             depth++;
             getText().clear();
             marked = false;
+            consumedBack = false;
             session = nextSession;
             depth = 0;
         }
@@ -179,8 +237,21 @@ public class GpuiInputActivity extends NativeActivity {
         }
 
         @Override public boolean onKeyPreIme(int code, KeyEvent event) {
-            if (code == KeyEvent.KEYCODE_BACK && event.getAction() == KeyEvent.ACTION_UP) {
-                nativeIme(session, 4, "", 0, 0);
+            if (code == KeyEvent.KEYCODE_BACK) {
+                if (consumedBack) {
+                    if (event.getAction() == KeyEvent.ACTION_UP) consumedBack = false;
+                    return true;
+                }
+                if (imeVisible && event.getAction() == KeyEvent.ACTION_DOWN) {
+                    // Back while the IME is up dismisses the IME and nothing
+                    // else. NativeActivity normally takes the window's input
+                    // queue, so the native handler in jni.rs covers the real
+                    // path; keep this view-level hook consistent for hosts
+                    // that do route keys through the view hierarchy.
+                    gpuiHideKeyboard(session);
+                    consumedBack = true;
+                    return true;
+                }
             }
             return super.onKeyPreIme(code, event);
         }
@@ -277,6 +348,8 @@ public class GpuiInputActivity extends NativeActivity {
     }
 
     private static native void nativeIme(long session, int kind, String text, int start, int end);
+
+    private static native void nativeImeVisible(boolean visible);
 
     private static native void nativeKeyboardHeight(float heightDp);
 }

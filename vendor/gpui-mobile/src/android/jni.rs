@@ -47,8 +47,8 @@
 use std::{
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
@@ -109,13 +109,64 @@ fn key_falls_through_to_activity(key_code: i32, is_down: bool, consumed_by_gpui:
     }
 }
 
+/// Whether the soft keyboard (IME) is on screen, as last reported by the
+/// Activity's layout pass.
+///
+/// `GpuiInputActivity` measures the IME insets and calls `nativeImeVisible`
+/// whenever they change; the value is cached here so Back handling never has
+/// to call into Java while an input event is in flight. `false` until the
+/// first layout pass, which leaves Back exactly as it was before.
+static IME_VISIBLE: AtomicBool = AtomicBool::new(false);
+
+/// The IME was showing when the Back press started, so that press was spent
+/// hiding it and must not reach GPUI.
+static BACK_DOWN_HID_IME: AtomicBool = AtomicBool::new(false);
+
+fn ime_visible() -> bool {
+    IME_VISIBLE.load(Ordering::Acquire)
+}
+
+/// Whether this Back key event is spent hiding the IME.
+///
+/// Android hides the IME when Back arrives while it is showing, and does not
+/// deliver that press to the screen behind it. `NativeActivity` takes the
+/// window's input queue (`Window.takeInputQueue`), so `ViewRootImpl`'s IME
+/// handling never runs and the press reaches us as a key event. Reproduce the
+/// platform behaviour here: hide the IME on the key-down and swallow the
+/// matching key-up too, because a key-up without its key-down must not reach
+/// the Activity either.
+///
+/// A Back press with the IME hidden is left alone and keeps following the
+/// normal Escape/fall-through path below.
+fn back_press_hides_ime(
+    key_code: i32,
+    is_down: bool,
+    ime_visible: bool,
+    down_hid_ime: &AtomicBool,
+) -> bool {
+    if key_code != super::keyboard::AKEYCODE_BACK {
+        return false;
+    }
+    if is_down {
+        // A held Back repeats the key-down; the repeat still belongs to the
+        // same press even though the IME is gone by now.
+        if down_hid_ime.load(Ordering::Acquire) {
+            return true;
+        }
+        down_hid_ime.store(ime_visible, Ordering::Release);
+        ime_visible
+    } else {
+        down_hid_ime.swap(false, Ordering::AcqRel)
+    }
+}
+
 use android_activity::{AndroidApp, MainEvent, PollEvent};
 
 use super::platform::{AndroidPlatform, SharedPlatform};
 
-use jni::objects::{JObject, JString, JValue};
 use jni::JavaVM;
-use std::sync::{atomic::AtomicPtr, Mutex};
+use jni::objects::{JObject, JString, JValue};
+use std::sync::{Mutex, atomic::AtomicPtr};
 
 // ── JNI helpers (safe `jni` crate wrappers) ──────────────────────────────────
 
@@ -573,6 +624,37 @@ fn process_input_events(app: &AndroidApp) {
 
                             let key_code: u32 = key_event.key_code().into();
                             let meta_state: u32 = key_event.meta_state().0;
+                            let is_down = action == 0;
+
+                            // Back with the IME showing belongs to the IME: hide
+                            // it and stop, exactly like the IME dismiss button in
+                            // the navigation bar. A second press (IME now hidden)
+                            // follows the normal Escape path below.
+                            if key_code == super::keyboard::AKEYCODE_BACK as u32 {
+                                let already_hiding =
+                                    BACK_DOWN_HID_IME.load(Ordering::Acquire);
+                                if back_press_hides_ime(
+                                    key_code as i32,
+                                    is_down,
+                                    is_down && ime_visible(),
+                                    &BACK_DOWN_HID_IME,
+                                ) {
+                                    // Only the key-down that starts the press acts;
+                                    // its repeats and its key-up are just swallowed.
+                                    if is_down && !already_hiding {
+                                        log::info!("back ime_visible=true -> hide ime");
+                                        // Clear before asking Java, so a second
+                                        // press arriving before the UI thread
+                                        // runs forwards instead of being eaten.
+                                        IME_VISIBLE.store(false, Ordering::Release);
+                                        hide_keyboard_android();
+                                    }
+                                    return android_activity::InputStatus::Handled;
+                                }
+                                if is_down {
+                                    log::info!("back ime_visible=false -> forward");
+                                }
+                            }
 
                             let unicode_char = unicode_char_for_key_event(
                                 key_code as i32,
@@ -1495,6 +1577,26 @@ pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeIme(
     });
 }
 
+/// Receive the software keyboard (IME) visibility from `GpuiInputActivity`.
+///
+/// The Activity reports `WindowInsets.Type.ime()` visibility from its global
+/// layout listener, so Back handling can decide whether the press belongs to
+/// the IME without a JNI call while the input event is in flight.
+///
+/// # Safety
+/// Called by JNI from the Java UI thread with a valid `jboolean`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn Java_dev_gpui_mobile_GpuiInputActivity_nativeImeVisible(
+    _env: *mut c_void,
+    _class: *mut c_void,
+    visible: u8,
+) {
+    let visible = visible != 0;
+    if IME_VISIBLE.swap(visible, Ordering::AcqRel) != visible {
+        log::info!("nativeImeVisible: {}", visible);
+    }
+}
+
 // ── tests ─────────────────────────────────────────────────────────────────────
 
 // ── JNI export for GpuiActivity splash screen ────────────────────────────────
@@ -1635,6 +1737,28 @@ mod tests {
         // Every other key stays with GPUI, consumed or not.
         assert!(!key_falls_through_to_activity(66, true, false));
         assert!(!key_falls_through_to_activity(66, false, false));
+    }
+
+    #[test]
+    fn back_with_ime_visible_hides_the_ime_and_eats_its_key_up() {
+        let back = super::super::keyboard::AKEYCODE_BACK;
+        let flag = AtomicBool::new(false);
+
+        // IME showing: the key-down is spent hiding it, and the key-up follows.
+        assert!(back_press_hides_ime(back, true, true, &flag));
+        // A held Back repeats the key-down; that repeat is the same press.
+        assert!(back_press_hides_ime(back, true, false, &flag));
+        assert!(back_press_hides_ime(back, false, true, &flag));
+
+        // The flag does not leak into the next press: IME now hidden, so the
+        // press goes through to GPUI and then to the Activity as before.
+        assert!(!back_press_hides_ime(back, false, true, &flag));
+        assert!(!back_press_hides_ime(back, true, false, &flag));
+        assert!(!back_press_hides_ime(back, false, false, &flag));
+
+        // Any other key never hides the IME.
+        assert!(!back_press_hides_ime(66, true, true, &flag));
+        assert!(!back_press_hides_ime(66, false, true, &flag));
     }
 
     #[test]

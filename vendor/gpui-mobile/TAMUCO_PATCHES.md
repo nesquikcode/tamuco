@@ -15,9 +15,9 @@ patch applies to the same git source on desktop and Android.
 The upstream `example/` app (demos, sample Android/iOS projects) and build
 artifacts are not vendored: nothing in the library references them.
 
-Upstream is unchanged except for the frame pacing work below. Everything else
-still tracks the git branch, so re-applying these edits when the crate is
-updated is a small, well-contained diff.
+Upstream is unchanged except for the frame pacing and Back/IME work below.
+Everything else still tracks the git branch, so re-applying these edits when
+the crate is updated is a small, well-contained diff.
 
 ## Why: animations ran at 28 fps on a 60 Hz phone
 
@@ -86,9 +86,77 @@ bugs combined to make the swapchain, not the display, set the cadence:
   1 s while a frame is posted.
 - `poll_timeout` doc (:243-248) updated to match.
 
+## Why: Back with the keyboard open also closed the dialog
+
+Reported on a realme 8i (Android 16, 3-button navigation) and reproduced on
+Android 11. With the IME shown, pressing Back (the system draws it rotated,
+i.e. "dismiss the keyboard") hid the keyboard *and* closed the open dialog.
+With gesture navigation only the keyboard went away, because the system hides
+the IME before delivering the gesture and the app never sees that press.
+
+`GpuiActivity` is a `NativeActivity`, which calls `Window.takeInputQueue`: all
+key events go to the native looper, and the Java view hierarchy
+(`dispatchKeyEvent`, `onBackPressed`, the `EditText` proxy's `onKeyPreIme`)
+never sees them. android-activity maps `AKEYCODE_BACK` to the `"escape"`
+keystroke (`keyboard.rs`), so GPUI's Escape handler ran and did what Escape
+does: dismiss the dialog. Android's own "Back hides the IME" branch lives in
+`ViewRootImpl`/`PhoneWindow`, which NativeActivity bypasses, so it never ran.
+
+The fix reproduces that platform rule in the layer that does see the key: a
+Back press while the IME is visible hides the IME and is consumed; with the
+IME already hidden, Back keeps its old Escape/fall-through behaviour.
+
+## Changes: Back and the IME
+
+### `src/android/jni.rs`
+
+- `IME_VISIBLE` + `nativeImeVisible` (JNI) + `ime_visible()`: the Activity
+  measures `WindowInsets.Type.ime()` visibility on every layout pass and
+  pushes it over JNI. Cached in an `AtomicBool` so the input callback never
+  calls into Java while a key is in flight. Initialised to `false`, so a
+  Back press before the first layout pass behaves as it always did.
+- `back_press_hides_ime()` + `BACK_DOWN_HID_IME`: a Back key-down while
+  `IME_VISIBLE` is set calls `hide_keyboard_android()` and returns
+  `InputStatus::Handled` without dispatching to GPUI; the matching key-up is
+  swallowed too, as are repeats of a held key-down, because a key-up arriving
+  at the Activity without its key-down is not a press. The flag is cleared on
+  the key-up, so the next press takes the old path.
+- `key_falls_through_to_activity` is untouched: with the IME hidden, Back
+  still becomes Escape, and if GPUI does not consume it the Activity still
+  leaves the app. A dialog that closes on Escape therefore closes on the
+  second press.
+- Input branch (`process_input_events`, `InputEvent::KeyEvent`): the check
+  runs before GPUI dispatch, so no Escape reaches the dialog. One log line
+  per press under the existing `gpui-android` logcat tag:
+  `back ime_visible=true -> hide ime` or `back ime_visible=false -> forward`.
+- Tests: `back_with_ime_visible_hides_the_ime_and_eats_its_key_up` covers
+  both halves of the press, a held-key repeat, the flag reset, the IME-hidden
+  path and unrelated keys.
+
+### App-side counterpart (outside the vendored crate)
+
+- `android/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java` pushes
+  the visibility via `nativeImeVisible`, from `WindowInsets.Type.ime()`
+  (API 30+) or the visible-frame measurement (API 26-29 fallback), and clears
+  it as soon as the app itself hides the IME. Its `InputProxy.onKeyPreIme`
+  now hides the IME instead of feeding Back back into GPUI as Escape; that
+  hook is unreachable under NativeActivity, but kept correct for hosts that
+  route keys through the view hierarchy.
+- `android/app/src/main/AndroidManifest.xml` sets
+  `android:enableOnBackInvokedCallback="false"`. The app registers no
+  `OnBackInvokedCallback`; on every version Back arrives as `KEYCODE_BACK`
+  on the input queue, and on 13+ opting out keeps that single path instead of
+  a predictive-back round-trip. It also preserves the legacy `onBackPressed`
+  used by the picker/permission helper activities.
+
 ## What is not verifiable here
 
-No device, emulator, adb or GUI is used. The numbers above come from the
-existing on-device telemetry; the patch's effect (28 fps -> 60 fps and the
+No device, emulator, adb or GUI is used. The pacing numbers above come from
+the existing on-device telemetry; the patch's effect (28 fps -> 60 fps and the
 `acquire` wait disappearing) still has to be measured on the realme 8i. Unit
-tests cover the pacer state machine only.
+tests cover the pacer state machine and the Back/IME decision function; the
+IME visibility signal itself (`WindowInsets.Type.ime()`, and the API 26-29
+visible-frame fallback) only proves itself on a device. Watch
+`adb logcat -s gpui-android` and check for `back ime_visible=true -> hide ime`
+on the first Back press with the keyboard open and
+`back ime_visible=false -> forward` on the next one.

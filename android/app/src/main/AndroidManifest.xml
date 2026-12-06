@@ -19,6 +19,7 @@
 
     <application
         android:allowBackup="false"
+        android:enableOnBackInvokedCallback="false"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
         android:largeHeap="true"
@@ -26,6 +27,19 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.NoTitleBar.Fullscreen">
+
+        <!--
+          Back is handled as a key event, never through OnBackInvokedCallback.
+          GpuiActivity is a NativeActivity: the framework hands the window's
+          input queue to native code (Window.takeInputQueue), so the Java view
+          hierarchy never sees keys. The vendored gpui-mobile layer receives
+          KEYCODE_BACK on that queue and decides whether the press belongs to
+          the IME (hide it) or to the app (forward Escape). Opting out of
+          predictive back keeps that contract on Android 13+ with 3-button
+          navigation; enabling OnBackInvokedCallback without a registered
+          callback would only add a system round-trip that still ends in the
+          same legacy key dispatch.
+        -->
 
         <!--
           GpuiActivity extends NativeActivity; the framework loads libtamuco.so
