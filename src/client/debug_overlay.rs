@@ -16,6 +16,18 @@
 //! repaint every 500 ms for the net workers, so a new renderer line shows up
 //! within half a second without waking the view at 60 fps.
 //!
+//! The panel is measurably expensive, because it is a large translucent sheet:
+//! on the test device (Mali-G57 MC2, 1080x2292) the first version covered
+//! 1056x1578 device pixels and added ~5 ms of GPU time per frame, dropping the
+//! theme page from ~100 fps to ~64. Two rules keep it affordable:
+//!
+//! - The background must stay a **plain** quad: no border and no corner radius.
+//!   Both move it to the general SDF shader, which costs several times more per
+//!   pixel than the flat-fill path on this class of GPU.
+//! - It only shows what fits: the summary, the scene breakdown, the largest
+//!   quads and the adapter line. The present-mode and surface records are left
+//!   to logcat; repeating them only grew the sheet.
+//!
 //! Everything here is behind the `debug-overlay` feature; a build without it
 //! has neither the drawer section nor the capture logger.
 
@@ -34,7 +46,7 @@ const CAPTURE_CAPACITY: usize = 32;
 /// Only records whose message starts with this are captured.
 const CAPTURE_PREFIX: &str = "gpui-wgpu";
 /// Number of `probe quad` lines shown in the overlay.
-const QUAD_LINES: usize = 6;
+const QUAD_LINES: usize = 4;
 
 /// Captured renderer lines, oldest first. Bounded by [`CAPTURE_CAPACITY`].
 static CAPTURED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
@@ -220,18 +232,19 @@ pub fn overlay(theme: &Theme, layout: Layout) -> Div {
         .top(px(4.0))
         .left(px(4.0))
         .w(px(width))
-        .max_h(px((layout.height * 0.7).max(80.0)))
+        .max_h(px((layout.height * 0.62).max(80.0)))
         .overflow_hidden()
         .p(px(padding))
-        .rounded(px(4.0))
+        // No border and no corner radius on purpose: either one sends the quad
+        // to the renderer's general SDF shader, and a panel this large then
+        // costs several milliseconds of GPU time per frame (see the module
+        // docs). A flat translucent fill takes the cheap blended path.
         .bg(Rgba {
             r: 0.0,
             g: 0.0,
             b: 0.0,
             a: 0.72,
         })
-        .border_1()
-        .border_color(theme.colors.divider.rgba())
         // Deliberately no `font_family("monospace")`: Android has no such
         // family in its font database, and gpui only warns and falls back when
         // its fallback stack is non-empty. There the family does not resolve
@@ -284,12 +297,6 @@ pub fn overlay(theme: &Theme, layout: Layout) -> Div {
     if let Some(device) = last_line(&lines, "gpui-wgpu: ") {
         panel = panel.child(subtitle("device", theme));
         panel = panel.child(clipped_row(device, theme));
-    }
-    if let Some(present) = last_line(&lines, "gpui-wgpu present modes=") {
-        panel = panel.child(clipped_row(present, theme));
-    }
-    if let Some(surface) = last_line(&lines, "gpui-wgpu surface:") {
-        panel = panel.child(clipped_row(surface, theme));
     }
 
     panel
