@@ -2,7 +2,9 @@ name: release
 
 # Builds every target and publishes the artifacts to a GitHub Release.
 #
-# - push to main  -> dev pre-release, version `dev-<short-sha>-<latest v tag>`
+# - push to main  -> dev pre-release, version
+#   `dev-<yyyymmdd>-<hhmmss>-<short-sha>-<latest v tag>` (UTC, sorts by build
+#   time so the release list is newest-first and re-runs stay distinct)
 # - push tag v*   -> stable release named after the tag
 # - manual run    -> follows the selected ref (tag => stable, branch => dev)
 on:
@@ -41,7 +43,13 @@ jobs:
           else
             sha=$(git rev-parse --short HEAD)
             tag=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || echo v0.0.0)
-            version="dev-${sha}-${tag}"
+            # Prefix the dev version with a UTC timestamp so the release list
+            # stays in build order: GitHub orders releases by tag/name, and a
+            # bare `dev-<sha>-<tag>` sorts by hash instead of time. It also
+            # keeps a workflow re-run on the same commit as a new release
+            # instead of rewriting the old one and dropping it down the list.
+            stamp=$(date -u +%Y%m%d-%H%M%S)
+            version="dev-${stamp}-${sha}-${tag}"
             prerelease=true
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
