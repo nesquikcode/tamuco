@@ -12,6 +12,9 @@ gpui-mobile = { path = "vendor/gpui-mobile" }
 in the workspace `Cargo.toml`. The dependency line itself is unchanged, so the
 patch applies to the same git source on desktop and Android.
 
+The upstream `example/` app (demos, sample Android/iOS projects) and build
+artifacts are not vendored: nothing in the library references them.
+
 Upstream is unchanged except for the frame pacing work below. Everything else
 still tracks the git branch, so re-applying these edits when the crate is
 updated is a small, well-contained diff.
