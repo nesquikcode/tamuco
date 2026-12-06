@@ -576,6 +576,103 @@ the budget but not the only limit (most acquires are sub-millisecond). The next
 step is to fix the wake path and instrument the remaining wait, not to optimize
 CPU work.
 
+> **Correction (section 7.2).** The "lost wake" reading above is wrong: in
+> steady state the loop is not waiting for a vsync at all, so there is nothing
+> to wake. The 20 ms sleep is `get_current_texture` inside the renderer, and a
+> callback arriving in the middle of it is simply the *next* frame's callback.
+> The observation (the thread sleeps ~20 ms and ends on `mali-cmar-backe`) is
+> right; the cause is the swapchain, not the choreographer.
+
+### 7.2 Second measurement: three separate ceilings
+
+Same build, four runs on the realme 8i, `probe_scene` added so the drained
+`probe_gpu` gets a cause:
+
+| scene | quads / covered px | `probe_gpu` | `interval` |
+| --- | --- | --- | --- |
+| almost empty chat list | 9 / 5.0M | 13.9-15.3 ms | 34.8-35.9 ms |
+| theme editor (19 colour rows) | 100-204 / 20-25M | 34-38 ms | 34.8-35.9 ms |
+
+Shadows are absent (`s0/0.0M`), paths are absent (`p0/0.0M/0v`), text is tiny
+(`m≈400/0.3M`). The two points fit `t ≈ 7.5 ms + 1.29 ms` per million shaded
+pixels on a 2.475M-pixel screen, i.e. roughly 0.8 Gpx/s of blended fill.
+
+**a) Pixel count: the client paints eight to ten screens per frame.**
+`probe_scene` counts one quad per painted fill, one per *visible border*, and
+clips both to their content mask (which is why the empty list matches the
+widget tree exactly). A border in `gpui-pre` is not a strip: `style.rs:744-756`
+paints a second quad over the whole element with `border_widths` and a
+transparent background, so `border_r_1()` on a full-height panel costs a
+panel-sized quad for a 2.5-device-pixel line. The measured layers:
+
+- root background, 2.475M on every screen, always covered by the top bar and
+  the mounted pane (`main.rs:3392-3398`);
+- chat rows repaint the panel colour under themselves, 19 × 1080 × 115 ≈ 2.36M
+  (`chatlist.rs:115-119`);
+- panel and drawer edges as full-element border quads, 2.1-2.3M each;
+- drawer scrim (`menu.rs:167-182`) and settings scrim (`settings.rs:203-209`)
+  dim the whole screen including the area an opaque panel then covers;
+- on mobile, both panes stay mounted for the 200 ms slide, adding a whole chat
+  screen (`main.rs:3277,3355-3366`).
+
+`.occlude()` does not help: `div.rs:763-769` sets `HitboxBehavior::BlockMouse`,
+which feeds `hit_test` only (`window.rs:1172-1182`). And `content_mask` is a
+shader discard applied *after* the full quad is rasterized
+(`shaders.wgsl:560,567`), so a masked-out row still shades its pixels — the
+renderer never sets a scissor.
+
+**b) Shading: one pipeline, blending always on, instance read per pixel.**
+There is a single quad pipeline and it is created with `blend: Some(...)`
+unconditionally (`wgpu_renderer.rs:1065-1076`), so every fill is a
+read-modify-write of the framebuffer. `fs_quad` (`shaders.wgsl:571`) re-reads
+the 160-byte instance record for fields the vertex stage could have forwarded
+and then runs corner, border and background branches for a flat fill. A
+`fs_quad_solid` with `blend: None` for provably plain quads (solid, alpha 1, no
+radius, no border, mask covering the bounds) is exact by construction.
+
+**c) The loop: the pacer stops pacing when a frame is late.**
+`frame_pacer.rs:88-110`: if `now - last_frame_at >= 16.667 ms`, the frame is
+marked due *immediately* and no vsync callback is posted. At a 35 ms interval
+that branch is taken every time, so the pacer never waits for a vsync and the
+swapchain alone sets the cadence. `last_frame_at` is stamped at `take_frame`
+(`:120-133`), i.e. before the draw, so the loop asks for an image ~7 ms after a
+vsync — exactly when the compositor has just latched the previous frame. The
+wait itself is inside `wgpu`'s `get_current_texture` and has two blocking
+halves: `Device::wait_for_fence` on the submission that last used the acquire
+semaphore (`wgpu-hal/…/native.rs:447-467`, invisible to the Perfetto
+`AcquireNextImageKHR` slice) and the blocking `vkAcquireNextImageKHR`
+(`:471-499`). `desired_maximum_frame_latency` does **not** bound frames in
+flight: the Vulkan backend uses it for `min_image_count` and nothing else
+(`:168-171,214`), so `3` means four images and a deeper queue.
+
+That explains the arithmetic that the trace mixed up: `interval ≈ 14 (GPU) +
+20 (acquire) + 1.1 + 1.1`, a serialised chain, not two vsyncs and not a lost
+wake. On the empty screen 14 ms fits inside one 60 Hz interval and the frame
+rate is still 28 fps, so the pixel cost and the pipeline both have to go.
+
+At the measured fill rate, a 16.7 ms budget allows ~7M shaded pixels — about
+three screens — so the current 20-25M has to fall by ~3x *and* the 7.5 ms
+area-independent part has to shrink for the theme screen to reach 60 fps.
+
+### 7.3 Changes made from this data
+
+- The Android root background is gone (`main.rs:3392-3403`): the top bar and
+  the mounted pane paint every pixel of the window, so the root quad was
+  2.475M pixels of pure overdraw on every screen.
+- Chat rows paint a background only when selected (`chatlist.rs:115-121`); the
+  panel behind them already does.
+- The chat-list and drawer edges are 1 px child lines instead of
+  `border_r_1()` (`chatlist.rs:163-183`, `menu.rs:143-166`), removing two
+  full-height border quads.
+- The drawer scrim starts at the panel's right edge (`menu.rs:176-196`), so it
+  no longer darkens the 908 device pixels the opaque panel covers.
+
+Expected: the empty screen drops from ~5.0M to ~2.5M shaded pixels (about
+3 ms), a populated list by another 2.36M, and the drawer by ~2M. All of it is
+visually identical; the remaining overdraw (settings scrim, both panes during
+the slide, borders on rounded dialogs) needs either a design decision
+(full-screen settings page) or the renderer changes in (b).
+
 ---
 
 ## 8. Prioritized roadmap
@@ -612,33 +709,35 @@ CPU work.
   Whatever costs 34 ms is in the main pass and covers the whole window, which is
   what `probe_scene` now reports (candidates: full-window translucent quads,
   blurred shadows, the root clear with an inherited alpha).
+- **Next (renderer, section 7.2b):** `fs_quad_solid` with `blend: None` for
+  provably plain quads, a real scissor for content-masked batches, and culling
+  of opaque quads fully covered by a later opaque one. All three are exact by
+  construction and worth an estimated 10-15 ms on the theme screen; verify with
+  `probe_gpu` and the `probe quad` lines rather than by eye.
 
-**P2 — frame pipeline polish.**
-- **Measured:** the pacer is *not* capped at 60 Hz — it waits on the real
-  `AChoreographer` vsync, so a 120 Hz panel can serve 120 frames/s. The
-  hardcoded `REFRESH_INTERVAL = 16.667 ms` is only the "frame overran the
-  interval, serve it now" threshold, not a cap.
-- **Measured:** the frame-time summary put the first animated-frame stall in
-  `present` (20-27 ms) with CPU encode at 1.1-1.9 ms.
-- **Corrected by the trace (section 7.1):** the leftover time is *not* a vsync
-  wait — inter-frame gaps are 22-35 ms and not quantised to the 8.3/16.7 ms
-  panel grid, `acquire` is sub-millisecond on most frames, and the main thread
-  sleeps ~20 ms inside its own loop after using ~7 ms of CPU. The steady-state
-  limit is GPU work per frame, not pacing.
-- **Done:** `Fifo` on Android moved the 20-27 ms stall out of `present` (now
-  ~1 ms) but `acquire` then waited a whole interval for a free image, so the
-  loop paid the pacer's vsync *and* the swapchain's. A fourth image did not
-  help: the Android buffer queue is the limit, not the image count.
-- **Done:** Android prefers `PresentMode::Immediate` (FIFO when the driver does
-  not advertise it) so the swapchain never blocks and the pacer is the single
-  gate. The creation log prints the supported modes and the pick.
-- **Measured:** this realme 8i advertises only `[Mailbox, Fifo]`, so it stays on
-  FIFO, and the drained `probe_gpu = 35 ms` now matches `interval` exactly —
-  the frame is GPU bound, not swapchain bound.
-- **Measured:** `probe_gpu` is not the scene's GPU cost while the swapchain
-  blocks — it also waits for the gated submission, so it tracks queue depth
-  rather than shader time. The probe now drains the queue first
-  (`probe_drain`) and only then times one frame.
+**P2 — frame pipeline: two independent ceilings (section 7.2).**
+- **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded
+  `REFRESH_INTERVAL = 16.667 ms` is only the "frame overran the interval, serve
+  it now" threshold, not a cap.
+- **Corrected:** `acquire ≈ 20 ms` on almost every frame (the earlier trace
+  showed only 43/352 because it slices `vkAcquireNextImageKHR`, not the
+  `Device::wait_for_fence` that precedes it). The wait is inside
+  `get_current_texture`, at the end of the tick, ~7 ms after the vsync that
+  could have released a buffer. The "lost vsync wake" reading in 7.1 is
+  withdrawn: the main thread is in the driver wait, not in `ALooper_pollOnce`.
+- **Corrected:** at `interval = 35 ms` the pacer always takes its "serve the
+  overrun immediately" branch (`frame_pacer.rs:92-97`) and never waits for a
+  vsync, so the swapchain alone sets the cadence: `interval ≈ 14 (GPU) +
+  20 (acquire) + 2`.
+- **Corrected:** `desired_maximum_frame_latency` maps to `min_image_count` and
+  nothing else in wgpu-hal, so 3 buys four images and a deeper queue, not a
+  frames-in-flight cap.
+- **Done:** FIFO moved the 20-27 ms stall out of `present` (now ~1.1 ms);
+  `PresentMode::Immediate` is still preferred where advertised (this device
+  offers only `[Mailbox, Fifo]`, so it stays on FIFO).
+- Next, one build each: `latency 3 → 2`; a pacer that gates the frame at the
+  vsync even when it is late; an `acquire` split into fence and image in the
+  two-second summary so the wait has an owner.
 - Still open: pipeline the vsync callback (arm the next one while demand
   exists) instead of posting it from inside the frame.
 - Still open: pass the real refresh rate to the pacer instead of the 60 Hz
@@ -655,6 +754,17 @@ CPU work.
 - Force an opaque Android root; drop the alpha-0 background from the Android
   theme path. **Done:** Android clamps the root fill to alpha 1; the theme file
   is left alone on desktop.
+- **Done:** the Android root fill itself is gone — the top bar and the mounted
+  pane cover the window (section 7.3).
+- **Done:** chat rows no longer repaint the panel colour; the list panel and
+  drawer use a 1 px child line instead of `border_r_1()`; the drawer scrim
+  starts at the panel edge (section 7.3).
+- Next: the settings page is drawn over a still-mounted body plus a full-screen
+  scrim plus its own border quad. Either draw the scrim only on the strip the
+  panel does not cover, or make the page a full-screen frame on mobile (design
+  decision, ~7M px).
+- Next: both mobile panes during the 200 ms slide — a flat placeholder instead
+  of the list once the chat pane covers it.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
 

@@ -150,9 +150,18 @@ pub fn render(
         .flex()
         .flex_col()
         .bg(theme.colors.chat_list.rgba())
-        .border_r_1()
-        .border_color(theme.colors.divider.rgba())
         .occlude()
+        // `border_r_1()` would be a second quad over the whole panel for a
+        // 1 px line (see chatlist.rs); the line is drawn as its own child.
+        .child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .w(px(1.0))
+                .h_full()
+                .bg(theme.colors.divider.rgba()),
+        )
         .child(card)
         .child(options);
 
@@ -164,11 +173,16 @@ pub fn render(
         .overflow_hidden()
         .occlude()
         .child(
+            // The panel is opaque and covers `panel_width - offset` pixels from
+            // the left, so dimming the rest of the screen is enough: a
+            // full-size scrim spent a whole screen of blended pixels to darken
+            // the area the panel then painted over.
             div()
                 .absolute()
                 .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
+                .right(px(0.0))
+                .h_full()
+                .left(px(panel_width - offset))
                 .bg(Rgba {
                     r: 0.0,
                     g: 0.0,

@@ -112,11 +112,11 @@ fn panel(
                 .gap(px(theme.metrics.spacing))
                 .px(px(theme.metrics.spacing))
                 .py(px(theme.metrics.small_spacing / 2.0 + 2.0))
-                .bg(if is_active {
-                    theme.colors.selected.rgba()
-                } else {
-                    theme.colors.chat_list.rgba()
-                })
+                // The panel behind the list already paints `chat_list`, so a
+                // row only has to paint the selected one: a full-width fill
+                // per visible row was 19 screens' worth of overdraw over the
+                // panel colour, and the hover style still covers the rest.
+                .when(is_active, |row| row.bg(theme.colors.selected.rgba()))
                 .hover(|style| style.bg(theme.colors.hover.rgba()))
                 .on_click(view_listener(
                     &view,
@@ -163,12 +163,25 @@ fn panel(
     div()
         .flex()
         .flex_col()
+        .relative()
         .flex_shrink_0()
         .w(px(width))
         .h_full()
         .bg(theme.colors.chat_list.rgba())
+        // A border is painted as a second quad over the whole element with
+        // `border_widths`, so `border_r_1()` on this panel was another
+        // full-height quad for a 1 px line. An absolutely positioned line
+        // covers the same pixels for 1/width of the fill.
         .when(desktop, |this| {
-            this.border_r_1().border_color(theme.colors.divider.rgba())
+            this.child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(theme.colors.divider.rgba()),
+            )
         })
         .child(rows)
         .child(

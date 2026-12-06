@@ -3376,26 +3376,21 @@ impl Render for MainView {
             cx.listener(MainView::dismiss_text_input),
         );
 
-        // Android has no window blur or per-pixel compositing behind the
-        // surface: the window is opaque, so a theme whose `window_background`
-        // carries alpha would leave the margins undefined (usually black).
-        // Force the root fill opaque there; the alpha remains meaningful on
-        // desktop, where it feeds the window background mode.
-        let window_background = theme.colors.window_background.rgba();
-        #[cfg(target_os = "android")]
-        let window_background = {
-            let mut color = window_background;
-            color.a = 1.0;
-            color
-        };
-
-        let mut root = div()
+        // The root fill exists for the desktop window-background mode, where
+        // the shell does not cover the whole client area and the theme's
+        // `window_background` alpha is meaningful. Android's surface is opaque
+        // and the top bar plus whichever pane is mounted already paint every
+        // pixel, so on Android the fill was a full-screen quad (2.5M device
+        // pixels) that the next layer always covered: pure overdraw per frame.
+        let root = div()
             .relative()
             .flex()
             .flex_col()
             .w_full()
-            .h(px(content_height))
-            .bg(window_background)
+            .h(px(content_height));
+        #[cfg(not(target_os = "android"))]
+        let root = root.bg(theme.colors.window_background.rgba());
+        let mut root = root
             .text_color(theme.colors.text_primary.rgba())
             .text_size(px(theme.metrics.font_size))
             .on_key_down(cx.listener(MainView::root_key))
