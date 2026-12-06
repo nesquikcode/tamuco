@@ -196,3 +196,44 @@ adb push skip.txt /sdcard/Android/data/dev.tamuco.client/files/gpui_skip
 `/data/local/tmp/tamuco_skip` is tried as a second location. Both are read once
 at renderer creation, so the app must be restarted after changing them; clearing
 the property or deleting the file restores the normal renderer.
+
+## Plain opaque quads: no blending, no per-pixel instance read, no masked area
+
+`fs_quad` reads the 160-byte instance record again for every covered pixel
+(`load_quad(quad_id)`, `shaders.wgsl:571`) for fields the vertex stage could
+have forwarded, then runs two branch chains, a border switch and a blend for
+what is often a flat fill. Every quad pipeline also has
+`blend: Some(...)` unconditionally, so a fully opaque fill still reads the
+destination. For a plain rectangle none of that can change the result.
+
+Changes:
+
+- `shaders.wgsl`: `vs_quad_solid` / `fs_quad_solid` — the colour is converted
+  once per instance in the vertex stage and carried as a flat varying; the
+  fragment stage returns it.
+- `wgpu_renderer.rs`: `QuadKind` and `prepare_quads` classify every quad of the
+  frame once on the CPU. A quad is `Solid` when its background is a solid
+  colour with alpha ≥ 1, it has no border width and no corner radius; it is
+  `Hidden` when `bounds ∩ content_mask` is empty.
+- `Solid` quads additionally get their `bounds` replaced with
+  `bounds ∩ content_mask`. A filled axis-aligned rectangle is the one primitive
+  where clipping the geometry is exact: without a radius or a border, every
+  pixel's colour depends only on `bounds`.
+- A second pipeline `quads_solid` uses those entry points with `blend: None`
+  (`over` with alpha 1 replaces the destination, so the pixels are identical).
+- `record_frame` splits the quad batch into contiguous runs of equal
+  `QuadKind` and draws each with its pipeline. Splitting a batch cannot reorder
+  anything, and `Hidden` runs are skipped entirely.
+
+Why this is exact: for a solid opaque, unrounded, borderless quad the general
+shader's fast paths already return `blend_color(solid, 1.0)` for every interior
+pixel and read the same bytes from the instance; the mask only turns those
+pixels into `discard`. Replacing the whites with the clipped bounds and writing
+the same colour without blending produces the same target pixels.
+
+Cost: one `Vec<Quad>` (160 bytes per quad, ~32 KB for 200 quads) and one
+`Vec<QuadKind>` per frame, plus one `set_pipeline` per run.
+
+Measurement: `probe_scene` still reports the composed scene, so `q`/`M` stay
+comparable between builds. On the theme screen ~10M of the 20-25M shaded
+pixels are plain fills, which is where the win should show up in `probe_gpu`.

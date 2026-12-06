@@ -561,6 +561,34 @@ fn vs_quad(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
     return out;
 }
 
+// Tamuco: a quad that is a flat opaque colour, unrounded, borderless and
+// already clipped to its content mask on the CPU. The general `fs_quad` reads
+// the 160-byte instance record again for every covered pixel (fields the vertex
+// stage could have forwarded) and runs the corner/border branches; for a plain
+// fill none of that can change the result. This path carries the colour as a
+// flat varying and is drawn with blending disabled, which is exact because
+// `over` with alpha 1 replaces the destination.
+struct QuadSolidVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+}
+
+@vertex
+fn vs_quad_solid(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadSolidVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let quad = load_quad(instance_id);
+
+    var out = QuadSolidVarying();
+    out.position = to_device_position(unit_vertex, quad.bounds);
+    out.color = blend_color(hsla_to_rgba(quad.background.solid), 1.0);
+    return out;
+}
+
+@fragment
+fn fs_quad_solid(input: QuadSolidVarying) -> @location(0) vec4<f32> {
+    return input.color;
+}
+
 @fragment
 fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     // Alpha clip first, since we don't have `clip_distance`.

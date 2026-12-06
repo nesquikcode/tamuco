@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch,
+    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch, Quad,
     ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
@@ -127,6 +127,9 @@ pub struct WgpuSurfaceConfig {
 
 struct WgpuPipelines {
     quads: wgpu::RenderPipeline,
+    /// Tamuco: plain opaque quads, drawn without blending and without reading
+    /// the instance record per pixel.
+    quads_solid: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_rasterization: wgpu::RenderPipeline,
     paths: wgpu::RenderPipeline,
@@ -151,6 +154,9 @@ struct InstanceBinding {
 
 struct InstanceBindings {
     quads: InstanceBinding,
+    /// Per quad of `scene.quads`, in the same order, so the draw loop can split
+    /// the batch into runs that a cheaper pipeline can handle.
+    quad_kinds: Vec<QuadKind>,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -1141,6 +1147,25 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        // Tamuco: the same instance data, shaded by a shader that has no
+        // per-pixel work and no blending. Only quads that `prepare_quads`
+        // classifies as a plain opaque fill are drawn with it.
+        let quads_solid = create_pipeline(
+            "quads_solid",
+            "vs_quad_solid",
+            "fs_quad_solid",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(wgpu::ColorTargetState {
+                blend: None,
+                ..color_target.clone()
+            })],
+            1,
+            &shader_module,
+        );
+
         let shadows = create_pipeline(
             "shadows",
             "vs_shadow",
@@ -1276,6 +1301,7 @@ impl WgpuRendererCore {
 
         WgpuPipelines {
             quads,
+            quads_solid,
             shadows,
             path_rasterization,
             paths,
@@ -1943,10 +1969,14 @@ impl WgpuRendererCore {
                         if self.rendering_params.skip.quads {
                             continue;
                         }
-                        self.draw_instances(
+                        // The batch mixes plain opaque fills with everything
+                        // else, and the two need different pipelines, so it is
+                        // drawn as the runs of equal `QuadKind` it consists of.
+                        // Splitting the batch cannot reorder anything.
+                        self.draw_quads(
                             &instance_bindings.quads,
-                            &self.resources().pipelines.quads,
-                            instance_range(range),
+                            &instance_bindings.quad_kinds,
+                            range,
                             &mut pass,
                         )
                     }
@@ -2073,12 +2103,10 @@ impl WgpuRendererCore {
         scene: &Scene,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
+        let (quads, quad_kinds) = prepare_quads(scene);
         Ok(InstanceBindings {
-            quads: self.write_instance_binding(
-                "quads_bind_group",
-                instance_offset,
-                &scene.quads,
-            )?,
+            quads: self.write_instance_binding("quads_bind_group", instance_offset, &quads)?,
+            quad_kinds,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -2194,6 +2222,48 @@ impl WgpuRendererCore {
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
         );
+    }
+
+    /// Draws a run of quads that share one `QuadKind`, with the pipeline that
+    /// kind needs. Every run keeps its position in the batch, so the visible
+    /// order of `over`-composited primitives does not change.
+    fn draw_quads(
+        &self,
+        instances: &InstanceBinding,
+        kinds: &[QuadKind],
+        range: Range<usize>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let kind_at = |index: usize| kinds.get(index).copied().unwrap_or(QuadKind::General);
+        let mut run_start = range.start;
+        let mut run_kind = kind_at(range.start);
+        for index in range.clone() {
+            let kind = kind_at(index);
+            if kind == run_kind {
+                continue;
+            }
+            self.draw_quad_run(instances, run_kind, run_start..index, pass);
+            run_start = index;
+            run_kind = kind;
+        }
+        self.draw_quad_run(instances, run_kind, run_start..range.end, pass);
+    }
+
+    fn draw_quad_run(
+        &self,
+        instances: &InstanceBinding,
+        kind: QuadKind,
+        range: Range<usize>,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) {
+        let pipeline = match kind {
+            // A quad whose visible area is empty is not drawn at all; skipping
+            // it is exact because it could not change a pixel.
+            QuadKind::Hidden => return,
+            QuadKind::General => &self.resources().pipelines.quads,
+            QuadKind::Solid => &self.resources().pipelines.quads_solid,
+        };
+        self.draw_instances(instances, pipeline, instance_range(range), pass);
     }
 
     fn draw_sprites(
@@ -3036,6 +3106,65 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
     }
+}
+
+/// How one quad of the frame is drawn, decided once on the CPU.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuadKind {
+    /// Rounded, bordered, gradient, patterned or translucent: the general
+    /// shader, with its per-pixel instance read and blending.
+    General,
+    /// A flat opaque fill with no border and no corner radius. Its bounds are
+    /// replaced with `bounds ∩ content_mask`, so only the visible part is
+    /// rasterized, and it is drawn by the no-blend pipeline: `over` with alpha
+    /// 1 replaces the destination, so the result is identical.
+    Solid,
+    /// Nothing of it falls inside its content mask, so it cannot change a pixel.
+    Hidden,
+}
+
+/// Classifies every quad of `scene` and clips the plain opaque ones to their
+/// content mask. Returns the instance data to upload and one kind per instance,
+/// in the same order, so `draw_quads` can split the batch into runs.
+fn prepare_quads(scene: &Scene) -> (Vec<Quad>, Vec<QuadKind>) {
+    let mut quads = Vec::with_capacity(scene.quads.len());
+    let mut kinds = Vec::with_capacity(scene.quads.len());
+    for quad in &scene.quads {
+        // `as_solid` is `None` for a gradient or a pattern; a translucent solid
+        // still has to blend with what is under it.
+        let opaque = quad
+            .background
+            .as_solid()
+            .is_some_and(|color| color.a >= 1.0);
+        let unrounded = quad.corner_radii.top_left.0 == 0.0
+            && quad.corner_radii.top_right.0 == 0.0
+            && quad.corner_radii.bottom_left.0 == 0.0
+            && quad.corner_radii.bottom_right.0 == 0.0;
+        let borderless = quad.border_widths.top.0 == 0.0
+            && quad.border_widths.right.0 == 0.0
+            && quad.border_widths.bottom.0 == 0.0
+            && quad.border_widths.left.0 == 0.0;
+        if !(opaque && unrounded && borderless) {
+            quads.push(*quad);
+            kinds.push(QuadKind::General);
+            continue;
+        }
+
+        // A filled axis-aligned rectangle is the one primitive where clipping
+        // the geometry to the mask is exact: no radius and no border means the
+        // colour of every pixel depends only on `bounds`.
+        let visible = quad.bounds.intersect(&quad.content_mask.bounds);
+        if visible.size.width.0 <= 0.0 || visible.size.height.0 <= 0.0 {
+            quads.push(*quad);
+            kinds.push(QuadKind::Hidden);
+            continue;
+        }
+        let mut clipped = *quad;
+        clipped.bounds = visible;
+        quads.push(clipped);
+        kinds.push(QuadKind::Solid);
+    }
+    (quads, kinds)
 }
 
 fn instance_range(range: Range<usize>) -> Range<u32> {
