@@ -133,11 +133,20 @@ so the loop pays two display intervals per frame (2 × 16.7 ≈ 33 ms). The user
 sees this as 100-150 ms of latency: at 35 ms per frame the three- or four-image
 pipeline is about three frames deep. Asking for a fourth image
 (`desired_maximum_frame_latency = 3`) did not lift the wait — the depth of the
-Android buffer queue, not the swapchain image count, is what runs out. The
-renderer now prefers `PresentMode::Immediate` on Android (falling back to
-`Fifo`), so `acquire`/`present` stop blocking and only the platform pacer gates
-the frame. See
-`vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` for the frame-time series.
+Android buffer queue, not the swapchain image count, is what runs out.
+
+**Measured outcome (build `470ef04`).** The device Vulkan surface advertises
+only `present modes=[Mailbox, Fifo]`, so the renderer's `Immediate` preference
+falls back to `Fifo` and nothing changes. The new probe numbers point away from
+the swapchain anyway: after draining every queued submission
+(`probe_drain = 102-109 ms` — a three-deep queue at ~35 ms per frame), one frame
+still costs `probe_gpu = 34-37 ms`, which is *exactly* the observed
+`interval = 35.0-35.6 ms` (`fps = 28.6 = 1000/35`), while the CPU still encodes
+it in `render = 1.1 ms` and `present` takes 1 ms. The loop is therefore not
+paying two vsyncs: it is waiting for a GPU that needs ~35 ms per frame. Fixing
+the present mode or the image count cannot help; the frame itself has to get
+cheaper. Confirm with a GPU trace (section 7) before changing renderer
+behaviour.
 
 
 **P3. The window is always opaque, but the renderer clears to transparent.**
@@ -450,9 +459,51 @@ Useful commands (user runs them, no GUI automation):
 
 ```
 adb logcat -s tamuco:V gpui_mobile:V
-adb shell atrace -t 10 gfx view sched freq -a <package>
+adb shell dumpsys SurfaceFlinger --list
 adb shell dumpsys SurfaceFlinger --latency <surface-name>
 ```
+
+`--latency` prints three timestamps per frame — desired present, actual
+present, buffer ready. `ready -> actual` is the real end-to-end latency and
+`desired - ready` is how early the client finished, so one command already
+shows whether the frames are late *and* how deep the queue is.
+
+### Perfetto timeline
+
+`docs/perfetto-android.cfg` records 20 s of `sched`, CPU/GPU clocks, dma-fence
+signals and the SurfaceFlinger frame timeline, for release builds with no app
+changes:
+
+```
+adb push docs\perfetto-android.cfg /data/local/tmp/tamuco-perfetto.cfg
+adb shell perfetto --txt -c /data/local/tmp/tamuco-perfetto.cfg -o /data/misc/perfetto-traces/tamuco.pftrace
+adb pull /data/misc/perfetto-traces/tamuco.pftrace target\perfetto\tamuco.pftrace
+```
+
+Start the recording first, then animate on the phone for the whole 20 s. Open
+the pulled file in <https://ui.perfetto.dev>, or query it offline:
+
+```python
+from perfetto.trace_processor import TraceProcessor
+
+tp = TraceProcessor(trace="target/perfetto/tamuco.pftrace")
+for row in tp.query("""
+    select ts, dur, layer_name, present_type, jank_type, on_time_finish
+    from actual_frame_timeline_slice
+    where layer_name like '%amuco%'
+    order by ts desc limit 20
+"""):
+    print(row)
+```
+
+What each track answers:
+
+| track | question |
+| --- | --- |
+| `actual_frame_timeline_slice` (`present_type`, `jank_type`, `on_time_finish`) | is the frame presented at its expected vsync, and is the deadline missed by the app or by SurfaceFlinger? |
+| `fence/fence_signaled` | when the buffer written by the GPU becomes usable: consistently late = GPU bound |
+| `power/gpu_frequency` | is the GPU at its top clock or down-clocked (DVFS/thermal)? |
+| `sched/sched_switch` on the `gpui-android` thread | is the main thread blocked in `acquire`, and for how long per frame? |
 
 Success criteria: an empty chat list with the drawer sliding must hold 60 fps
 (16.7 ms p95) and a dialog opening must not exceed one dropped frame.
@@ -487,9 +538,12 @@ choose the real fix.
   ~1 ms) but `acquire` then waited a whole interval for a free image, so the
   loop paid the pacer's vsync *and* the swapchain's. A fourth image did not
   help: the Android buffer queue is the limit, not the image count.
-- **Done:** Android now prefers `PresentMode::Immediate` (FIFO when the driver
-  does not advertise it) so the swapchain never blocks and the pacer is the
-  single gate. The creation log prints the supported modes and the pick.
+- **Done:** Android prefers `PresentMode::Immediate` (FIFO when the driver does
+  not advertise it) so the swapchain never blocks and the pacer is the single
+  gate. The creation log prints the supported modes and the pick.
+- **Measured:** this realme 8i advertises only `[Mailbox, Fifo]`, so it stays on
+  FIFO, and the drained `probe_gpu = 35 ms` now matches `interval` exactly —
+  the frame is GPU bound, not swapchain bound.
 - **Measured:** `probe_gpu` is not the scene's GPU cost while the swapchain
   blocks — it also waits for the gated submission, so it tracks queue depth
   rather than shader time. The probe now drains the queue first
