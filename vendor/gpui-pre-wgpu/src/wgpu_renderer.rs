@@ -159,6 +159,9 @@ struct InstanceBindings {
     /// Per quad of `scene.quads`, in the same order, so the draw loop can split
     /// the batch into runs that a cheaper pipeline can handle.
     quad_kinds: Vec<QuadKind>,
+    /// Per quad of `scene.quads`, in the same order: its content mask as a
+    /// rectangle, which becomes the scissor of the run it belongs to.
+    quad_masks: Vec<Bounds<ScaledPixels>>,
     shadows: InstanceBinding,
     underlines: InstanceBinding,
     monochrome_sprites: InstanceBinding,
@@ -264,6 +267,10 @@ enum RendererState {
 #[derive(Default)]
 struct SceneSummary {
     quads: (u32, f64),
+    /// Pixels the quad batch rasterizes without a scissor: `bounds` clipped to
+    /// the target but not to the content mask. The gap to `quads.1` is the area
+    /// the mask discards, which `set_scissor_rect` can now stop shading.
+    raster_quads: f64,
     /// `quads` split by what the fragment stage has to do for them: plain
     /// opaque, plain translucent (blended), and everything else (rounded,
     /// bordered, gradient or patterned). The areas add up to `quads.1`, so a
@@ -294,16 +301,26 @@ struct QuadSummary {
 }
 
 impl SceneSummary {
-    fn of(scene: &Scene) -> Self {
+    fn of(scene: &Scene, target: Size<DevicePixels>) -> Self {
         fn visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> f64 {
             let clipped = bounds.intersect(mask);
             (clipped.size.width.0 as f64).max(0.0) * (clipped.size.height.0 as f64).max(0.0)
         }
 
+        let (target_width, target_height) = (target.width.0 as f32, target.height.0 as f32);
+        let on_target = |bounds: &Bounds<ScaledPixels>| {
+            let left = bounds.origin.x.0.max(0.0);
+            let top = bounds.origin.y.0.max(0.0);
+            let right = (bounds.origin.x.0 + bounds.size.width.0).min(target_width);
+            let bottom = (bounds.origin.y.0 + bounds.size.height.0).min(target_height);
+            ((right - left).max(0.0) as f64) * ((bottom - top).max(0.0) as f64)
+        };
+
         let mut summary = Self::default();
         for quad in &scene.quads {
             let area = visible(&quad.bounds, &quad.content_mask.bounds);
             summary.quads = (summary.quads.0 + 1, summary.quads.1 + area);
+            summary.raster_quads += on_target(&quad.bounds);
             let class = match quad_class(quad) {
                 QuadClass::Plain => &mut summary.plain_quads,
                 QuadClass::Translucent => &mut summary.translucent_quads,
@@ -367,9 +384,10 @@ impl std::fmt::Display for SceneSummary {
 
         write!(
             f,
-            "q{}/{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
+            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
             self.quads.0,
             mpx(self.quads.1),
+            mpx(self.raster_quads),
             self.plain_quads.0,
             mpx(self.plain_quads.1),
             self.translucent_quads.0,
@@ -1629,7 +1647,7 @@ impl WgpuRenderer {
             height: DevicePixels(frame.texture.height() as i32),
         };
         if probing {
-            self.frame_stats.probe_scene = Some(SceneSummary::of(scene));
+            self.frame_stats.probe_scene = Some(SceneSummary::of(scene, size));
         }
         let frame_view = frame
             .texture
@@ -1951,7 +1969,7 @@ impl WgpuRendererCore {
             bytemuck::bytes_of(&gamma_params),
         );
 
-        self.record_frame(scene, target_view, clear_color)
+        self.record_frame(scene, target_view, size, clear_color)
             .inspect_err(|_| {
                 // Queue writes are staged before encoding; flush them even if the frame fails.
                 self.resources.queue.submit(std::iter::empty());
@@ -1962,6 +1980,7 @@ impl WgpuRendererCore {
         &mut self,
         scene: &Scene,
         frame_view: &wgpu::TextureView,
+        size: Size<DevicePixels>,
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
         let mut instance_offset = 0;
@@ -2017,9 +2036,14 @@ impl WgpuRendererCore {
                         self.draw_quads(
                             &instance_bindings.quads,
                             &instance_bindings.quad_kinds,
+                            &instance_bindings.quad_masks,
+                            size,
                             range,
                             &mut pass,
-                        )
+                        );
+                        // Only quads carry a scissor; every other batch covers
+                        // whatever it covers, as before.
+                        pass.set_scissor_rect(0, 0, size.width.0 as u32, size.height.0 as u32);
                     }
                     PrimitiveBatch::Shadows(range) => {
                         if self.rendering_params.skip.shadows {
@@ -2145,9 +2169,11 @@ impl WgpuRendererCore {
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
         let (quads, quad_kinds) = prepare_quads(scene);
+        let quad_masks = quads.iter().map(|quad| quad.content_mask.bounds).collect();
         Ok(InstanceBindings {
             quads: self.write_instance_binding("quads_bind_group", instance_offset, &quads)?,
             quad_kinds,
+            quad_masks,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -2265,35 +2291,44 @@ impl WgpuRendererCore {
         );
     }
 
-    /// Draws a run of quads that share one `QuadKind`, with the pipeline that
-    /// kind needs. Every run keeps its position in the batch, so the visible
-    /// order of `over`-composited primitives does not change.
+    /// Draws a batch of quads. A run is a maximal span of quads that share both
+    /// a `QuadKind` and a scissor, so one draw call can serve them; every run
+    /// keeps its position in the batch, so the visible order of
+    /// `over`-composited primitives does not change.
     fn draw_quads(
         &self,
         instances: &InstanceBinding,
         kinds: &[QuadKind],
+        masks: &[Bounds<ScaledPixels>],
+        target: Size<DevicePixels>,
         range: Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
         let kind_at = |index: usize| kinds.get(index).copied().unwrap_or(QuadKind::General);
-        let mut run_start = range.start;
-        let mut run_kind = kind_at(range.start);
+        let scissor_at = |index: usize| masks.get(index).and_then(|mask| scissor_for(mask, target));
+        let mut run: Option<(QuadKind, Option<[u32; 4]>, usize)> = None;
         for index in range.clone() {
             let kind = kind_at(index);
-            if kind == run_kind {
-                continue;
+            let scissor = scissor_at(index);
+            match run {
+                Some((run_kind, run_scissor, _)) if run_kind == kind && run_scissor == scissor => {}
+                Some((run_kind, run_scissor, run_start)) => {
+                    self.draw_quad_run(instances, run_kind, run_scissor, run_start..index, pass);
+                    run = Some((kind, scissor, index));
+                }
+                None => run = Some((kind, scissor, index)),
             }
-            self.draw_quad_run(instances, run_kind, run_start..index, pass);
-            run_start = index;
-            run_kind = kind;
         }
-        self.draw_quad_run(instances, run_kind, run_start..range.end, pass);
+        if let Some((run_kind, run_scissor, run_start)) = run {
+            self.draw_quad_run(instances, run_kind, run_scissor, run_start..range.end, pass);
+        }
     }
 
     fn draw_quad_run(
         &self,
         instances: &InstanceBinding,
         kind: QuadKind,
+        scissor: Option<[u32; 4]>,
         range: Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
     ) {
@@ -2306,6 +2341,12 @@ impl WgpuRendererCore {
             QuadKind::Solid => &self.resources().pipelines.quads_solid,
             QuadKind::SolidBlended => &self.resources().pipelines.quads_solid_blend,
         };
+        // Every pixel of the run is outside its content mask, so the fragment
+        // stage would discard all of them.
+        let Some([x, y, width, height]) = scissor else {
+            return;
+        };
+        pass.set_scissor_rect(x, y, width, height);
         self.draw_instances(instances, pipeline, instance_range(range), pass);
     }
 
@@ -3206,6 +3247,33 @@ fn quad_class(quad: &Quad) -> QuadClass {
     }
 }
 
+/// The pixel rectangle a content mask lets through, expanded outwards to whole
+/// pixels (a partially covered pixel still runs its fragment) and clamped to the
+/// target. `None` when the mask misses the target entirely.
+///
+/// `set_scissor_rect` and the shader's mask test clip to the same rectangle, so
+/// using the latter as the former cannot change a single pixel: the scissor
+/// only stops the rasterizer from shading pixels the shader would discard.
+fn scissor_for(mask: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> Option<[u32; 4]> {
+    let left = mask.origin.x.0.floor().max(0.0);
+    let top = mask.origin.y.0.floor().max(0.0);
+    let right = (mask.origin.x.0 + mask.size.width.0)
+        .ceil()
+        .min(target.width.0 as f32);
+    let bottom = (mask.origin.y.0 + mask.size.height.0)
+        .ceil()
+        .min(target.height.0 as f32);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some([
+        left as u32,
+        top as u32,
+        (right - left) as u32,
+        (bottom - top) as u32,
+    ])
+}
+
 /// Whether `cover` contains all of `bounds`.
 fn covers(cover: &Bounds<ScaledPixels>, bounds: &Bounds<ScaledPixels>) -> bool {
     let cover_left = cover.origin.x.0;
@@ -3821,5 +3889,71 @@ mod tests {
                 33.0_f32.to_bits(),
             ]
         );
+    }
+
+    /// The scissor must be a superset of the pixels the shader keeps, so it may
+    /// only ever be rounded outwards and clamped to the target.
+    #[test]
+    fn scissor_expands_outwards_and_clamps_to_the_target() {
+        let target = Size {
+            width: DevicePixels(100),
+            height: DevicePixels(100),
+        };
+        let mask = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        };
+
+        assert_eq!(
+            scissor_for(&mask(10.0, 20.0, 30.0, 40.0), target),
+            Some([10, 20, 30, 40])
+        );
+        // A fraction of a pixel still runs its fragment, so the rect grows.
+        assert_eq!(
+            scissor_for(&mask(1.2, 2.7, 2.5, 0.4), target),
+            Some([1, 2, 3, 2])
+        );
+        // Negative origin and an overhanging far edge.
+        assert_eq!(
+            scissor_for(&mask(-5.5, -0.5, 20.0, 20.0), target),
+            Some([0, 0, 15, 20])
+        );
+        assert_eq!(
+            scissor_for(&mask(90.0, 90.0, 40.0, 40.0), target),
+            Some([90, 90, 10, 10])
+        );
+        // Nothing of the mask falls inside the target: the shader would discard
+        // every pixel of the quad, so there is no rect to draw.
+        assert_eq!(scissor_for(&mask(100.0, 0.0, 10.0, 10.0), target), None);
+        assert_eq!(scissor_for(&mask(-10.0, 0.0, 10.0, 10.0), target), None);
+        assert_eq!(scissor_for(&mask(0.0, 0.0, 0.0, 10.0), target), None);
+    }
+
+    /// A quad that a later opaque quad clips to nothing must not be drawn, and
+    /// one that is only partly covered must keep its visible rect.
+    #[test]
+    fn opaque_covers_hide_only_fully_covered_quads() {
+        let bounds = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        };
+        let full = bounds(0.0, 0.0, 100.0, 100.0);
+
+        assert!(covers(&full, &bounds(10.0, 10.0, 20.0, 20.0)));
+        assert!(covers(&full, &full));
+        assert!(!covers(&bounds(50.0, 0.0, 50.0, 100.0), &full));
+        assert!(!covers(&full, &bounds(0.0, 0.0, 100.5, 100.0)));
     }
 }

@@ -709,6 +709,28 @@ so a slow frame names the scrim (`qb`) or the borders (`qc`) instead of leaving
 them inside one number. The next measurement on the theme page should be read as
 `q…,qo…,qb…,qc…` plus the six `probe quad` lines and `probe_gpu`.
 
+### 7.5 Round three: masks as scissors
+
+The `content_mask` of a primitive is a `discard` in the fragment shader: the
+rasterizer still runs every fragment of the full bounds, and only then the
+shader throws most of them away. For a scrolled page that is the dominant waste
+— on the theme screen the panel background is a 984x3661 quad of which about
+2.2M of 3.6M pixels are outside the viewport — so `prepare_quads` now also
+returns each quad's mask rectangle and the draw loop sets it as the run's
+scissor.
+
+`scissor_for` expands the mask to whole pixels outwards (`floor` the origin,
+`ceil` the far edge) and clamps it to the target, so the scissor is a superset of
+the pixels the shader keeps; a run whose mask misses the target entirely is
+skipped, because every one of its fragments would be discarded. Runs now split
+on `(QuadKind, scissor)` instead of `QuadKind` alone, which costs an extra draw
+call only where neighbouring quads sit in different scroll views.
+
+`probe_scene` gained `qx`: the quad area clipped to the target but *not* to the
+mask. `q` is the area after masks, so `qx - q` is exactly the area the scissor
+removes from rasterization; when it is small, the remaining cost is real
+shading rather than clipped-away geometry.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -751,8 +773,8 @@ them inside one number. The next measurement on the theme page should be read as
   construction and worth an estimated 10-15 ms on the theme screen; verify with
   `probe_gpu` and the `probe quad` lines rather than by eye.
   **Done:** plain quads, plain translucent quads (blend, cheap shader) and
-  opaque-cover culling are in (§7.4). A scissor is still open: the mask is a
-  shader discard, so a complex quad in a scroll view still rasterizes its full
+  opaque-cover culling are in (§7.4); the content mask is now a real scissor
+  (§7.5), so a complex quad in a scroll view no longer rasterizes its full
   bounds.
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**

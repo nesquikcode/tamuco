@@ -278,3 +278,38 @@ Expected: on a dialog the scrim and all flat panel/field fills leave the general
 shader; stacked opaque backgrounds (a pane behind a panel) are dropped entirely.
 Nothing changes visually, so a diff of two screenshots at the same scroll offset
 should be empty; a non-empty diff means the classification is wrong.
+
+## The content mask as a scissor
+
+`content_mask` used to be only a `discard` in the fragment stage: a scrolled
+panel's bounds are rasterized in full and the shader throws away the pixels
+outside the mask afterwards. On the theme screen the settings panel is a
+984x3661 quad, so ~1.4M of its 3.6M pixels were shaded for nothing, and the same
+held for its border quads.
+
+### `src/wgpu_renderer.rs`
+
+- `InstanceBindings::quad_masks`: per quad, the `ContentMask` bounds, in the same
+  order as `quad_kinds`, filled by `write_instances` from the prepared quads.
+- `scissor_for(mask, target)`: the mask as a pixel rect, expanded outwards to
+  whole pixels (`floor` the origin, `ceil` the far edge) and clamped to the
+  target. `None` when the rect is empty, i.e. when the mask misses the target.
+- `draw_quads` now takes the masks and the target size, and splits a batch into
+  runs of equal `(QuadKind, scissor)`. `draw_quad_run` sets the run's scissor and
+  returns without drawing when the run's scissor is `None`.
+- `record_frame` resets the scissor to the full target after each quad batch,
+  because no other batch sets one.
+- `SceneSummary::of(scene, target)` gained `qx`: quad area clipped to the target
+  but not to the mask, printed next to `q`. `qx - q` is the area the scissor
+  stops shading.
+
+Why this is exact: `set_scissor_rect` drops fragments whose pixel lies outside
+the rect, and the shader already drops fragments whose pixel lies outside the
+mask. The rect is a superset of the mask (outward rounding, clamped to the
+target), so the two clips remove the same fragments. Where the two disagree, the
+scissor is the *looser* one, and the shader still has the final say. A run whose
+rect is empty would be discarded in full, so skipping the draw is exact too.
+
+Cost: one `Bounds<ScaledPixels>` per quad per frame (16 bytes) and one scissor
+state set per run where the mask changes; runs inside one scroll view share a
+mask, so the number of draw calls does not grow in the common case.
