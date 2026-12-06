@@ -29,6 +29,10 @@ pub struct ClientConfig {
     pub layout: LayoutConfig,
     pub compact: CompactConfig,
     pub appearance: AppearanceConfig,
+    /// Automatic attachment downloads (the Memory settings page).
+    pub memory: MemoryConfig,
+    /// Release channel used by the in-app update checker.
+    pub updates: UpdatesConfig,
     /// Default account profile shared by every server. Servers can override
     /// it with `ServerConfig::profile`.
     pub profile: ProfileConfig,
@@ -54,6 +58,8 @@ impl Default for ClientConfig {
             layout: LayoutConfig::default(),
             compact: CompactConfig::default(),
             appearance: AppearanceConfig::default(),
+            memory: MemoryConfig::default(),
+            updates: UpdatesConfig::default(),
             profile: ProfileConfig::default(),
             servers: Vec::new(),
             legacy_nickname: None,
@@ -163,6 +169,7 @@ impl ClientConfig {
         self.layout.normalize();
         self.compact.normalize();
         self.appearance.ui_scale = self.appearance.ui_scale.clamp(0.5, 3.0);
+        self.memory.normalize();
 
         let base = self
             .path
@@ -414,6 +421,54 @@ pub enum WindowBackground {
     Opaque,
     Transparent,
     Blurred,
+}
+
+/// Attachment download policy shown on the Memory settings page.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Files up to this many mebibytes download without a click. `0` turns
+    /// automatic downloads off; clicking a tile always downloads it.
+    pub auto_download_max_mb: u32,
+}
+
+pub const DEFAULT_AUTO_DOWNLOAD_MAX_MB: u32 = 10;
+pub const MAX_AUTO_DOWNLOAD_MAX_MB: u32 = 1024;
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            auto_download_max_mb: DEFAULT_AUTO_DOWNLOAD_MAX_MB,
+        }
+    }
+}
+
+impl MemoryConfig {
+    fn normalize(&mut self) {
+        self.auto_download_max_mb = self.auto_download_max_mb.min(MAX_AUTO_DOWNLOAD_MAX_MB);
+    }
+
+    /// Byte limit for automatic downloads; `0` means disabled.
+    pub fn auto_download_limit(&self) -> u64 {
+        u64::from(self.auto_download_max_mb) * 1024 * 1024
+    }
+}
+
+/// Release channel preference of the in-app updater.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    /// Tagged `v<semver>` releases only.
+    #[default]
+    Stable,
+    /// Every release, including `dev-*` pre-releases from `main`.
+    Dev,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub channel: UpdateChannel,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -716,5 +771,44 @@ mod tests {
         assert_eq!(config.layout.chat_list_ratio, 0.60);
         assert_eq!(config.layout.message_width_ratio, 1.0);
         assert!(config.servers[0].client_uuid.is_some());
+    }
+
+    #[test]
+    fn auto_download_defaults_to_ten_mebibytes() {
+        let config = ClientConfig::default();
+        assert_eq!(config.memory.auto_download_max_mb, 10);
+        assert_eq!(config.memory.auto_download_limit(), 10 * 1024 * 1024);
+        assert_eq!(config.updates.channel, UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn auto_download_limit_is_clamped() {
+        let mut config = ClientConfig::default();
+        config.memory.auto_download_max_mb = 10_000;
+        config.normalize();
+        assert_eq!(config.memory.auto_download_max_mb, MAX_AUTO_DOWNLOAD_MAX_MB);
+
+        config.memory.auto_download_max_mb = 0;
+        config.normalize();
+        assert_eq!(config.memory.auto_download_limit(), 0);
+    }
+
+    #[test]
+    fn old_configs_without_memory_and_updates_get_defaults() {
+        let config: ClientConfig =
+            serde_json::from_str(r#"{"appearance": {"ui_scale": 1.0}, "servers": []}"#)
+                .expect("old config must deserialize");
+        assert_eq!(config.memory.auto_download_max_mb, 10);
+        assert_eq!(config.updates.channel, UpdateChannel::Stable);
+    }
+
+    #[test]
+    fn update_channel_roundtrips_through_json() {
+        let mut config = ClientConfig::default();
+        config.updates.channel = UpdateChannel::Dev;
+        let encoded = serde_json::to_string(&config).unwrap();
+        let decoded: ClientConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.updates.channel, UpdateChannel::Dev);
+        assert!(encoded.contains("\"dev\""));
     }
 }

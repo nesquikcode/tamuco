@@ -90,6 +90,9 @@ pub fn bootstrap(cx: &mut App) {
     let net = std::sync::Arc::new(NetState::new(cx.global::<ClientConfig>()));
     net.start_all(cx.global::<ClientConfig>());
     cx.set_global(NetGlobal { net });
+
+    let channel = cx.global::<ClientConfig>().updates.channel;
+    crate::client::update::start(channel);
 }
 
 /// Opens the main window inside an already bootstrapped app context.

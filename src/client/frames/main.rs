@@ -20,7 +20,9 @@ use uuid::Uuid;
 
 use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::audio::AudioPlayer;
-use crate::client::config::{ClientConfig, ServerConfig, WindowBackground, sanitize_file_stem};
+use crate::client::config::{
+    ClientConfig, ServerConfig, UpdateChannel, WindowBackground, sanitize_file_stem,
+};
 use crate::client::frames::account_dialog::{self, AccountDialogDraft};
 use crate::client::frames::chat::{self, AudioUiState, PendingAttachment, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
@@ -119,6 +121,8 @@ pub struct MainView {
     settings_page: Option<SettingsPage>,
     /// Editable copy of the active theme while the appearance page is open.
     theme_edit: Option<settings::ThemeEditDraft>,
+    /// Last failure of a settings toggle that writes the config.
+    settings_error: Option<String>,
     /// Right-side settings drawer.
     menu_open: bool,
     menu_anim: Tween,
@@ -220,6 +224,7 @@ impl MainView {
             server_settings_open: false,
             settings_page: None,
             theme_edit: None,
+            settings_error: None,
             menu_open: false,
             menu_anim: Tween::new(0.0),
             #[cfg(feature = "debug-overlay")]
@@ -1393,8 +1398,92 @@ impl MainView {
         cx.notify();
     }
 
+    /// Persists the automatic download threshold. `0` turns it off.
+    pub fn set_auto_download_max_mb(
+        &mut self,
+        value: u32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let error = {
+            let config = cx.global_mut::<ClientConfig>();
+            let previous = config.memory.auto_download_max_mb;
+            config.memory.auto_download_max_mb = value;
+            config.normalize();
+            match config.save() {
+                Ok(()) => None,
+                Err(err) => {
+                    config.memory.auto_download_max_mb = previous;
+                    Some(err.to_string())
+                }
+            }
+        };
+
+        match error {
+            Some(err) => self.settings_error = Some(format!("failed to save config: {err}")),
+            None => {
+                self.settings_error = None;
+                let limit = cx.global::<ClientConfig>().memory.auto_download_limit();
+                cx.global::<NetGlobal>().net.set_auto_download_limit(limit);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Switches the updater between stable and dev releases.
+    pub fn set_update_channel(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        let error = {
+            let config = cx.global_mut::<ClientConfig>();
+            let previous = config.updates.channel;
+            config.updates.channel = channel;
+            match config.save() {
+                Ok(()) => None,
+                Err(err) => {
+                    config.updates.channel = previous;
+                    Some(err.to_string())
+                }
+            }
+        };
+
+        match error {
+            Some(err) => self.settings_error = Some(format!("failed to save config: {err}")),
+            None => {
+                self.settings_error = None;
+                crate::client::update::start(channel);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Starts downloading the release the drawer is offering.
+    pub fn download_update(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let crate::client::update::UpdateStatus::Available(release) =
+            crate::client::update::status()
+        {
+            crate::client::update::download(release);
+        }
+        cx.notify();
+    }
+
+    /// Retries a failed update check from the drawer.
+    pub fn retry_update_check(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::client::update::check();
+        cx.notify();
+    }
+
     fn close_settings_overlay(&mut self) {
         if let Some(page) = self.settings_page.take() {
+            self.settings_error = None;
             self.start_overlay_close(ClosingOverlay::Settings(page));
         }
     }
@@ -3495,6 +3584,7 @@ impl Render for MainView {
                 layout,
                 page,
                 self.theme_edit.as_ref(),
+                self.settings_error.as_deref(),
                 appear,
                 cx,
             ));
@@ -3560,6 +3650,7 @@ impl Render for MainView {
                         layout,
                         *page,
                         self.theme_edit.as_ref(),
+                        self.settings_error.as_deref(),
                         appear,
                         cx,
                     ));

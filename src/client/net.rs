@@ -9,7 +9,10 @@ use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -248,6 +251,8 @@ pub struct NetState {
     downloads: Mutex<Vec<DownloadJob>>,
     /// Last upload/download failure per server and digest.
     file_errors: Mutex<HashMap<(usize, String), String>>,
+    /// Files up to this size download without a click; `0` disables that.
+    auto_download_limit: AtomicU64,
 }
 
 /// Where per-server keys and the downloaded-file cache live.
@@ -331,6 +336,7 @@ impl NetState {
             local_files: Mutex::new(HashMap::new()),
             downloads: Mutex::new(Vec::new()),
             file_errors: Mutex::new(HashMap::new()),
+            auto_download_limit: AtomicU64::new(config.memory.auto_download_limit()),
         }
     }
 
@@ -1115,6 +1121,39 @@ impl NetState {
         true
     }
 
+    /// Updates the automatic download threshold. `0` turns it off.
+    pub fn set_auto_download_limit(&self, limit: u64) {
+        self.auto_download_limit.store(limit, Ordering::Relaxed);
+    }
+
+    /// Queues every attachment that fits the automatic download limit.
+    /// Called for stored messages, both history and live traffic.
+    fn auto_download_attachments(&self, server_index: usize, attachments: &[Attachments]) {
+        let limit = self.auto_download_limit.load(Ordering::Relaxed);
+        if limit == 0 {
+            return;
+        }
+        // Check what is already local under a short lock; staging the files
+        // below does synchronous I/O and must not block other file lookups.
+        let pending: Vec<(String, Option<u64>)> = {
+            let local = self.local_files.lock().unwrap();
+            attachments
+                .iter()
+                .filter_map(|attachment| {
+                    let sha256 = attachment.file_sha256()?;
+                    if local.contains_key(sha256) || !should_auto_download(attachment.size(), limit)
+                    {
+                        return None;
+                    }
+                    Some((sha256.to_string(), attachment.size()))
+                })
+                .collect()
+        };
+        for (sha256, size) in pending {
+            self.queue_download_sized(server_index, &sha256, size);
+        }
+    }
+
     pub fn download_pending(&self, server_index: usize) -> bool {
         self.downloads
             .lock()
@@ -1492,11 +1531,13 @@ impl NetState {
         history: Vec<ClientMessage>,
         has_more: bool,
     ) {
+        let mut auto_download: Vec<(usize, Arc<[Attachments]>)> = Vec::new();
         {
             let mut messages = self.chat_messages.lock().unwrap();
             let list = messages.entry((server_index, chat)).or_default();
             let list = Arc::make_mut(list);
             for message in history {
+                auto_download.push((server_index, message.attachments.clone()));
                 if !list
                     .iter()
                     .any(|existing| existing.sent_at == message.sent_at)
@@ -1505,6 +1546,11 @@ impl NetState {
                 }
             }
             list.sort_by_key(|message| message.sent_at);
+        }
+        // Automatic downloads stage files, so they run after the message
+        // store releases its lock.
+        for (server_index, attachments) in auto_download {
+            self.auto_download_attachments(server_index, &attachments);
         }
 
         self.history_requests
@@ -1908,6 +1954,7 @@ impl NetState {
     /// Stores the authoritative echo. Duplicate `sent_at` values are ignored,
     /// so a repeated echo or a reconnect backfill cannot double-insert.
     fn store_message(&self, server_index: usize, message: ClientMessage) {
+        self.auto_download_attachments(server_index, &message.attachments);
         let preview = message.clone();
         {
             let mut messages = self.chat_messages.lock().unwrap();
@@ -2877,6 +2924,14 @@ fn request_file_reply(api: &mut Api, packet: Client) -> Result<Server, String> {
     }
 }
 
+/// Whether an attachment of this size may download without a click.
+///
+/// `limit == 0` disables automatic downloads. Attachments without a size in
+/// their metadata (legacy photos) are treated as small enough.
+fn should_auto_download(size: Option<u64>, limit: u64) -> bool {
+    limit > 0 && size.is_none_or(|size| size > 0 && size <= limit)
+}
+
 /// Every stored digest referenced by a chat or one of its members.
 fn chat_file_hashes(chat: &ClientChat) -> Vec<String> {
     let mut hashes = Vec::new();
@@ -2986,6 +3041,7 @@ mod tests {
             local_files: Mutex::new(HashMap::new()),
             downloads: Mutex::new(Vec::new()),
             file_errors: Mutex::new(HashMap::new()),
+            auto_download_limit: AtomicU64::new(10 * 1024 * 1024),
         }
     }
 
@@ -3095,6 +3151,23 @@ mod tests {
         let hashes = chat_file_hashes(&chat);
         assert!(hashes.contains(&chat_avatar));
         assert!(hashes.contains(&member_avatar));
+    }
+
+    #[test]
+    fn auto_download_respects_the_configured_limit() {
+        let limit = 10 * 1024 * 1024;
+        assert!(should_auto_download(Some(5 * 1024 * 1024), limit));
+        assert!(should_auto_download(Some(limit), limit));
+        assert!(!should_auto_download(Some(limit + 1), limit));
+        assert!(!should_auto_download(Some(0), limit));
+        // Legacy photos have no size in their metadata.
+        assert!(should_auto_download(None, limit));
+    }
+
+    #[test]
+    fn zero_limit_disables_automatic_downloads() {
+        assert!(!should_auto_download(Some(1), 0));
+        assert!(!should_auto_download(None, 0));
     }
 
     #[test]

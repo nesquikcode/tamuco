@@ -59,6 +59,11 @@ jobs:
   client-desktop:
     name: client-desktop (windows)
     runs-on: windows-latest
+    needs: meta
+    env:
+      # Baked into the binary so the updater can tell whether a feed entry is
+      # newer than the running build.
+      TAMUCO_VERSION_TAG: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -106,6 +111,8 @@ jobs:
       KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS || 'tamuco' }}
       VERSION_NAME: ${{ needs.meta.outputs.version }}
       VERSION_CODE: ${{ github.run_number }}
+      # Compile-time tag for the in-app updater (see src/client/update.rs).
+      TAMUCO_VERSION_TAG: ${{ needs.meta.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 

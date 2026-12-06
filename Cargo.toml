@@ -55,6 +55,7 @@ postcard = "1.2.0"
 serde_json = "1.0.154"
 jiff = "1.1.0"
 ctrlc = { version = "3.4.7", optional = true }
+ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"], optional = true }
 
 # Android: GPUI platform implementation + activity glue. Only compiled when
 # targeting Android; the git dependency tracks the mobile backend that is not
@@ -71,12 +72,13 @@ jni = { version = "0.22", optional = true }
 [features]
 desktop = ["dep:gpui", "dep:gpui-windows", "dep:image", "gpui/font-kit", "gpui/wayland", "gpui/x11", "gpui/windows-manifest"]
 mobile = ["dep:gpui", "dep:image", "dep:gpui-mobile", "dep:android-activity", "dep:android_logger", "dep:log", "dep:jni", "gpui-mobile/path_provider"]
-client = ["dep:sha2"]
+client = ["dep:sha2", "dep:ureq"]
 # Dev-only renderer metrics overlay in the left drawer. Never part of `default`:
 # CI adds it to branch (dev) builds only, so tagged releases have no overlay and
 # no capture logger.
 debug-overlay = ["dep:log"]
 server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]
+ureq = ["dep:ureq"]
 
 # Vendored copy of gpui-pre-wgpu 0.3.12 with a configurable path rasterization
 # path (no full-window MSAA intermediate on Android). See

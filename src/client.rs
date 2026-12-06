@@ -24,6 +24,8 @@ pub mod theme;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod thumbnail;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
+pub mod update;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod widgets;
 
 #[cfg(feature = "debug-overlay")]

@@ -7,10 +7,15 @@ import android.content.pm.PackageManager;
 import android.media.AudioManager;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 import android.view.KeyEvent;
 
+import androidx.core.content.FileProvider;
 import androidx.core.splashscreen.SplashScreen;
+
+import java.io.File;
 
 /**
  * Custom Activity extending NativeActivity that integrates with the
@@ -153,6 +158,48 @@ public class GpuiActivity extends GpuiInputActivity {
             } catch (UnsatisfiedLinkError e) {
                 Log.w("GpuiActivity", "nativeOnDeepLink not available yet");
             }
+        }
+    }
+
+    /**
+     * Hands a downloaded APK to the system package installer.
+     *
+     * Called from the Rust updater on a background thread, so everything that
+     * touches the activity is posted to the UI thread. The activity closes a
+     * moment after the installer opens; the process stays alive long enough
+     * for FileProvider to serve the file.
+     *
+     * @return true when the install intent was launched
+     */
+    public boolean installUpdate(final String path) {
+        final File file = new File(path);
+        if (!file.isFile()) {
+            Log.w("GpuiActivity", "update file missing: " + path);
+            return false;
+        }
+        try {
+            final Uri uri = FileProvider.getUriForFile(
+                    this, getPackageName() + ".updates", file);
+            final Intent intent = new Intent(Intent.ACTION_VIEW);
+            intent.setDataAndType(uri, "application/vnd.android.package-archive");
+            intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    | Intent.FLAG_ACTIVITY_NEW_TASK);
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    try {
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        Log.e("GpuiActivity", "install intent failed", e);
+                    }
+                    new Handler(Looper.getMainLooper()).postDelayed(
+                            GpuiActivity.this::finishAffinity, 1500);
+                }
+            });
+            return true;
+        } catch (Exception e) {
+            Log.e("GpuiActivity", "FileProvider failed", e);
+            return false;
         }
     }
 
