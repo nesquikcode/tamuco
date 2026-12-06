@@ -57,9 +57,9 @@ rasterizing them onto a transparent intermediate and compositing that once.
 Every two seconds (always on Android, or with `GPUI_FRAME_STATS=1` elsewhere)
 it logs one `gpui-wgpu frames=… fps=… acquire=…ms render=…ms present=…ms
 other=…ms interval=…ms max_interval=…ms probe_drain=…ms probe_gpu=…ms
-probe_present=…ms` line. The renderer creation log also includes the surface
-size, format, present mode and alpha mode. This distinguishes a CPU-bound frame,
-a vsync wait and a throttled swapchain without a profiler.
+probe_present=…ms probe_scene=…` line. The renderer creation log also includes the
+surface size, format, present mode and alpha mode. This distinguishes a CPU-bound
+frame, a vsync wait and a throttled swapchain without a profiler.
 
 `present`/`acquire` can block for two very different reasons: the GPU has not
 finished the queued frames, or the compositor has no free buffer. To tell them
@@ -70,6 +70,15 @@ deep the swapchain queue was), then draws one frame, waits for its
 drained, `probe_gpu` is one frame of GPU work; without the drain a deep queue
 makes a 2 ms frame look like 140 ms of shader time. `probe_gpu=-1.00` means the
 window did not get a probe sample.
+
+`probe_scene` describes the same probed frame as `kind<count>/<M>M` pairs
+(`q` quads, `s` shadows grown by `3 × blur_radius`, `p` paths plus their vertex
+count, `m`/`u`/`c` monochrome/subpixel/polychrome sprites), where `M` is million
+device pixels and a 1080x2292 screen is 2.5M. Without it a slow `probe_gpu` can
+only be attributed by rebuilding with one feature removed; with it, a
+full-window scrim, a blurred shadow and an icon pass are distinguishable in one
+log line. Example: `probe_gpu=34.9ms probe_scene=q61/12.4M,s3/9.6M,p8/0.4M/392v,m214/0.6M,u0/0.0M,c0/0.0M`
+means the frame touched about nine full screens of quads alone.
 
 ## Android present mode and frame pacing
 
@@ -104,3 +113,25 @@ same line as the surface format.
 
 This instrumentation is diagnostic and can be deleted once Android frame pacing
 is settled.
+
+## What the first Perfetto trace changed
+
+An earlier reading of the numbers above said the loop paid two display intervals
+per frame because `acquire` blocked on a latched buffer. A 20 s Perfetto capture
+of a release build (`docs/PERFORMANCE.md` §7.1) does not support that on this
+device:
+
+- inter-frame gaps are 22–35 ms with a mode at 35 ms and no quantisation to the
+  8.3/16.7 ms vsync grid, so the cadence is cost-bound rather than
+  pacer- or vsync-gated;
+- 43 of 352 `AcquireNextImageKHR` calls block (avg 19.2 ms, max 45.4 ms); the
+  rest return in well under a millisecond, so `acquire` is not the steady-state
+  wait;
+- the main thread uses 7 ms (p50) of the 32 ms gap on CPU and sleeps ~20 ms
+  inside the event loop, woken mostly by the Mali driver thread
+  (`mali-cmar-backe`) rather than by the vsync callback;
+- `probe_gpu` reports 34–37 ms for one drained frame while `fps` lands at ~28.
+
+The steady-state limit is therefore GPU work per frame; the lost vsync wake is a
+second, smaller defect. `probe_scene` exists to attribute those 34 ms without a
+rebuild per hypothesis.

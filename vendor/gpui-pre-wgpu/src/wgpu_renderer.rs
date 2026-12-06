@@ -245,6 +245,97 @@ enum RendererState {
     Released,
 }
 
+/// Primitive counts and covered device pixels of one scene, logged next to the
+/// GPU probe.
+///
+/// `probe_gpu` says a frame cost 30 ms but not why. Covered area per kind
+/// answers it without a rebuild per hypothesis: a full-window translucent
+/// quad, a stack of blurred shadows and a path pass all show up as pixels,
+/// while instance counts stay small. `M` is million device pixels, so a
+/// 1080x2292 screen is 2.5M.
+#[derive(Default)]
+struct SceneSummary {
+    quads: (u32, f64),
+    shadows: (u32, f64),
+    /// Count, covered pixels, vertex count of every path together.
+    paths: (u32, f64, u32),
+    mono_sprites: (u32, f64),
+    subpixel_sprites: (u32, f64),
+    polychrome_sprites: (u32, f64),
+}
+
+impl SceneSummary {
+    fn of(scene: &Scene) -> Self {
+        fn covered(bounds: &Bounds<ScaledPixels>) -> f64 {
+            (bounds.size.width.0 as f64).max(0.0) * (bounds.size.height.0 as f64).max(0.0)
+        }
+
+        let mut summary = Self::default();
+        for quad in &scene.quads {
+            summary.quads = (summary.quads.0 + 1, summary.quads.1 + covered(&quad.bounds));
+        }
+        for shadow in &scene.shadows {
+            // The shadow shader grows the quad by `3 * blur_radius` per side.
+            let margin = 3.0 * shadow.blur_radius.0 as f64;
+            let width = (shadow.bounds.size.width.0 as f64).max(0.0) + 2.0 * margin;
+            let height = (shadow.bounds.size.height.0 as f64).max(0.0) + 2.0 * margin;
+            summary.shadows = (summary.shadows.0 + 1, summary.shadows.1 + width * height);
+        }
+        for path in &scene.paths {
+            summary.paths = (
+                summary.paths.0 + 1,
+                summary.paths.1 + covered(&path.bounds),
+                summary.paths.2 + path.vertices.len() as u32,
+            );
+        }
+        for sprite in &scene.monochrome_sprites {
+            summary.mono_sprites = (
+                summary.mono_sprites.0 + 1,
+                summary.mono_sprites.1 + covered(&sprite.bounds),
+            );
+        }
+        for sprite in &scene.subpixel_sprites {
+            summary.subpixel_sprites = (
+                summary.subpixel_sprites.0 + 1,
+                summary.subpixel_sprites.1 + covered(&sprite.bounds),
+            );
+        }
+        for sprite in &scene.polychrome_sprites {
+            summary.polychrome_sprites = (
+                summary.polychrome_sprites.0 + 1,
+                summary.polychrome_sprites.1 + covered(&sprite.bounds),
+            );
+        }
+        summary
+    }
+}
+
+impl std::fmt::Display for SceneSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn mpx(pixels: f64) -> f64 {
+            pixels / 1_000_000.0
+        }
+
+        write!(
+            f,
+            "q{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
+            self.quads.0,
+            mpx(self.quads.1),
+            self.shadows.0,
+            mpx(self.shadows.1),
+            self.paths.0,
+            mpx(self.paths.1),
+            self.paths.2,
+            self.mono_sprites.0,
+            mpx(self.mono_sprites.1),
+            self.subpixel_sprites.0,
+            mpx(self.subpixel_sprites.1),
+            self.polychrome_sprites.0,
+            mpx(self.polychrome_sprites.1),
+        )
+    }
+}
+
 /// Rolling frame timing, logged as a two-second summary.
 ///
 /// Tells apart a CPU-bound frame (`render` high), a swapchain/vsync wait
@@ -275,6 +366,8 @@ struct FrameStats {
     probe_gpu: Option<Duration>,
     /// `present` duration of the same probed frame.
     probe_present: Option<Duration>,
+    /// Composition of the same probed frame, so `probe_gpu` has a cause.
+    probe_scene: Option<SceneSummary>,
 }
 
 impl FrameStats {
@@ -331,11 +424,15 @@ impl FrameStats {
         let probe_present = self
             .probe_present
             .map_or(-1.0, |present| present.as_secs_f64() * 1000.0);
+        let probe_scene = match &self.probe_scene {
+            Some(summary) => summary.to_string(),
+            None => "-".to_owned(),
+        };
         // Android always logs; other platforms only on request, so a desktop
         // session does not flood its log while an animation runs.
         if cfg!(target_os = "android") || std::env::var_os("GPUI_FRAME_STATS").is_some() {
             log::info!(
-                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms other={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_drain={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms",
+                "gpui-wgpu frames={} fps={:.1} acquire={:.2}ms render={:.2}ms present={:.2}ms other={:.2}ms interval={:.2}ms max_interval={:.2}ms probe_drain={:.2}ms probe_gpu={:.2}ms probe_present={:.2}ms probe_scene={}",
                 self.frames,
                 self.frames as f64 / elapsed.as_secs_f64(),
                 per_frame_ms(self.acquire),
@@ -347,6 +444,7 @@ impl FrameStats {
                 probe_drain,
                 probe_gpu,
                 probe_present,
+                probe_scene,
             );
         }
 
@@ -1409,6 +1507,9 @@ impl WgpuRenderer {
             width: DevicePixels(frame.texture.width() as i32),
             height: DevicePixels(frame.texture.height() as i32),
         };
+        if probing {
+            self.frame_stats.probe_scene = Some(SceneSummary::of(scene));
+        }
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
