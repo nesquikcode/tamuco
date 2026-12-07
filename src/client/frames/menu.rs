@@ -236,6 +236,11 @@ fn updates_section(theme: &Theme, cx: &mut Context<MainView>) -> Div {
                 .gap(px(8.0))
                 .h(px(44.0))
                 .mt(px(2.0))
+                // The section's padding alone would let the accent fill run
+                // to its own edge; one more `small_spacing` puts the button
+                // on the same content column as the channel row, the status
+                // lines and the retry row above/below it.
+                .mx(px(theme.metrics.small_spacing))
                 .rounded(px(4.0))
                 .bg(theme.colors.accent.rgba())
                 .text_size(px(theme.metrics.font_size))
