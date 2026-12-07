@@ -43,45 +43,91 @@ fn preview_cache() -> &'static Mutex<HashMap<String, Arc<Image>>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Longest side of a chat photo thumbnail. The chat draws these at most a few
-/// hundred pixels wide, so a 512 px copy is indistinguishable from the original
-/// while costing a fraction of the memory and no per-layout sampling of the
-/// multi-megapixel file.
+/// Longest side of a chat photo thumbnail. A tile is capped at 320 logical px
+/// and Android can apply a `ui_scale` of ~1.35, so the widest on-screen edge is
+/// ~432 device px; 512 px keeps that crisp with headroom for portrait tiles that
+/// are widened to the bubble width.
 const CHAT_IMAGE_MAX_SIDE: u32 = 512;
 
-/// Number of decoded chat thumbnails kept in memory. Oldest entries are evicted
-/// first; a re-render after eviction simply schedules a new decode.
+/// JPEG quality of the downscaled thumbnail. The encoder subsamples chroma
+/// 4:2:2, so 85 is visually indistinguishable from the source at tile size while
+/// encoding several times faster than PNG and producing far fewer bytes for the
+/// renderer to upload.
+const CHAT_IMAGE_JPEG_QUALITY: u8 = 85;
+
+/// Number of decoded chat thumbnails kept in memory. The least recently drawn
+/// entry is evicted first; a re-render after eviction simply schedules a new
+/// decode.
 const CHAT_IMAGE_CACHE_LIMIT: usize = 64;
 
 /// Number of failed digests remembered so a corrupt file is not decoded again
 /// every time the view repaints.
 const CHAT_IMAGE_FAILURE_LIMIT: usize = 128;
 
-/// Decodes allowed to run at the same time. A 12 MP JPEG costs about 50 MB of
-/// RGBA while it is being downscaled, and a long message list can request many
-/// thumbnails in one frame, so the worker pool is deliberately tiny; requests
-/// that find it busy simply return `None` and are retried on the next repaint.
-const CHAT_IMAGE_DECODE_LIMIT: usize = 2;
+/// Lower bound of the decode pool. Two decodes keep the UI responsive on a
+/// dual-core phone.
+const CHAT_IMAGE_DECODE_MIN: usize = 2;
+
+/// Upper bound of the decode pool. Every in-flight decode holds one
+/// full-resolution RGBA buffer (a 12 MP photo costs ~48 MB), and a long message
+/// list can request many thumbnails in one frame, so the pool is capped instead
+/// of starting one decode per visible photo.
+const CHAT_IMAGE_DECODE_MAX: usize = 4;
+
+/// Decodes allowed to run at the same time. Scales with the cores of the device
+/// within [`CHAT_IMAGE_DECODE_MIN`]..=[`CHAT_IMAGE_DECODE_MAX`]; requests that
+/// find the pool busy simply return `None` and are retried on the next repaint.
+fn chat_decode_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::thread::available_parallelism().map_or(CHAT_IMAGE_DECODE_MIN, |cores| {
+            cores
+                .get()
+                .clamp(CHAT_IMAGE_DECODE_MIN, CHAT_IMAGE_DECODE_MAX)
+        })
+    })
+}
 
 #[derive(Default)]
 struct ChatImages {
-    images: HashMap<String, Arc<Image>>,
-    /// Insertion order of ready images, used to evict the oldest entry.
-    order: VecDeque<String>,
+    /// Keyed by the content digest. `Arc<str>` lets the eviction queue point at
+    /// the same key without copying the digest, and `Arc<Image>` keeps a ready
+    /// thumbnail shared with every element that draws it.
+    images: HashMap<Arc<str>, Arc<Image>>,
+    /// Recency order, used to evict the least recently drawn entry.
+    order: VecDeque<Arc<str>>,
     /// Digests whose file could not be decoded. Bounded the same way.
-    failed: HashSet<String>,
-    failed_order: VecDeque<String>,
+    failed: HashSet<Arc<str>>,
+    failed_order: VecDeque<Arc<str>>,
     /// Digests currently being decoded by a worker thread.
-    in_flight: HashSet<String>,
+    in_flight: HashSet<Arc<str>>,
 }
 
 impl ChatImages {
-    fn get(&self, key: &str) -> Option<Arc<Image>> {
-        self.images.get(key).map(Arc::clone)
+    fn get(&mut self, sha256: &str) -> Option<Arc<Image>> {
+        let image = self.images.get(sha256).map(Arc::clone)?;
+        self.touch(sha256);
+        Some(image)
     }
 
-    fn insert(&mut self, key: String, image: Arc<Image>) {
-        if self.images.insert(key.clone(), image).is_none() {
+    /// Moves a cache hit to the back of the eviction queue, so scrolling back
+    /// does not evict the photos that are still on screen. Reuses the key that
+    /// is already queued instead of allocating a new one.
+    fn touch(&mut self, sha256: &str) {
+        if self.order.back().is_some_and(|cached| &**cached == sha256) {
+            return;
+        }
+        let Some(position) = self.order.iter().position(|cached| &**cached == sha256) else {
+            return;
+        };
+        if let Some(key) = self.order.remove(position) {
+            self.order.push_back(key);
+        }
+    }
+
+    fn insert(&mut self, sha256: &str, image: Arc<Image>) {
+        let key: Arc<str> = Arc::from(sha256);
+        if self.images.insert(Arc::clone(&key), image).is_none() {
             self.order.push_back(key);
         }
         while self.order.len() > CHAT_IMAGE_CACHE_LIMIT {
@@ -91,8 +137,9 @@ impl ChatImages {
         }
     }
 
-    fn fail(&mut self, key: String) {
-        if self.failed.insert(key.clone()) {
+    fn fail(&mut self, sha256: &str) {
+        let key: Arc<str> = Arc::from(sha256);
+        if self.failed.insert(Arc::clone(&key)) {
             self.failed_order.push_back(key);
         }
         while self.failed_order.len() > CHAT_IMAGE_FAILURE_LIMIT {
@@ -102,11 +149,11 @@ impl ChatImages {
         }
     }
 
-    fn forget(&mut self, key: &str) {
-        self.images.remove(key);
-        self.order.retain(|cached| cached != key);
-        self.failed.remove(key);
-        self.failed_order.retain(|cached| cached != key);
+    fn forget(&mut self, sha256: &str) {
+        self.images.remove(sha256);
+        self.order.retain(|cached| &**cached != sha256);
+        self.failed.remove(sha256);
+        self.failed_order.retain(|cached| &**cached != sha256);
     }
 }
 
@@ -115,22 +162,17 @@ fn chat_images() -> &'static Mutex<ChatImages> {
     CACHE.get_or_init(|| Mutex::new(ChatImages::default()))
 }
 
-fn chat_image_key(sha256: &str) -> String {
-    format!("chat:{sha256}")
-}
-
 /// Returns the cached, downscaled thumbnail for a downloaded photo, starting a
 /// background decode when it is not ready yet.
 ///
 /// The UI thread only performs a hash lookup and a short lock. A detached thread
-/// reads, decodes, downscales to [`CHAT_IMAGE_MAX_SIDE`] and encodes a PNG into
+/// reads, decodes, downscales to [`CHAT_IMAGE_MAX_SIDE`] and encodes a JPEG into
 /// the cache; until then callers should keep drawing the embedded preview, and
 /// the next repaint will find the image. Returns `None` while decoding is in
 /// progress, when the file is missing, or when it already failed to decode.
 pub fn chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
-    let key = chat_image_key(sha256);
-    if let Ok(cache) = chat_images().lock()
-        && let Some(image) = cache.get(&key)
+    if let Ok(mut cache) = chat_images().lock()
+        && let Some(image) = cache.get(sha256)
     {
         return Some(image);
     }
@@ -145,28 +187,26 @@ pub fn chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
         return None;
     };
     // Another thread may have finished between the lookup above and this lock.
-    if let Some(image) = cache.get(&key) {
+    if let Some(image) = cache.get(sha256) {
         return Some(image);
     }
-    // Keep the worker pool small: a busy pool is retried on the next repaint
-    // rather than starting one decode (and one full-resolution RGBA buffer) per
-    // visible photo.
-    if cache.in_flight.len() >= CHAT_IMAGE_DECODE_LIMIT
-        || cache.failed.contains(&key)
-        || !cache.in_flight.insert(key.clone())
+    if cache.in_flight.len() >= chat_decode_limit()
+        || cache.failed.contains(sha256)
+        || !cache.in_flight.insert(Arc::from(sha256))
     {
         return None;
     }
     drop(cache);
 
     let path = path.to_path_buf();
+    let key: Arc<str> = Arc::from(sha256);
     std::thread::spawn(move || {
         let decoded = decode_chat_image(&path);
         if let Ok(mut cache) = chat_images().lock() {
-            cache.in_flight.remove(&key);
+            cache.in_flight.remove(&*key);
             match decoded {
-                Some(image) => cache.insert(key, image),
-                None => cache.fail(key),
+                Some(image) => cache.insert(&key, image),
+                None => cache.fail(&key),
             }
         }
     });
@@ -179,14 +219,14 @@ pub fn chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
 pub fn has_chat_image(sha256: &str) -> bool {
     chat_images()
         .lock()
-        .is_ok_and(|cache| cache.images.contains_key(&chat_image_key(sha256)))
+        .is_ok_and(|cache| cache.images.contains_key(sha256))
 }
 
 /// Drops every cached state for one digest. Mostly useful for tests and for
 /// callers that know a file changed.
 pub fn clear_chat_image(sha256: &str) {
     if let Ok(mut cache) = chat_images().lock() {
-        cache.forget(&chat_image_key(sha256));
+        cache.forget(sha256);
     }
 }
 
@@ -211,11 +251,15 @@ fn downscale_chat_image(decoded: image::DynamicImage) -> Option<Arc<Image>> {
     } else {
         decoded.thumbnail(CHAT_IMAGE_MAX_SIDE, CHAT_IMAGE_MAX_SIDE)
     };
-    let mut png = Vec::new();
-    thumbnail
-        .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+    // JPEG is much cheaper to encode than PNG and still decodes to the same
+    // dimensions. The encoder reads the RGB channels straight from the buffer
+    // (alpha, which a photo does not need, is dropped per pixel), so no second
+    // thumbnail-sized buffer is allocated for the conversion.
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, CHAT_IMAGE_JPEG_QUALITY)
+        .encode_image(&thumbnail)
         .ok()?;
-    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+    Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, jpeg)))
 }
 
 /// True when the file name looks like a video container.
@@ -591,11 +635,10 @@ mod tests {
     }
 
     fn wait_for_chat_failure(sha256: &str) -> bool {
-        let key = chat_image_key(sha256);
         for _ in 0..500 {
             if let Ok(cache) = chat_images().lock()
-                && cache.failed.contains(&key)
-                && !cache.in_flight.contains(&key)
+                && cache.failed.contains(sha256)
+                && !cache.in_flight.contains(sha256)
             {
                 return true;
             }
@@ -622,6 +665,10 @@ mod tests {
             "first call schedules a decode"
         );
         let image = wait_for_chat_image(&sha256, &path).expect("thumbnail should be generated");
+        assert!(
+            image.bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "downscaled thumbnails are JPEG encoded"
+        );
         let decoded = image::load_from_memory(&image.bytes).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (512, 288));
         assert!(
@@ -640,10 +687,15 @@ mod tests {
         assert!(chat_image(&sha256, &path).is_none());
 
         {
-            let key = chat_image_key(&sha256);
             let cache = chat_images().lock().unwrap();
-            assert!(!cache.in_flight.contains(&key), "no slot may leak");
-            assert!(!cache.failed.contains(&key), "a miss is not a failure");
+            assert!(
+                !cache.in_flight.contains(sha256.as_str()),
+                "no slot may leak"
+            );
+            assert!(
+                !cache.failed.contains(sha256.as_str()),
+                "a miss is not a failure"
+            );
         }
 
         image::RgbaImage::from_pixel(64, 32, image::Rgba([10, 20, 30, 255]))
@@ -698,18 +750,18 @@ mod tests {
             .unwrap();
         crate::client::path_cache::record(&path, true);
 
-        let key = chat_image_key(&sha256);
+        let key: Arc<str> = Arc::from(sha256.as_str());
         chat_images().lock().unwrap().in_flight.insert(key.clone());
         assert!(chat_image(&sha256, &path).is_none());
         std::thread::sleep(std::time::Duration::from_millis(200));
         {
             let cache = chat_images().lock().unwrap();
-            assert!(cache.in_flight.contains(&key), "the claim stays untouched");
-            assert!(!cache.images.contains_key(&key), "no duplicate decode ran");
+            assert!(cache.in_flight.contains(&*key), "the claim stays untouched");
+            assert!(!cache.images.contains_key(&*key), "no duplicate decode ran");
         }
 
         // Release the fake claim; the next call should schedule the real work.
-        chat_images().lock().unwrap().in_flight.remove(&key);
+        chat_images().lock().unwrap().in_flight.remove(&*key);
         assert!(wait_for_chat_image(&sha256, &path).is_some());
 
         clear_chat_image(&sha256);
@@ -718,22 +770,52 @@ mod tests {
 
     #[test]
     fn chat_image_cache_evicts_the_oldest_entry() {
+        let image = tiny_png_image();
+
+        let mut cache = ChatImages::default();
+        for index in 0..=CHAT_IMAGE_CACHE_LIMIT {
+            cache.insert(&index.to_string(), Arc::clone(&image));
+        }
+        assert_eq!(cache.images.len(), CHAT_IMAGE_CACHE_LIMIT);
+        assert!(!cache.images.contains_key("0"));
+        assert!(
+            cache
+                .images
+                .contains_key(CHAT_IMAGE_CACHE_LIMIT.to_string().as_str())
+        );
+    }
+
+    #[test]
+    fn chat_image_cache_keeps_recently_drawn_entries() {
+        let image = tiny_png_image();
+
+        let mut cache = ChatImages::default();
+        for index in 0..CHAT_IMAGE_CACHE_LIMIT {
+            cache.insert(&index.to_string(), Arc::clone(&image));
+        }
+        // Drawing the oldest photo moves it to the back of the eviction queue.
+        assert!(cache.get("0").is_some());
+        cache.insert("new", Arc::clone(&image));
+
+        assert!(cache.images.contains_key("0"), "a drawn entry survives");
+        assert!(!cache.images.contains_key("1"), "the idle entry is evicted");
+    }
+
+    #[test]
+    fn decode_pool_is_bounded_and_adaptive() {
+        let limit = chat_decode_limit();
+        assert!(
+            (CHAT_IMAGE_DECODE_MIN..=CHAT_IMAGE_DECODE_MAX).contains(&limit),
+            "pool stays within safe bounds"
+        );
+        assert_eq!(limit, chat_decode_limit(), "the pool size is computed once");
+    }
+
+    fn tiny_png_image() -> Arc<Image> {
         let mut png = Vec::new();
         image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let image = Arc::new(Image::from_bytes(ImageFormat::Png, png));
-
-        let mut cache = ChatImages::default();
-        for index in 0..=CHAT_IMAGE_CACHE_LIMIT {
-            cache.insert(format!("chat:{index}"), Arc::clone(&image));
-        }
-        assert_eq!(cache.images.len(), CHAT_IMAGE_CACHE_LIMIT);
-        assert!(!cache.images.contains_key("chat:0"));
-        assert!(
-            cache
-                .images
-                .contains_key(&format!("chat:{CHAT_IMAGE_CACHE_LIMIT}"))
-        );
+        Arc::new(Image::from_bytes(ImageFormat::Png, png))
     }
 }
