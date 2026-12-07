@@ -4,7 +4,9 @@ import android.app.NativeActivity;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
 import android.media.AudioManager;
+import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -15,6 +17,7 @@ import android.view.KeyEvent;
 import androidx.core.content.FileProvider;
 import androidx.core.splashscreen.SplashScreen;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 
 /**
@@ -200,6 +203,75 @@ public class GpuiActivity extends GpuiInputActivity {
         } catch (Exception e) {
             Log.e("GpuiActivity", "FileProvider failed", e);
             return false;
+        }
+    }
+
+    /**
+     * Extracts the first key frame of a video (or any media file) as JPEG
+     * bytes, scaled down to {@code maxSide} on the longest side.
+     *
+     * The Rust client uses ffmpeg on desktop to build the preview embedded in
+     * a message; Android has no ffmpeg, so phone uploads would otherwise go out
+     * with an empty preview and render as a plain extension label.
+     *
+     * @return JPEG bytes, or null when the file has no decodable video frame
+     */
+    public byte[] videoFrame(final String path, final int maxSide) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        Bitmap frame = null;
+        try {
+            retriever.setDataSource(path);
+            frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+            if (frame == null) {
+                return null;
+            }
+
+            int width = frame.getWidth();
+            int height = frame.getHeight();
+            int longest = Math.max(width, height);
+            Bitmap scaled = frame;
+            if (maxSide > 0 && longest > maxSide) {
+                float scale = maxSide / (float) longest;
+                int targetWidth = Math.max(1, Math.round(width * scale));
+                int targetHeight = Math.max(1, Math.round(height * scale));
+                scaled = Bitmap.createScaledBitmap(frame, targetWidth, targetHeight, true);
+                if (scaled != frame) {
+                    frame.recycle();
+                }
+            }
+
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            if (!scaled.compress(Bitmap.CompressFormat.JPEG, 88, output)) {
+                scaled.recycle();
+                return null;
+            }
+            scaled.recycle();
+            return output.toByteArray();
+        } catch (Exception error) {
+            Log.w("GpuiActivity", "video frame failed: " + path, error);
+            return null;
+        } finally {
+            try { retriever.release(); } catch (Exception ignored) { }
+        }
+    }
+
+    /**
+     * Total duration of a media file in milliseconds, or -1 when the platform
+     * cannot read it. Used instead of the desktop ffprobe probe.
+     */
+    public long videoDurationMs(final String path) {
+        MediaMetadataRetriever retriever = new MediaMetadataRetriever();
+        try {
+            retriever.setDataSource(path);
+            String value = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+            if (value == null) {
+                return -1L;
+            }
+            return Long.parseLong(value);
+        } catch (Exception error) {
+            return -1L;
+        } finally {
+            try { retriever.release(); } catch (Exception ignored) { }
         }
     }
 

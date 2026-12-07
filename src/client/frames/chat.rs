@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     Animation, AnimationExt, Bounds, Context, Div, ElementId, Image, ListState, ObjectFit,
-    PathBuilder, Pixels, Rgba, StyledImage, WeakEntity, Window, canvas, div, ease_in_out, fill,
-    img, list, point, prelude::*, px, size,
+    PathBuilder, Pixels, Rgba, SharedString, StyledImage, WeakEntity, Window, canvas, div,
+    ease_in_out, fill, img, list, point, prelude::*, px, size,
 };
 use sha2::Digest;
 use uuid::Uuid;
@@ -39,6 +39,11 @@ const FILE_THUMBNAIL_SIZE: f32 = 56.0;
 
 /// Longest side of a photo or video thumbnail in the chat message list.
 const MEDIA_THUMBNAIL_SIZE: f32 = 320.0;
+
+/// Tallest a media tile may become relative to its width. A portrait photo is
+/// widened to the shared bubble width (so it does not leave a gap), but very
+/// tall screenshots stay narrower instead of making the bubble enormous.
+const MEDIA_TILE_MAX_HEIGHT_RATIO: f32 = 2.0;
 
 /// Fixed width of a generic file tile in the chat message list.
 const FILE_TILE_WIDTH: f32 = 340.0;
@@ -151,7 +156,7 @@ pub fn pending_attachment(path: &Path) -> Result<PendingAttachment, String> {
             (attachment, thumbnail)
         }
         None if thumbnail::is_video(&name) => {
-            let preview = thumbnail::video_preview(path);
+            let (preview, thumbnail) = thumbnail::video_details(path);
             let attachment = Attachments::Video {
                 file_sha256: sha256.clone(),
                 name: name.clone(),
@@ -166,7 +171,7 @@ pub fn pending_attachment(path: &Path) -> Result<PendingAttachment, String> {
                 preview_width: preview.as_ref().map_or(0, |preview| preview.preview_width),
                 preview_height: preview.as_ref().map_or(0, |preview| preview.preview_height),
             };
-            let thumbnail = thumbnail::video_frame(path)
+            let thumbnail = thumbnail
                 .map(AttachmentThumbnail::Image)
                 .unwrap_or_else(|| {
                     AttachmentThumbnail::Extension(thumbnail::extension_label(&name))
@@ -328,7 +333,8 @@ fn header(
     mobile: bool,
     cx: &mut Context<MainView>,
 ) -> Div {
-    let avatar_size = (theme.metrics.chat_header_height - 16.0).max(28.0);
+    let header_height = (theme.metrics.chat_header_height - 3.0).max(24.0);
+    let avatar_size = (header_height - 19.0).max(24.0);
     let members = chat.members.len();
 
     let mut header = div()
@@ -336,7 +342,7 @@ fn header(
         .items_center()
         .flex_shrink_0()
         .gap(px(theme.metrics.spacing))
-        .h(px(theme.metrics.chat_header_height))
+        .h(px(header_height))
         .px(px(theme.metrics.spacing))
         .border_b_1()
         .border_color(theme.colors.divider.rgba());
@@ -453,7 +459,7 @@ fn message_list(
     // step with prepended pages.
     let last_index = messages.len().saturating_sub(1);
     let view = view.clone();
-    list(list_state.clone(), move |ix, _window, _cx| {
+    list(list_state.clone(), move |ix, window, _cx| {
         let row = if ix == 0 {
             history_control(&theme, &history, &view).into_any_element()
         } else if ix <= messages.len() {
@@ -471,6 +477,7 @@ fn message_list(
                 &slider_bounds,
                 net.as_ref(),
                 &view,
+                window,
             );
             // Only the newest received message fades in. Older rows keep their
             // plain element, so loading a page or opening a chat does not
@@ -496,6 +503,7 @@ fn message_list(
                     &slider_bounds,
                     net.as_ref(),
                     &view,
+                    window,
                 ),
                 format!("pending-{}-{}", chat_uuid, message.client_msg_id),
             )
@@ -535,6 +543,7 @@ fn pending_row(
     slider_bounds: &SliderBounds,
     net: &NetState,
     view: &WeakEntity<MainView>,
+    window: &Window,
 ) -> Div {
     let mut bubble = div()
         .flex()
@@ -544,38 +553,47 @@ fn pending_row(
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.message_own.rgba());
 
-    let attachment_width = message
-        .attachments
-        .iter()
-        .map(|attachment| attachment_min_width(attachment, media_max_width))
-        .fold(0.0_f32, f32::max);
-    if attachment_width > 0.0 {
-        bubble = bubble.min_w(px(attachment_width + 4.0));
+    let attachment_width = attachment_content_width(&message.attachments, media_max_width);
+    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
+    let text = message.content.text.trim();
+    let text_width = if text.is_empty() {
+        0.0
+    } else {
+        wrapped_text_width(
+            window,
+            text,
+            message_font_size,
+            (max_message_width - text_padding * 2.0).max(32.0),
+        )
+    };
+    let bubble_width = (text_width + text_padding * 2.0).max(attachment_width + 4.0);
+    if bubble_width > 1.0 {
+        bubble = bubble.w(px((bubble_width + 1.0).ceil()));
     }
 
-    let text = message.content.text.trim();
     if !text.is_empty() {
         bubble = bubble.child(
             div()
-                .px(px((theme.metrics.spacing - 2.0).max(4.0)))
+                .px(px(text_padding))
                 .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .min_w(px(0.0))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(text.to_string()),
         );
     }
 
-    for attachment in message.attachments.iter() {
-        bubble = bubble.child(div().p(px(2.0)).child(attachment_view(
+    if !message.attachments.is_empty() {
+        bubble = bubble.child(attachments_container(
             theme,
-            attachment,
+            &message.attachments,
             server_index,
-            media_max_width,
+            attachment_width,
             audio_state,
             slider_bounds,
             net,
             view,
-        )));
+        ));
     }
 
     bubble = bubble.child(
@@ -744,6 +762,7 @@ fn message_row(
     slider_bounds: &SliderBounds,
     net: &NetState,
     view: &WeakEntity<MainView>,
+    window: &Window,
 ) -> Div {
     let author = display::user_name(Some(&message.author.text), message.uuid);
     let own = own_uuid == Some(message.uuid);
@@ -760,41 +779,52 @@ fn message_row(
             theme.colors.message_other.rgba()
         });
 
-    // Media and file tiles have their own width budget and must not be
-    // squeezed by the normal text width cap. The bubble is at least as wide as
-    // its widest attachment plus the 2 px inset on each side.
-    let attachment_width = message
-        .attachments
-        .iter()
-        .map(|attachment| attachment_min_width(attachment, media_max_width))
-        .fold(0.0_f32, f32::max);
-    if attachment_width > 0.0 {
-        bubble = bubble.min_w(px(attachment_width + 4.0));
+    // A wrapped paragraph always reports its wrap width, so laying the bubble
+    // out from the text's intrinsic width gives every long message the full
+    // bubble width and leaves a gap after the last short row. Measure the real
+    // row widths instead and give the bubble exactly that width. Media tiles
+    // share one content width and must not be squeezed by the text cap.
+    let attachment_width = attachment_content_width(&message.attachments, media_max_width);
+    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
+    let text = message.content.text.trim();
+    let text_width = if text.is_empty() {
+        0.0
+    } else {
+        wrapped_text_width(
+            window,
+            text,
+            message_font_size,
+            (max_message_width - text_padding * 2.0).max(32.0),
+        )
+    };
+    let bubble_width = (text_width + text_padding * 2.0).max(attachment_width + 4.0);
+    if bubble_width > 1.0 {
+        bubble = bubble.w(px((bubble_width + 1.0).ceil()));
     }
 
-    let text = message.content.text.trim();
     if !text.is_empty() {
         bubble = bubble.child(
             div()
-                .px(px((theme.metrics.spacing - 2.0).max(4.0)))
+                .px(px(text_padding))
                 .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .min_w(px(0.0))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(text.to_string()),
         );
     }
 
-    for attachment in message.attachments.iter() {
-        bubble = bubble.child(div().p(px(2.0)).child(attachment_view(
+    if !message.attachments.is_empty() {
+        bubble = bubble.child(attachments_container(
             theme,
-            attachment,
+            &message.attachments,
             server_index,
-            media_max_width,
+            attachment_width,
             audio_state,
             slider_bounds,
             net,
             view,
-        )));
+        ));
     }
 
     div()
@@ -811,6 +841,110 @@ fn message_row(
                 .child(author),
         )
         .child(bubble)
+}
+
+/// One 2 px inset around every attachment of a message. The inset and the gap
+/// between tiles are the same size, so stacked images look evenly spaced and
+/// match the distance to the bubble edge.
+fn attachments_container(
+    theme: &Theme,
+    attachments: &[Attachments],
+    server_index: Option<usize>,
+    content_width: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    view: &WeakEntity<MainView>,
+) -> Div {
+    let mut container = div()
+        .flex()
+        .flex_col()
+        .items_start()
+        .p(px(2.0))
+        .gap(px(2.0));
+
+    for attachment in attachments {
+        container = container.child(attachment_view(
+            theme,
+            attachment,
+            server_index,
+            content_width,
+            audio_state,
+            slider_bounds,
+            net,
+            view,
+        ));
+    }
+
+    container
+}
+
+/// Width shared by every media tile of one message. The widest tile sets it,
+/// narrower photos are scaled up to it instead of leaving a gap on the right.
+fn attachment_content_width(attachments: &[Attachments], media_max_width: f32) -> f32 {
+    attachments
+        .iter()
+        .map(|attachment| attachment_min_width(attachment, media_max_width))
+        .fold(0.0_f32, f32::max)
+}
+
+/// Width of the widest visual row of `text` when wrapped to `max_width`.
+///
+/// `WrappedLineLayout` reports the wrap width for a wrapped paragraph, which
+/// makes the bubble as wide as the available space even when every row is
+/// short. The row ends are the glyph positions recorded at each wrap boundary,
+/// the same values gpui uses for painting and hit testing.
+fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f32) -> f32 {
+    if text.is_empty() || max_width <= 0.0 {
+        return 0.0;
+    }
+
+    let font_size = px(font_size.max(1.0));
+    let style = window.text_style();
+    let run = style.to_run(text.len());
+    let mut width = max_width;
+
+    // Re-shaping at the measured width can break a row differently, so shrink
+    // until the widest row stops moving. Widths never grow, so this converges.
+    for _ in 0..4 {
+        let Ok(lines) = window.text_system().shape_text(
+            SharedString::from(text.to_string()),
+            font_size,
+            std::slice::from_ref(&run),
+            Some(px(width)),
+            None,
+        ) else {
+            return width;
+        };
+
+        let mut widest = 0.0_f32;
+        for line in &lines {
+            let runs = line.runs();
+            let mut row_start = 0.0_f32;
+            for boundary in line.wrap_boundaries() {
+                let Some(run) = runs.get(boundary.run_ix) else {
+                    continue;
+                };
+                let Some(glyph) = run.glyphs.get(boundary.glyph_ix) else {
+                    continue;
+                };
+                let row_end = f32::from(glyph.position.x);
+                widest = widest.max(row_end - row_start);
+                row_start = row_end;
+            }
+            widest = widest.max(f32::from(line.unwrapped_layout.width) - row_start);
+        }
+
+        if widest <= 0.0 {
+            return width;
+        }
+        if widest >= width - 0.5 {
+            return width;
+        }
+        width = widest;
+    }
+
+    width
 }
 
 fn attachment_min_width(attachment: &Attachments, max_media_width: f32) -> f32 {
@@ -830,7 +964,7 @@ fn attachment_view(
     theme: &Theme,
     attachment: &Attachments,
     server_index: Option<usize>,
-    max_media_width: f32,
+    content_width: f32,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
@@ -861,7 +995,7 @@ fn attachment_view(
                 video: false,
                 duration_ms: 0,
             },
-            max_media_width,
+            content_width,
             server_index,
             net,
             view,
@@ -886,7 +1020,7 @@ fn attachment_view(
                 video: false,
                 duration_ms: 0,
             },
-            max_media_width,
+            content_width,
             server_index,
             net,
             view,
@@ -916,7 +1050,7 @@ fn attachment_view(
                 video: true,
                 duration_ms: *duration_ms,
             },
-            max_media_width,
+            content_width,
             server_index,
             net,
             view,
@@ -932,7 +1066,7 @@ fn attachment_view(
             name,
             *size,
             *duration_ms,
-            max_media_width,
+            content_width,
             server_index,
             audio_state,
             slider_bounds,
@@ -948,7 +1082,7 @@ fn attachment_view(
             file_sha256,
             name,
             *size,
-            max_media_width,
+            content_width,
             server_index,
             net,
             view,
@@ -1013,7 +1147,7 @@ struct MediaTile<'a> {
 fn media_tile(
     theme: &Theme,
     media: MediaTile<'_>,
-    max_media_width: f32,
+    target_width: f32,
     server_index: Option<usize>,
     net: &NetState,
     view: &WeakEntity<MainView>,
@@ -1022,7 +1156,7 @@ fn media_tile(
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
     let progress = server_index.and_then(|server| net.download_progress(server, media.sha256));
 
-    let (width, height) = media_dimensions(media.width, media.height, max_media_width);
+    let (width, height) = media_dimensions_at(media.width, media.height, target_width);
     let mut tile = div()
         .id(("media-tile", attachment_id(media.sha256)))
         .relative()
@@ -1122,6 +1256,29 @@ fn media_dimensions(width: u16, height: u16, max_width: f32) -> (f32, f32) {
     )
 }
 
+/// Fits a photo or video to the width shared by all attachments of one message.
+/// Unlike [`media_dimensions`] the width is not capped at the thumbnail size:
+/// a narrow tile is scaled up so every tile in the message ends on the same
+/// right edge, with the aspect ratio preserved.
+fn media_dimensions_at(width: u16, height: u16, target_width: f32) -> (f32, f32) {
+    let source_width = f32::from(width.max(1));
+    let source_height = f32::from(height.max(1));
+    // The tile never gets narrower than it would be when fitted alone into the
+    // thumbnail box, so widening a narrow image in a mixed message never
+    // shrinks a portrait below its previous size.
+    let natural_scale =
+        (MEDIA_THUMBNAIL_SIZE / source_width).min(MEDIA_THUMBNAIL_SIZE / source_height);
+    let natural_width = (source_width * natural_scale).max(1.0);
+    let mut tile_width = target_width.max(natural_width).max(32.0);
+    let mut tile_height = tile_width * source_height / source_width;
+    let max_height = tile_width * MEDIA_TILE_MAX_HEIGHT_RATIO;
+    if tile_height > max_height {
+        tile_width = (max_height * source_width / source_height).max(natural_width);
+        tile_height = tile_width * source_height / source_width;
+    }
+    (tile_width.max(1.0), tile_height.max(1.0))
+}
+
 fn video_play_badge(theme: &Theme) -> Div {
     div()
         .absolute()
@@ -1150,7 +1307,7 @@ fn file_tile(
     sha256: &str,
     name: &str,
     size: u64,
-    max_media_width: f32,
+    content_width: f32,
     server_index: Option<usize>,
     net: &NetState,
     view: &WeakEntity<MainView>,
@@ -1198,7 +1355,7 @@ fn file_tile(
         .items_center()
         .gap(px(theme.metrics.small_spacing))
         // The name column shrinks, so the tile can follow the pane on phones.
-        .w(px(FILE_TILE_WIDTH.min(max_media_width)))
+        .w(px(content_width.max(1.0)))
         .p(px(6.0))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.input.rgba())
@@ -1256,7 +1413,7 @@ fn audio_tile(
     name: &str,
     size: u64,
     duration_ms: u64,
-    max_media_width: f32,
+    content_width: f32,
     server_index: Option<usize>,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
@@ -1335,7 +1492,7 @@ fn audio_tile(
         .items_center()
         .gap(px(theme.metrics.small_spacing))
         // The metadata column shrinks, so the player can follow the pane.
-        .w(px(AUDIO_TILE_WIDTH.min(max_media_width)))
+        .w(px(content_width.max(1.0)))
         .p(px(8.0))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.input.rgba())

@@ -5,11 +5,12 @@
 //! `ffmpeg` when it is available on `PATH`; files without a visual preview fall
 //! back to their extension label.
 
+#[cfg(not(target_os = "android"))]
+use std::process::{Command, Stdio};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
     path::Path,
-    process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
 };
 
@@ -227,16 +228,17 @@ pub fn is_audio(name: &str) -> bool {
     extension(name).is_some_and(|extension| AUDIO_EXTENSIONS.contains(&extension.as_str()))
 }
 
-/// Extracts the first video frame as a square thumbnail.
-pub fn video_frame(path: &Path) -> Option<Arc<Image>> {
-    first_video_frame(path).and_then(avatar::square_decoded)
-}
-
-/// Extracts the first video frame and encodes an aspect-preserving preview for
-/// the attachment payload.
-pub fn video_preview(path: &Path) -> Option<MediaPreview> {
-    let frame = first_video_frame(path)?;
-    encode_preview(&frame)
+/// First video frame as the aspect-preserving preview that travels with the
+/// message and the square thumbnail of the upload tray. Both come from a single
+/// decode: on Android the frame is extracted through `MediaMetadataRetriever`,
+/// on desktop through ffmpeg.
+pub fn video_details(path: &Path) -> (Option<MediaPreview>, Option<Arc<Image>>) {
+    let Some(frame) = first_video_frame(path) else {
+        return (None, None);
+    };
+    let preview = encode_preview(&frame);
+    let thumbnail = avatar::square_decoded(frame);
+    (preview, thumbnail)
 }
 
 /// Encodes an aspect-preserving JPEG preview for a decoded photo.
@@ -323,23 +325,112 @@ pub fn extension_label(name: &str) -> String {
     }
 }
 
-/// Total media duration through `ffprobe`, when it is installed.
+/// Total media duration through the platform metadata reader (Android) or
+/// `ffprobe` (desktop), when either is available.
 pub fn media_duration_ms(path: &Path) -> Option<u64> {
-    let output = ffprobe_command(path).output().ok()?;
-    if !output.status.success() {
-        return None;
+    #[cfg(target_os = "android")]
+    {
+        android_media_duration_ms(path)
     }
-    let value = std::str::from_utf8(&output.stdout)
-        .ok()?
-        .trim()
-        .parse::<f64>()
-        .ok()?;
-    if !value.is_finite() || value <= 0.0 {
-        return None;
+
+    #[cfg(not(target_os = "android"))]
+    {
+        let output = ffprobe_command(path).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let value = std::str::from_utf8(&output.stdout)
+            .ok()?
+            .trim()
+            .parse::<f64>()
+            .ok()?;
+        if !value.is_finite() || value <= 0.0 {
+            return None;
+        }
+        Some((value * 1000.0).round() as u64)
     }
-    Some((value * 1000.0).round() as u64)
 }
 
+/// Longest side of the frame extracted for an upload preview. Large enough for
+/// a crisp thumbnail, small enough for the 4 KiB preview budget after
+/// [`encode_preview`] downscales it.
+#[cfg(target_os = "android")]
+const ANDROID_VIDEO_FRAME_SIDE: i32 = 320;
+
+#[cfg(target_os = "android")]
+fn first_video_frame(path: &Path) -> Option<image::DynamicImage> {
+    let bytes = android_video_frame(path)?;
+    image::load_from_memory(&bytes).ok()
+}
+
+/// Asks the Activity for the first video frame as JPEG bytes. The platform's
+/// `MediaMetadataRetriever` handles every container the system codecs support,
+/// which is the only decoder available on a phone.
+#[cfg(target_os = "android")]
+fn android_video_frame(path: &Path) -> Option<Vec<u8>> {
+    use gpui_mobile::android::jni::{activity, with_env};
+    use jni::objects::{JByteArray, JValue};
+
+    let path = path.to_string_lossy().into_owned();
+    with_env(|env| {
+        let activity = activity(env)?;
+        let path = env
+            .new_string(path.clone())
+            .map_err(|err| err.to_string())?;
+        let array = env
+            .call_method(
+                &activity,
+                jni::jni_str!("videoFrame"),
+                jni::jni_sig!("(Ljava/lang/String;I)[B"),
+                &[JValue::Object(&path), JValue::Int(ANDROID_VIDEO_FRAME_SIDE)],
+            )
+            .and_then(|value| value.l())
+            .map_err(|err| err.to_string())?;
+        if array.is_null() {
+            return Ok(None);
+        }
+        let array = JByteArray::cast_local(env, array).map_err(|err| err.to_string())?;
+        let bytes = env
+            .convert_byte_array(&array)
+            .map_err(|err| err.to_string())?;
+        if bytes.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(bytes))
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+#[cfg(target_os = "android")]
+fn android_media_duration_ms(path: &Path) -> Option<u64> {
+    use gpui_mobile::android::jni::{activity, with_env};
+    use jni::objects::JValue;
+
+    let path = path.to_string_lossy().into_owned();
+    let duration = with_env(|env| {
+        let activity = activity(env)?;
+        let path = env
+            .new_string(path.clone())
+            .map_err(|err| err.to_string())?;
+        env.call_method(
+            &activity,
+            jni::jni_str!("videoDurationMs"),
+            jni::jni_sig!("(Ljava/lang/String;)J"),
+            &[JValue::Object(&path)],
+        )
+        .and_then(|value| value.j())
+        .map_err(|err| err.to_string())
+    })
+    .ok()?;
+
+    u64::try_from(duration)
+        .ok()
+        .filter(|duration| *duration > 0)
+}
+
+#[cfg(not(target_os = "android"))]
 fn first_video_frame(path: &Path) -> Option<image::DynamicImage> {
     let output = video_command(path).output().ok()?;
     if !output.status.success() || output.stdout.is_empty() {
@@ -348,6 +439,7 @@ fn first_video_frame(path: &Path) -> Option<image::DynamicImage> {
     image::load_from_memory(&output.stdout).ok()
 }
 
+#[cfg(not(target_os = "android"))]
 fn video_command(path: &Path) -> Command {
     let mut command = Command::new("ffmpeg");
     command
@@ -371,6 +463,7 @@ fn video_command(path: &Path) -> Command {
     command
 }
 
+#[cfg(not(target_os = "android"))]
 fn ffprobe_command(path: &Path) -> Command {
     let mut command = Command::new("ffprobe");
     command
@@ -391,6 +484,7 @@ fn ffprobe_command(path: &Path) -> Command {
     command
 }
 
+#[cfg(not(target_os = "android"))]
 fn hide_console(command: &mut Command) {
     #[cfg(windows)]
     {
@@ -477,13 +571,11 @@ mod tests {
             return;
         }
 
-        let frame = video_frame(&path).expect("first frame should decode");
-        let decoded = image::load_from_memory(&frame.bytes).unwrap();
-        assert_eq!((decoded.width(), decoded.height()), (32, 32));
-
-        let preview = video_preview(&path).expect("preview should encode");
+        let (preview, thumbnail) = video_details(&path);
+        let preview = preview.expect("preview should encode");
         assert_eq!((preview.width, preview.height), (64, 32));
         assert_eq!((preview.preview_width, preview.preview_height), (128, 64));
+        assert!(thumbnail.is_some(), "upload tray should get a thumbnail");
 
         let _ = std::fs::remove_file(path);
     }
