@@ -95,6 +95,19 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # Caches the Gradle distribution, dependency metadata, build cache and
+      # the configuration cache between runs. Kept at v4 to stay on the
+      # actions/cache backed provider (the repo targets the v4 action family).
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # Configuration-cache entries may encode secrets, so the action only
+          # stores them encrypted. Set this repository secret to the output of
+          # `openssl rand -base64 16`; when it is absent (fork PRs cannot read
+          # secrets) the build runs normally and only the config cache is
+          # skipped.
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
       - name: Set up Rust (android targets)
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -102,8 +115,19 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # `cargo install cargo-ndk --locked` compiles the tool on every run
+      # (tens of seconds). The binary is keyed by its pinned version, so a
+      # cache hit is always the version this workflow would install.
+      - name: Cache cargo-ndk
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-4.1.2
+
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version 4.1.2 --locked
 
       - name: Install SDK packages (NDK 27, build-tools 34)
         run: |
@@ -147,38 +171,38 @@ jobs:
             test -s release.keystore || { echo "::error::keystore is empty"; exit 1; }
           fi
 
-      - name: Build and sign arm64-v8a APK
+      # ABI splits build the two per-ABI APKs and the universal APK in one
+      # Gradle invocation, so the JVM start, configuration and dependency
+      # resolution are paid once instead of three times. No --no-daemon: the
+      # daemon plus the configuration/build cache restored above is faster.
+      - name: Build release APKs (arm64-v8a, armeabi-v7a, universal)
         shell: bash
-        run: |
-          (cd android && ./gradlew assembleRelease -Pabis=arm64-v8a --no-daemon)
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk arm64-v8a-unsigned.apk
-          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
-            --key-pass "pass:$KS_KEY_PASS" \
-            --out tamuco-arm64-v8a.apk arm64-v8a-unsigned.apk
-          $ANDROID_HOME/build-tools/34.0.0/apksigner verify tamuco-arm64-v8a.apk
+        run: (cd android && ./gradlew assembleRelease -PabiSplits=true)
 
-      - name: Build and sign armeabi-v7a APK
+      - name: Sign and verify APKs
         shell: bash
         run: |
-          (cd android && ./gradlew assembleRelease -Pabis=armeabi-v7a --no-daemon)
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk armeabi-v7a-unsigned.apk
-          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
-            --key-pass "pass:$KS_KEY_PASS" \
-            --out tamuco-armeabi-v7a.apk armeabi-v7a-unsigned.apk
-          $ANDROID_HOME/build-tools/34.0.0/apksigner verify tamuco-armeabi-v7a.apk
-
-      - name: Build and sign universal APK (all ABIs)
-        shell: bash
-        run: |
-          (cd android && ./gradlew assembleRelease --no-daemon)
-          cp android/app/build/outputs/apk/release/app-release-unsigned.apk universal-unsigned.apk
-          $ANDROID_HOME/build-tools/34.0.0/apksigner sign \
-            --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
-            --key-pass "pass:$KS_KEY_PASS" \
-            --out tamuco-universal.apk universal-unsigned.apk
-          $ANDROID_HOME/build-tools/34.0.0/apksigner verify tamuco-universal.apk
+          APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
+          OUT=android/app/build/outputs/apk/release
+          for abi in arm64-v8a armeabi-v7a universal; do
+            unsigned="$OUT/app-$abi-release-unsigned.apk"
+            if [ ! -f "$unsigned" ]; then
+              # Suffix order differs between AGP releases; take the split's
+              # unsigned APK wherever AGP placed the marker.
+              unsigned="$(ls "$OUT"/app-"$abi"-*unsigned*.apk 2>/dev/null | head -n1)"
+            fi
+            if [ -z "$unsigned" ] || [ ! -f "$unsigned" ]; then
+              echo "::error::missing unsigned $abi APK in $OUT"
+              ls -l "$OUT"
+              exit 1
+            fi
+            echo "Signing $unsigned -> tamuco-$abi.apk"
+            "$APKSIGNER" sign \
+              --ks release.keystore --ks-pass "pass:$KS_PASS" --ks-key-alias "$KS_ALIAS" \
+              --key-pass "pass:$KS_KEY_PASS" \
+              --out "tamuco-$abi.apk" "$unsigned"
+            "$APKSIGNER" verify "tamuco-$abi.apk"
+          done
 
       - name: Upload APKs
         uses: actions/upload-artifact@v4

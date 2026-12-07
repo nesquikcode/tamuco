@@ -4,6 +4,22 @@ plugins {
     id("com.android.application")
 }
 
+// ABI selection.
+//
+// `-Pabis=arm64-v8a[,armeabi-v7a]` filters the packaged jniLibs and yields a
+// single `app-release-unsigned.apk` (used by build.ps1 and local iteration).
+//
+// `-PabiSplits=true` instead lets AGP emit one APK per ABI plus a universal
+// APK from a single `assembleRelease` invocation, which is what CI uses. The
+// two modes are exclusive: ndk.abiFilters would otherwise leave a split APK
+// without the ABI it is named after.
+val abiFilter = (project.findProperty("abis") as String?)
+    ?.split(",")
+    ?.map { it.trim() }
+    ?.filter { it.isNotEmpty() }
+    ?.takeIf { it.isNotEmpty() }
+val abiSplits = (project.findProperty("abiSplits") as String?)?.toBoolean() ?: false
+
 android {
     namespace = "dev.tamuco.client"
     compileSdk = 34
@@ -17,17 +33,28 @@ android {
 
         // ABI filter. Pass `-Pabis=arm64-v8a,armeabi-v7a` to select ABIs;
         // without it every ABI present in jniLibs is packaged (universal APK).
-        val abis = (project.findProperty("abis") as String?)
-            ?.split(",")
-            ?.map { it.trim() }
-            ?.filter { it.isNotEmpty() }
-        ndk {
-            if (abis != null && abis.isNotEmpty()) {
-                abiFilters += abis
+        if (abiFilter != null && !abiSplits) {
+            ndk {
+                abiFilters += abiFilter
             }
         }
 
         manifestPlaceholders["nativeLibraryName"] = "tamuco"
+    }
+
+    // One `assembleRelease` for every artifact: `app-<abi>-release-unsigned.apk`
+    // for each ABI plus `app-universal-release-unsigned.apk`. All three share
+    // the default versionCode; these APKs are published as CI artifacts, not
+    // through Play, so no per-ABI versionCode override is needed.
+    splits {
+        abi {
+            isEnable = abiSplits
+            if (abiSplits) {
+                reset()
+                include("arm64-v8a", "armeabi-v7a")
+                isUniversalApk = true
+            }
+        }
     }
 
     buildTypes {
