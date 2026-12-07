@@ -43,6 +43,13 @@ test-support = [
     "dep:image",
 ]
 
+# Tamuco: `cargo package` dropped the dev-dependencies upstream built this
+# crate's tests with, so the shader validation tests could not compile on their
+# own. Restored here so `cargo test --features test-support` works.
+[dev-dependencies.naga]
+version = "30.0.2"
+features = ["wgsl-in"]
+
 [lib]
 name = "gpui_wgpu"
 path = "src/gpui_wgpu.rs"

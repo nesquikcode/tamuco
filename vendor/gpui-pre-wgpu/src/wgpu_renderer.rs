@@ -3406,6 +3406,74 @@ fn subtract(
     pieces
 }
 
+/// The interior a border-only quad cannot paint, or `None` when the quad is
+/// not one.
+///
+/// A border is painted as a quad the size of the element whose background is
+/// fully transparent: only the ring between the outer edge and the inner edge
+/// can change a pixel. Cutting the quad into the four bands around [`hole`]
+/// therefore cannot change a pixel, because the shader keeps the original
+/// bounds, radii and border widths in every band and the band's content mask
+/// clips rasterization to the band.
+///
+/// The inset is chosen so that every point of the hole is at least one pixel
+/// inside the inner edge of the border, where the shader returns the
+/// transparent background before it ever looks at the border. A hole corner is
+/// `sqrt(2) * |radius - inset|` from the corner circle's centre; when the inner
+/// edge has a rounded part (`radius > border`) keeping that corner inside it
+/// allows a much smaller inset than pushing it outside the outer edge, which is
+/// the only option for a border at least as thick as its radius.
+fn border_hole(quad: &Quad) -> Option<Bounds<ScaledPixels>> {
+    let background = quad.background.as_solid()?;
+    // A background with any opacity paints the interior on its own, so cutting
+    // it away would change the frame.
+    if background.a != 0.0 {
+        return None;
+    }
+    let border = quad
+        .border_widths
+        .top
+        .0
+        .max(quad.border_widths.right.0)
+        .max(quad.border_widths.bottom.0)
+        .max(quad.border_widths.left.0);
+    if border <= 0.0 {
+        return None;
+    }
+    let radius = quad
+        .corner_radii
+        .top_left
+        .0
+        .max(quad.corner_radii.top_right.0)
+        .max(quad.corner_radii.bottom_left.0)
+        .max(quad.corner_radii.bottom_right.0)
+        .max(0.0);
+    // One pixel of slack over the shader's half-pixel antialiasing ramp, so
+    // floating-point error cannot move a half-covered pixel into the hole.
+    const MARGIN: f32 = 1.0;
+    let inner_radius = radius - border;
+    let inset = if inner_radius > MARGIN {
+        (radius - (inner_radius - MARGIN) / std::f32::consts::SQRT_2).max(border + MARGIN)
+    } else {
+        (radius + (radius + MARGIN) / std::f32::consts::SQRT_2).max(border + MARGIN)
+    };
+    let width = quad.bounds.size.width.0 - 2.0 * inset;
+    let height = quad.bounds.size.height.0 - 2.0 * inset;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    Some(Bounds {
+        origin: Point {
+            x: (quad.bounds.origin.x.0 + inset).into(),
+            y: (quad.bounds.origin.y.0 + inset).into(),
+        },
+        size: Size {
+            width: width.into(),
+            height: height.into(),
+        },
+    })
+}
+
 /// Classifies every quad of `scene`, clips the plain ones to their content
 /// mask, cuts them around the later opaque quads that cover part of them and
 /// drops the parts that cannot change a pixel. Returns the instance data to
@@ -3473,7 +3541,31 @@ fn prepare_quads(scene: &Scene) -> PreparedQuads {
             prepared.ranges.push(start..start);
             continue;
         }
-        let bounds = quads[index].bounds;
+        let mut instance = quads[index];
+        let bounds = instance.bounds;
+
+        // Tamuco: a border-only quad paints only the ring around its edge, so
+        // its interior can be dropped exactly. Every band keeps the original
+        // bounds, radii and border widths, so the shader computes the same
+        // signed distances; only its content mask changes, which the existing
+        // mask→scissor path uses to stop the rasterizer on the band.
+        if kind == QuadKind::General {
+            if let Some(hole) = border_hole(&instance) {
+                for band in subtract(&bounds, &hole) {
+                    let mut banded = instance;
+                    banded.content_mask.bounds = band.intersect(&instance.content_mask.bounds);
+                    if banded.content_mask.bounds.size.width.0 <= 0.0
+                        || banded.content_mask.bounds.size.height.0 <= 0.0
+                    {
+                        continue;
+                    }
+                    prepared.quads.push(banded);
+                    prepared.kinds.push(kind);
+                }
+                prepared.ranges.push(start..prepared.quads.len() as u32);
+                continue;
+            }
+        }
 
         // A flat quad is hard-edged and a single colour, so cutting it into
         // rectangles cannot show a seam. A rounded or bordered one cannot be
@@ -3490,7 +3582,6 @@ fn prepare_quads(scene: &Scene) -> PreparedQuads {
         };
 
         for piece in pieces {
-            let mut instance = quads[index];
             instance.bounds = piece;
             prepared.quads.push(instance);
             prepared.kinds.push(kind);
@@ -4210,5 +4301,314 @@ mod tests {
             left: 2.0.into(),
         };
         assert!(opaque_rect(&bordered).is_none());
+    }
+
+    /// Distance from `(x, y)` to a rounded rectangle, negative inside.
+    fn rounded_rect_sdf(bounds: &Bounds<ScaledPixels>, radius: f32, x: f32, y: f32) -> f32 {
+        let half_width = bounds.size.width.0 / 2.0;
+        let half_height = bounds.size.height.0 / 2.0;
+        let center_x = bounds.origin.x.0 + half_width;
+        let center_y = bounds.origin.y.0 + half_height;
+        let qx = (x - center_x).abs() - (half_width - radius);
+        let qy = (y - center_y).abs() - (half_height - radius);
+        let outside = (qx.max(0.0) * qx.max(0.0) + qy.max(0.0) * qy.max(0.0)).sqrt();
+        outside + qx.max(qy).min(0.0) - radius
+    }
+
+    /// Whether the general quad shader can paint a fragment at `(x, y)` when
+    /// the background is fully transparent, i.e. only the border ring reaches
+    /// the pixel. Mirrors `fs_quad` for a uniform border and uniform corner
+    /// radius: a fragment paints when the outer SDF keeps it inside and the
+    /// inner SDF is below the antialiasing threshold.
+    fn border_paints(quad: &Quad, x: f32, y: f32) -> bool {
+        let radius = quad
+            .corner_radii
+            .top_left
+            .0
+            .max(quad.corner_radii.top_right.0)
+            .max(quad.corner_radii.bottom_left.0)
+            .max(quad.corner_radii.bottom_right.0);
+        let border = quad
+            .border_widths
+            .top
+            .0
+            .max(quad.border_widths.right.0)
+            .max(quad.border_widths.bottom.0)
+            .max(quad.border_widths.left.0);
+        if rounded_rect_sdf(&quad.bounds, radius, x, y) >= 0.5 {
+            return false;
+        }
+
+        // `corner_to_point` is the vector from the corner of the bounds to the
+        // point, mirrored into the bottom-right quadrant; both components are
+        // <= 0 inside the quad.
+        let center = quad.bounds.origin
+            + Point {
+                x: (quad.bounds.size.width.0 / 2.0).into(),
+                y: (quad.bounds.size.height.0 / 2.0).into(),
+            };
+        let corner_to_point = (
+            (x - center.x.0).abs() - quad.bounds.size.width.0 / 2.0,
+            (y - center.y.0).abs() - quad.bounds.size.height.0 / 2.0,
+        );
+        let corner_center_to_point = (corner_to_point.0 + radius, corner_to_point.1 + radius);
+
+        // The shader's `reduced_border`: a zero width is replaced by
+        // `-antialias_threshold` so the inner edge SDF never draws an AA ramp
+        // for it; the test only exercises borders of at least 1 px.
+        let reduced_border = (border, border);
+
+        // Vector from the straight border's inner corner to the point, which
+        // the shader defines before the inner-SDF branches.
+        let straight = (corner_to_point.0 + reduced_border.0, corner_to_point.1 + reduced_border.1);
+
+        let inner_sdf;
+        if corner_center_to_point.0 <= 0.0 || corner_center_to_point.1 <= 0.0 {
+            // Straight borders: the inner edge is `border` inside the outer
+            // one, and `-max(straight.x, straight.y)` is its signed distance.
+            inner_sdf = -straight.0.max(straight.1);
+        } else if straight.0 > 0.0 || straight.1 > 0.0 {
+            // Beyond the inner edge on at least one axis: the point is in the
+            // border, exactly.
+            inner_sdf = -1.0;
+        } else if reduced_border.0 == reduced_border.1 {
+            // Circular inner edge: the shader reuses the outer SDF.
+            inner_sdf = -(rounded_rect_sdf(&quad.bounds, radius, x, y) + reduced_border.0);
+        } else {
+            unreachable!("the test only uses uniform borders");
+        }
+        inner_sdf < 0.5
+    }
+
+    #[test]
+    fn border_hole_keeps_every_painted_pixel() {
+        for (width, height) in [(256.0, 256.0), (128.0, 200.0)] {
+            for radius in [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 8.0, 12.0, 16.0, 32.0, 50.0] {
+                for border in [1.0, 2.0, 3.0, 5.0, 10.0] {
+                    // Pixel centres are the shader's fragment positions, and a
+                    // scaled layout puts the quad on a fractional origin.
+                    for offset in [0.0, 0.37, 0.5] {
+                        let bounds = Bounds {
+                            origin: Point {
+                                x: offset.into(),
+                                y: offset.into(),
+                            },
+                            size: Size {
+                                width: width.into(),
+                                height: height.into(),
+                            },
+                        };
+                        let quad = Quad {
+                            order: 0,
+                            border_style: BorderStyle::Solid,
+                            bounds,
+                            content_mask: ContentMask { bounds },
+                            background: gpui::Hsla {
+                                a: 0.0,
+                                ..gpui::red()
+                            }
+                            .into(),
+                            border_color: gpui::red(),
+                            corner_radii: Corners {
+                                top_left: radius.into(),
+                                top_right: radius.into(),
+                                bottom_left: radius.into(),
+                                bottom_right: radius.into(),
+                            },
+                            border_widths: Edges {
+                                top: border.into(),
+                                right: border.into(),
+                                bottom: border.into(),
+                                left: border.into(),
+                            },
+                        };
+                        let Some(hole) = border_hole(&quad) else {
+                            continue;
+                        };
+
+                        // The ring is only ever near the outer edge and around
+                        // the rounded corners, so the hole corners and edges are
+                        // where a bad inset would cut it.
+                        let hole_right = hole.origin.x.0 + hole.size.width.0;
+                        let hole_bottom = hole.origin.y.0 + hole.size.height.0;
+                        let mut samples = Vec::new();
+                        let in_hole = |x: f32, y: f32| {
+                            x >= hole.origin.x.0
+                                && y >= hole.origin.y.0
+                                && x <= hole.origin.x.0 + hole.size.width.0
+                                && y <= hole.origin.y.0 + hole.size.height.0
+                        };
+                        let mut x = hole.origin.x.0;
+                        while x <= hole_right {
+                            samples.push((x, hole.origin.y.0));
+                            samples.push((x, hole_bottom));
+                            x += 0.25;
+                        }
+                        let mut y = hole.origin.y.0;
+                        while y <= hole_bottom {
+                            samples.push((hole.origin.x.0, y));
+                            samples.push((hole_right, y));
+                            y += 0.25;
+                        }
+                        let corners = [
+                            (hole.origin.x.0, hole.origin.y.0),
+                            (hole_right, hole.origin.y.0),
+                            (hole.origin.x.0, hole_bottom),
+                            (hole_right, hole_bottom),
+                        ];
+                        for (corner_x, corner_y) in corners {
+                            let mut dx = -2.0;
+                            while dx <= 2.0 {
+                                let mut dy = -2.0;
+                                while dy <= 2.0 {
+                                    samples.push((corner_x + dx, corner_y + dy));
+                                    dy += 0.05;
+                                }
+                                dx += 0.05;
+                            }
+                        }
+
+                        // Only fragments inside the hole are dropped: the bands
+                        // still cover the corners outside it, where the border
+                        // legitimately paints.
+                        for (x, y) in samples {
+                            if in_hole(x, y) {
+                                assert!(
+                                    !border_paints(&quad, x, y),
+                                    "radius {radius}, border {border}, offset {offset}: \
+                                     the hole cuts a painted fragment at ({x}, {y})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bands replace the quad and must stay inside it, not overlap the
+    /// hole, and not overlap each other (the border is blended once).
+    #[test]
+    fn border_bands_partition_the_quad_around_the_hole() {
+        let bounds = Bounds {
+            origin: Point {
+                x: 10.0.into(),
+                y: 20.0.into(),
+            },
+            size: Size {
+                width: 400.0.into(),
+                height: 300.0.into(),
+            },
+        };
+        let quad = Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::Hsla {
+                a: 0.0,
+                ..gpui::red()
+            }
+            .into(),
+            border_color: gpui::red(),
+            corner_radii: Corners {
+                top_left: 12.0.into(),
+                top_right: 12.0.into(),
+                bottom_left: 12.0.into(),
+                bottom_right: 12.0.into(),
+            },
+            border_widths: Edges {
+                top: 2.0.into(),
+                right: 2.0.into(),
+                bottom: 2.0.into(),
+                left: 2.0.into(),
+            },
+        };
+        let hole = border_hole(&quad).expect("a border-only quad has a hole");
+        assert!(quad_area(&hole) > 0.0);
+
+        let bands = subtract(&bounds, &hole);
+        assert_eq!(bands.len(), 4);
+        let total: f32 = bands.iter().map(quad_area).sum();
+        assert!((total - (quad_area(&bounds) - quad_area(&hole))).abs() < 0.01);
+        for (index, band) in bands.iter().enumerate() {
+            assert!(!overlaps(band, &hole));
+            assert!(band.origin.x.0 >= bounds.origin.x.0 - 0.01);
+            assert!(band.origin.y.0 >= bounds.origin.y.0 - 0.01);
+            assert!(band.origin.x.0 + band.size.width.0 <= bounds.origin.x.0 + bounds.size.width.0 + 0.01);
+            assert!(band.origin.y.0 + band.size.height.0 <= bounds.origin.y.0 + bounds.size.height.0 + 0.01);
+            for other in &bands[index + 1..] {
+                assert!(!overlaps(band, other));
+            }
+        }
+    }
+
+    #[test]
+    fn border_hole_only_applies_to_border_only_quads() {
+        let bounds = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 100.0.into(),
+                height: 100.0.into(),
+            },
+        };
+        let mut quad = Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background: gpui::Hsla {
+                a: 0.0,
+                ..gpui::red()
+            }
+            .into(),
+            border_color: gpui::red(),
+            corner_radii: Corners::default(),
+            border_widths: Edges::default(),
+        };
+
+        // No border: nothing paints, so the plain path is already exact.
+        assert!(border_hole(&quad).is_none());
+
+        quad.border_widths = Edges {
+            top: 1.0.into(),
+            right: 1.0.into(),
+            bottom: 1.0.into(),
+            left: 1.0.into(),
+        };
+        assert!(border_hole(&quad).is_some());
+
+        // Any opaque background paints the interior too, so it cannot be cut.
+        quad.background = gpui::Hsla {
+            a: 0.5,
+            ..gpui::red()
+        }
+        .into();
+        assert!(border_hole(&quad).is_none());
+        quad.background = gpui::red().into();
+        assert!(border_hole(&quad).is_none());
+
+        // A quad whose ring leaves no interior has nothing to drop.
+        quad.background = gpui::Hsla {
+            a: 0.0,
+            ..gpui::red()
+        }
+        .into();
+        quad.corner_radii = Corners {
+            top_left: 50.0.into(),
+            top_right: 50.0.into(),
+            bottom_left: 50.0.into(),
+            bottom_right: 50.0.into(),
+        };
+        quad.border_widths = Edges {
+            top: 50.0.into(),
+            right: 50.0.into(),
+            bottom: 50.0.into(),
+            left: 50.0.into(),
+        };
+        assert!(border_hole(&quad).is_none());
     }
 }

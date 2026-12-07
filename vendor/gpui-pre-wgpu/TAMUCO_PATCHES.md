@@ -365,3 +365,69 @@ opaque fill later covers completely.
 Cost: a few hundred bounds tests on ~200 quads, negligible next to the pixels
 saved. Unit tests `subtract_keeps_everything_outside_the_cover` and
 `opaque_rects_are_conservative` check the split and the inset rule.
+
+## Cutting a border-only quad to its ring
+
+A border is painted as a quad the size of the element whose background is fully
+transparent: only the ring between the outer and the inner edge can change a
+pixel. The settings panel and every rounded button draw their border this way,
+so the ring costs the whole element-sized quad in the general shader — on the
+theme screen, two of the largest `qc` fills are the panel's rounded background
+and its full-element border (see `src/client/frames/settings/*`).
+
+### `src/wgpu_renderer.rs`
+
+- `border_hole(quad)`: for a quad whose solid background has alpha exactly 0 and
+  whose maximum border width is positive, the largest interior rectangle that
+  the border cannot paint, `None` when a quad is not border-only. The interior
+  is found for uniform corners and uniform border (the common case; a quad with
+  per-side widths or radii is left whole).
+  - A straight edge: the ring is between the outer edge and the inner edge, so
+    an inset of `border + 1` (one pixel past the AA ramp) is inside the border.
+  - A rounded corner of radius `r` with a border of width `b`: the inner edge is
+    a rounded rectangle of radius `r - b`, and the ring is between the two
+    rounded edges. Inside the hole, the fragment is at least `border + 1` from
+    the straight outer edge, so the only possible paint is the corner's inner
+    ramp; keeping the inner SDF below the threshold needs the hole's corner to
+    stay inside the inner rounded edge. For `r - b` larger than the one-pixel
+    slack the corner of an inset by `(r - (r-b-1)/sqrt(2))` lies exactly inside
+    the inner edge (an inscribed square of the inner rounded rectangle, plus one
+    pixel), clamped so the straight-edge rule is never violated. When the inner
+    radius is exhausted (`r - b <= 1`) the corner inset is computed the other
+    way, pushing the corner outside the *outer* edge — that needs an inset of
+    `r + (r+1)/sqrt(2)`, which is larger, so it is only used when it also
+    satisfies the straight-edge rule.
+  - The test `border_hole_keeps_every_painted_pixel` runs the inset over
+    radii 0-50 and borders 1-10 at fractional origins and proves, by sampling
+    the hole (edges at 0.25-px steps, corners at 0.05-px steps) with a CPU
+    model of `fs_quad`'s SDF branches, that no dropped fragment paints.
+- `prepare_quads` cuts a `General` quad around its hole when `border_hole`
+  finds one: each of the up-to-four bands keeps the original bounds, radii,
+  border widths and border colour (so the SDF is identical) and sets its content
+  mask to `band ∩ original mask`, which the existing mask→scissor path turns
+  into a scissor per run. Every kept pixel is identical to before; the only
+  change is that pixels inside the hole are not rasterized.
+- A background with any alpha is left alone, as are quads whose ring leaves no
+  interior, and per-side widths/radii.
+
+Expected on the theme screen: the panel border shrinks from ~984x3661 to four
+~1-12px strips, and each rounded button's border from the button to four strips.
+The probe's `qc` count should fall by roughly the bordered elements' area with
+`qx` matching; `probe_gpu` should follow. No visual change by construction; the
+unit tests prove the partition and that the hole drops nothing that paints.
+
+Cost: two `subtract` calls per border-only quad (a few bounds ops), far below
+the pixels saved.
+
+## Test-suite build fixes (not a behaviour change)
+
+`cargo test` for this crate was broken by `cargo package` normalizing
+`Cargo.toml`: the upstream dev-dependencies (needed by the shader validation
+tests) were dropped, and the cosmic-text font fixtures referenced
+`assets/fonts/**` which was not shipped. Two non-behavioural fixes:
+
+- `Cargo.toml` re-adds `naga` (with `wgsl-in`) as a dev-dependency.
+- `assets/fonts/lilex/{Lilex-Regular,Lilex-Bold}.ttf` and
+  `assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf` are restored from the
+  same zed revision (`d2a4fb6`) the crate is snapshot from, so the
+  `include_bytes!` paths in `cosmic_text_system.rs` resolve again.
