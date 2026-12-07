@@ -630,6 +630,7 @@ fn pending_row(
             &message.attachments,
             server_index,
             attachment_max_width,
+            window,
             audio_state,
             slider_bounds,
             net,
@@ -897,6 +898,7 @@ fn message_row(
             &message.attachments,
             server_index,
             attachment_max_width,
+            window,
             audio_state,
             slider_bounds,
             net,
@@ -1007,6 +1009,7 @@ fn attachments_container(
     attachments: &[Attachments],
     server_index: Option<usize>,
     max_width: f32,
+    window: &Window,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
@@ -1025,6 +1028,7 @@ fn attachments_container(
             attachment,
             server_index,
             max_width,
+            window,
             audio_state,
             slider_bounds,
             net,
@@ -1121,6 +1125,7 @@ fn attachment_view(
     attachment: &Attachments,
     server_index: Option<usize>,
     max_width: f32,
+    window: &Window,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     net: &NetState,
@@ -1155,6 +1160,7 @@ fn attachment_view(
             server_index,
             net,
             view,
+            window,
         ),
         Attachments::PhotoFile {
             file_sha256,
@@ -1180,6 +1186,7 @@ fn attachment_view(
             server_index,
             net,
             view,
+            window,
         ),
         Attachments::Video {
             file_sha256,
@@ -1210,6 +1217,7 @@ fn attachment_view(
             server_index,
             net,
             view,
+            window,
         ),
         Attachments::Audio {
             file_sha256,
@@ -1307,6 +1315,7 @@ fn media_tile(
     server_index: Option<usize>,
     net: &NetState,
     view: &WeakEntity<MainView>,
+    window: &Window,
 ) -> gpui::AnyElement {
     let cached = server_index.is_some_and(|_| net.cached_file(media.sha256).is_some());
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
@@ -1331,6 +1340,16 @@ fn media_tile(
     let chat_image = cached_path
         .as_deref()
         .and_then(|path| thumbnail::chat_image(media.sha256, path));
+    // The decode finishes on a worker thread that cannot wake the view, so ask
+    // for one more frame while the thumbnail is pending. Without this the photo
+    // only swaps in on the next unrelated repaint, which makes a burst of four
+    // photos feel far slower than the decode itself.
+    if chat_image.is_none()
+        && cached_path.is_some()
+        && thumbnail::chat_image_pending(media.sha256)
+    {
+        window.request_animation_frame();
+    }
     if let Some(image) = chat_image {
         tile = tile.child(
             img(image)
@@ -1388,11 +1407,13 @@ fn media_tile(
     }
 
     let sha256 = media.sha256.to_string();
-    let size = media.size;
     tile.on_click(view_listener(
         view,
         move |view, _: &gpui::ClickEvent, _, cx| {
-            view.attachment_clicked(server_index, &sha256, size, cx);
+            // The viewer starts the download when the file is not cached, so a
+            // click opens the photo/video instead of revealing a file-manager
+            // entry.
+            view.open_media_viewer(server_index, &sha256, cx);
         },
     ))
     .into_any_element()
@@ -1656,7 +1677,7 @@ fn audio_tile(
         header = header.child(download_button(theme));
     }
 
-    let mut row = div()
+    let row = div()
         .id(("audio-row", attachment_id(sha256)))
         .flex()
         .flex_col()

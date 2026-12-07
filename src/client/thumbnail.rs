@@ -222,6 +222,16 @@ pub fn has_chat_image(sha256: &str) -> bool {
         .is_ok_and(|cache| cache.images.contains_key(sha256))
 }
 
+/// True when the thumbnail is not cached yet but may still arrive: the decode
+/// is running, waiting for a free slot, or the caller should try again. A digest
+/// that already failed reports `false`, so a caller that wakes the UI on this
+/// predicate does not repaint forever for a corrupt file.
+pub fn chat_image_pending(sha256: &str) -> bool {
+    chat_images()
+        .lock()
+        .is_ok_and(|cache| !cache.images.contains_key(sha256) && !cache.failed.contains(sha256))
+}
+
 /// Drops every cached state for one digest. Mostly useful for tests and for
 /// callers that know a file changed.
 pub fn clear_chat_image(sha256: &str) {

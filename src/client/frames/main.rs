@@ -30,7 +30,7 @@ use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
 use crate::client::frames::compact;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
-use crate::client::frames::{chatlist, menu, recovery_dialog, servers};
+use crate::client::frames::{chatlist, media_viewer, menu, recovery_dialog, servers};
 use crate::client::layout::{Layout, ShellMode};
 use crate::client::net::{
     ChatCreateRequest, NetGlobal, NetState, PendingMessage, RegistrationRequest,
@@ -195,6 +195,11 @@ pub struct MainView {
     audio_key: Option<(usize, String)>,
     /// Slider geometry captured during paint and read by the click handler.
     audio_slider_bounds: SliderBounds,
+    /// Fullscreen photo/video viewer for the active chat.
+    media_viewer: Option<media_viewer::MediaViewer>,
+    /// Set once the viewer has taken keyboard focus on the render that follows
+    /// `open_media_viewer`, so the opening animation cannot keep stealing it.
+    media_viewer_focus: bool,
     /// Invisible focus anchor. Keeping focus here routes key events through the
     /// root view without adding a full-window hitbox (which would break
     /// dragging the window by the top bar).
@@ -266,6 +271,8 @@ impl MainView {
             audio_player: None,
             audio_key: None,
             audio_slider_bounds: Rc::new(Cell::new((0.0, 0.0))),
+            media_viewer: None,
+            media_viewer_focus: false,
             key_focus: cx.focus_handle(),
         }
     }
@@ -277,6 +284,10 @@ impl MainView {
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
             || self.chat_slide.is_animating(now)
+            || self
+                .media_viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.is_animating(now))
     }
 
     /// Reconciles the virtualized message list with the data this frame will
@@ -602,6 +613,7 @@ impl MainView {
     /// Marks a server as selected and returns to the chat list.
     pub fn select_server(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected_server = Some(index);
+        self.media_viewer = None;
         self.begin_server_settings_close();
         cx.notify();
     }
@@ -621,6 +633,7 @@ impl MainView {
             self.message_cursor = TextCursor::default();
             self.message_attachments.clear();
             self.message_error = None;
+            self.media_viewer = None;
             self.stop_audio();
         }
         // Desktop has no software keyboard: keep typing routed to the message
@@ -646,6 +659,7 @@ impl MainView {
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;
+        self.media_viewer = None;
         self.stop_audio();
         self.begin_chat_close();
         window.focus(&self.key_focus, cx);
@@ -713,6 +727,169 @@ impl MainView {
             self.message_error = Some(format!("скачивание: {error}"));
         }
         cx.notify();
+    }
+
+    /// Opens the fullscreen viewer on the media attachment `sha256` of the
+    /// active chat. The viewer walks every photo and video of that chat in
+    /// message order.
+    pub fn open_media_viewer(
+        &mut self,
+        server_index: Option<usize>,
+        sha256: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(server_index) = server_index else {
+            return;
+        };
+        let Some(chat) = self.selected_chat else {
+            return;
+        };
+        let net = cx.global::<NetGlobal>().net.clone();
+        let messages = net.messages(server_index, chat);
+        let pending: Vec<_> = net
+            .pending_messages(server_index)
+            .into_iter()
+            .filter(|message| message.chat == chat)
+            .collect();
+        let items = media_viewer::collect_media(messages.as_slice(), &pending, server_index);
+        let Some(index) = items.iter().position(|item| item.sha256 == sha256) else {
+            return;
+        };
+
+        // The chat audio player and video audio cannot share the process-wide
+        // backend.
+        self.stop_audio();
+        self.context_menu = None;
+        self.media_viewer = Some(media_viewer::MediaViewer::new(
+            items,
+            index,
+            OVERLAY_DURATION,
+        ));
+        self.media_viewer_focus = false;
+        self.ensure_current_media_download(cx);
+        crate::client::keyboard::hide_keyboard();
+        cx.notify();
+    }
+
+    /// Shows the previous photo or video.
+    pub fn media_prev(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.step_media(-1, cx);
+    }
+
+    /// Shows the next photo or video.
+    pub fn media_next(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.step_media(1, cx);
+    }
+
+    /// Starts or pauses the current video.
+    pub fn media_toggle_playback(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(video) = self.media_viewer.as_mut().and_then(|viewer| viewer.video_mut()) {
+            video.toggle(now);
+            cx.notify();
+        }
+    }
+
+    /// Mutes or unmutes the current video.
+    pub fn media_toggle_mute(&mut self, cx: &mut Context<Self>) {
+        if let Some(video) = self.media_viewer.as_mut().and_then(|viewer| viewer.video_mut()) {
+            video.set_muted(!video.is_muted());
+            cx.notify();
+        }
+    }
+
+    /// Seeks the current video to a fraction of its duration.
+    pub fn media_seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(video) = self.media_viewer.as_mut().and_then(|viewer| viewer.video_mut()) {
+            video.seek_fraction(fraction, now);
+            cx.notify();
+        }
+    }
+
+    /// Starts the closing fade and stops any video process immediately.
+    pub fn close_media_viewer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        if let Some(viewer) = self.media_viewer.as_mut() {
+            viewer.close(now);
+        }
+        window.focus(&self.key_focus, cx);
+        cx.notify();
+    }
+
+    fn step_media(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let changed = self
+            .media_viewer
+            .as_mut()
+            .is_some_and(|viewer| viewer.step(delta));
+        if !changed {
+            return;
+        }
+        self.ensure_current_media_download(cx);
+        cx.notify();
+    }
+
+    fn ensure_current_media_download(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .media_viewer
+            .as_ref()
+            .and_then(|viewer| viewer.current())
+            .cloned()
+        else {
+            return;
+        };
+        let net = cx.global::<NetGlobal>().net.clone();
+        if net.cached_file(&item.sha256).is_none()
+            && !net.is_downloading(item.server_index, &item.sha256)
+        {
+            net.queue_download_sized(item.server_index, &item.sha256, item.size);
+        }
+    }
+
+    fn sync_media_viewer(&mut self, net: &NetState, now: Instant) {
+        if self.selected_chat.is_none()
+            || self
+                .media_viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.finished(now))
+        {
+            self.media_viewer = None;
+            return;
+        }
+        if let Some(viewer) = self.media_viewer.as_mut() {
+            viewer.sync(net, now);
+        }
+    }
+
+    /// Arrow keys, Escape, Space and M while the viewer is open.
+    fn media_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.modifiers.control
+            || event.keystroke.modifiers.alt
+            || event.keystroke.modifiers.platform
+            || event.keystroke.modifiers.function
+        {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "escape" => self.close_media_viewer(window, cx),
+            "left" => self.step_media(-1, cx),
+            "right" => self.step_media(1, cx),
+            "space" => self.media_toggle_playback(cx),
+            "m" => self.media_toggle_mute(cx),
+            _ => {}
+        }
     }
 
     /// Starts, pauses, or opens a chat audio attachment.
@@ -1795,6 +1972,10 @@ impl MainView {
     }
 
     pub fn root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.media_viewer.is_some() {
+            self.media_key(event, window, cx);
+            return;
+        }
         if self.handle_edit_key(event, cx) {
             return;
         }
@@ -3303,6 +3484,18 @@ impl Render for MainView {
         let net = cx.global::<NetGlobal>().net.clone();
         let now = Instant::now();
 
+        // Route the arrow/Escape shortcuts to the root while the fullscreen
+        // viewer is open, even if a text field still owned focus when it
+        // opened. Only the first viewer frame needs to claim focus.
+        if self.media_viewer.is_some() {
+            if !self.media_viewer_focus {
+                self.media_viewer_focus = true;
+                window.focus(&self.key_focus, cx);
+            }
+        } else {
+            self.media_viewer_focus = false;
+        }
+
         // Finish deferred transitions before deciding what to render.
         if self.chat_closing && !self.chat_slide.is_animating(now) {
             self.chat_closing = false;
@@ -3331,6 +3524,7 @@ impl Render for MainView {
                 self.selected_chat = None;
                 self.chat_slide.set(0.0);
                 self.chat_closing = false;
+                self.media_viewer = None;
                 self.stop_audio();
             }
         }
@@ -3400,6 +3594,7 @@ impl Render for MainView {
                 playing: player.is_playing(),
             })
         });
+        self.sync_media_viewer(&net, now);
 
         let viewport = window.viewport_size();
         // On Android the window itself is not resized (the manifest uses
@@ -3741,6 +3936,12 @@ impl Render for MainView {
             }
         }
 
+        if let Some(viewer) = self.media_viewer.as_ref() {
+            root = root.child(media_viewer::render(
+                viewer, &theme, layout, now, &net, cx,
+            ));
+        }
+
         if let Some(menu) = self.context_menu {
             let (has_selection, has_text) = self
                 .with_edit(menu.target, |text, cursor, _, _| {
@@ -3839,6 +4040,10 @@ impl Render for MainView {
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
             || self.menu_anim.is_animating(now)
+            || self
+                .media_viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.is_animating(now))
         {
             window.request_animation_frame();
         }
