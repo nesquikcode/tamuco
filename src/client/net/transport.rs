@@ -9,6 +9,7 @@ use crate::protocol::api::Api;
 use crate::protocol::packets::ConnectionAccess;
 use crate::protocol::packets::CreateChatFailedReason;
 use crate::protocol::packets::packets::{Client, Server};
+use crate::protocol::plugin::PLUGIN_API_VERSION;
 use crate::protocol::MAX_CHAT_HISTORY_MESSAGES;
 
 use super::*;
@@ -240,6 +241,23 @@ fn dispatch_push(net: &NetState, index: usize, packet: Server) -> Option<Server>
             net.update_member_avatar(index, chat, uuid, avatar_sha256);
             None
         }
+        Server::Plugin { plugin_id, payload } => {
+            net.store_plugin_push(index, plugin_id, payload);
+            None
+        }
+        Server::PluginError { .. } => None,
+        Server::PluginAdverts {
+            api,
+            plugins,
+            required,
+        } => {
+            net.store_plugin_adverts(index, api, plugins, required);
+            None
+        }
+        Server::PluginRequired { missing } => {
+            net.store_plugin_required(index, missing);
+            None
+        }
         other => Some(other),
     }
 }
@@ -429,6 +447,32 @@ fn session_loop(
         }
     }
     let mut avatar_announced = false;
+
+    // A server that advertised plugin support gets told which plugins this
+    // client loaded. The `PluginAdverts` push arrived during the handshake
+    // requests above; no adverts (or `api == 0`) means no plugin handshake.
+    if let Some(adverts) = net.plugin_adverts(index) {
+        if adverts.api > 0 {
+            let hello = Client::PluginHello {
+                api: PLUGIN_API_VERSION,
+                plugins: net.installed_plugins(),
+            };
+            if let Err(err) = api.notify(hello) {
+                eprintln!(
+                    "tamuco: server '{}' ({}) failed to send PluginHello: {err}",
+                    config.name,
+                    config.address()
+                );
+                net.set_runtime(
+                    index,
+                    generation,
+                    ServerStatus::Error,
+                    Some(err.to_string()),
+                );
+                return;
+            }
+        }
+    }
 
     loop {
         if !net.is_current(index, generation) {

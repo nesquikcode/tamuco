@@ -34,6 +34,10 @@ impl Render for MainView {
         self.drain_android_text_input(window, cx);
         self.sync_edit_target();
 
+        // Deliver server plugin packets before this frame reads the chats and
+        // composer they can change.
+        self.sync_plugins(window, cx);
+
         self.adopt_server_metadata(cx);
         let config = cx.global::<ClientConfig>().clone();
         let theme = cx.global::<Theme>().clone();

@@ -17,6 +17,7 @@ use crate::client::frames::media_viewer;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
 use crate::client::net::RegistrationRequest;
+use crate::client::plugins::PluginHost;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::ContentTypes;
 
@@ -197,4 +198,7 @@ pub struct MainView {
     /// root view without adding a full-window hitbox (which would break
     /// dragging the window by the top bar).
     key_focus: FocusHandle,
+    /// Client plugins loaded for this build. Server plugin packets are drained
+    /// into it at the start of every frame.
+    plugins: PluginHost,
 }

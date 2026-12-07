@@ -37,6 +37,10 @@ fn test_net() -> NetState {
         local_files: Mutex::new(HashMap::new()),
         downloads: Mutex::new(Vec::new()),
         file_errors: Mutex::new(HashMap::new()),
+        plugin_pushes: Mutex::new(Vec::new()),
+        installed_plugins: Mutex::new(Vec::new()),
+        plugin_adverts: Mutex::new(HashMap::new()),
+        plugin_required: Mutex::new(HashMap::new()),
         auto_download_limit: AtomicU64::new(10 * 1024 * 1024),
     }
 }
@@ -575,4 +579,46 @@ fn chat_create_retries_until_finish() {
     net.finish_chat_create(0);
     assert!(!net.pending_chat_create(0));
     assert!(net.chat_create_error(0).is_none());
+}
+
+#[test]
+fn plugin_pushes_are_capped_and_drained() {
+    let net = test_net();
+    for i in 0..(PLUGIN_PUSH_LIMIT + 5) {
+        net.store_plugin_push(0, 7, (i as u64).to_le_bytes().to_vec());
+    }
+
+    let pushes = net.take_plugin_pushes();
+    assert_eq!(pushes.len(), PLUGIN_PUSH_LIMIT);
+    assert_eq!(pushes[0].server_index, 0);
+    assert_eq!(pushes[0].plugin_id, 7);
+    // The oldest pushes were dropped.
+    assert_eq!(pushes[0].payload, 5u64.to_le_bytes());
+    assert_eq!(
+        pushes.last().unwrap().payload,
+        ((PLUGIN_PUSH_LIMIT + 4) as u64).to_le_bytes()
+    );
+    assert!(net.take_plugin_pushes().is_empty());
+}
+
+#[test]
+fn plugin_adverts_required_and_installed_are_stored_per_server() {
+    use crate::protocol::plugin::PluginAdvert;
+
+    let net = test_net();
+    let advert = PluginAdvert::new(3, "demo", true);
+    net.store_plugin_adverts(0, 1, vec![advert.clone()], vec![3]);
+
+    let stored = net.plugin_adverts(0).expect("adverts are stored");
+    assert_eq!(stored.api, 1);
+    assert_eq!(stored.plugins, vec![advert]);
+    assert_eq!(stored.required, vec![3]);
+    assert!(net.plugin_adverts(1).is_none());
+
+    net.store_plugin_required(0, vec![9]);
+    assert_eq!(net.plugin_required(0), vec![9]);
+    assert!(net.plugin_required(1).is_empty());
+
+    net.set_installed_plugins(vec![1, 2]);
+    assert_eq!(net.installed_plugins(), vec![1, 2]);
 }

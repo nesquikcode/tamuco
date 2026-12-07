@@ -1,7 +1,7 @@
 //! Root-view state: construction, virtualized list synchronization,
 //! overlay/slide transitions, and the per-frame sync of server metadata and
 //! first-connection recovery prompts.
-use gpui::{Context, FollowMode, ListAlignment, ListState, px};
+use gpui::{Context, FollowMode, ListAlignment, ListState, Window, px};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Instant;
@@ -10,6 +10,7 @@ use uuid::Uuid;
 use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::config::ClientConfig;
 use crate::client::net::{NetGlobal, NetState, PendingMessage};
+use crate::client::plugins::{Command, PluginHost, ServerEvent};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::protocol::chat::{ClientChat, ClientMessage};
 
@@ -35,7 +36,7 @@ impl MainView {
             });
         }
 
-        Self {
+        let view = Self {
             #[cfg(feature = "desktop")]
             compact_window: None,
             server_dialog: None,
@@ -84,7 +85,18 @@ impl MainView {
             media_viewer: None,
             media_viewer_focus: false,
             key_focus: cx.focus_handle(),
-        }
+            plugins: PluginHost::empty(),
+        };
+
+        // The host is built before the first frame, so the network layer gets
+        // the loaded plugin ids exactly once here. An empty host publishes an
+        // empty list, leaving the handshake unchanged.
+        let installed = view.plugins.ids();
+        cx.global::<NetGlobal>()
+            .net
+            .set_installed_plugins(installed);
+
+        view
     }
 
     /// True while a transition that this view drives is running, i.e. while the
@@ -355,6 +367,60 @@ impl MainView {
                 self.recovery_error = None;
                 self.recovery_pending = false;
                 false
+            }
+        }
+    }
+
+    /// Drains the server plugin packets the network workers queued and applies
+    /// the commands the host returns, in order. Runs at the start of every
+    /// frame so a notice or composer edit lands before the frame reads the
+    /// chats and draft. The net layer caps its own queue, so one drain is
+    /// already bounded.
+    pub(super) fn sync_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let net = cx.global::<NetGlobal>().net.clone();
+        let pushes = net.take_plugin_pushes();
+        if pushes.is_empty() {
+            return;
+        }
+
+        for push in pushes {
+            let event = ServerEvent {
+                server_index: push.server_index,
+                plugin_id: push.plugin_id,
+                payload: push.payload,
+            };
+            let commands = self.plugins.on_server_event(&event);
+            for command in commands {
+                match command {
+                    Command::Notify { text } => self.message_error = Some(text),
+                    Command::OpenChat { chat } => {
+                        // Only switch to a chat the selected server still knows.
+                        let exists = {
+                            let config = cx.global::<ClientConfig>();
+                            self.active_server_index(config)
+                                .is_some_and(|index| {
+                                    net.chats(index).iter().any(|known| known.uuid == chat)
+                                })
+                        };
+                        if exists {
+                            self.select_chat(chat, window, cx);
+                        }
+                    }
+                    Command::SetComposerText { chat, text } => {
+                        if self.selected_chat == Some(chat) {
+                            self.message_draft = text;
+                            self.message_cursor = TextCursor::at_end(&self.message_draft);
+                        }
+                    }
+                    Command::SendText { chat, text } => {
+                        if self.selected_chat == Some(chat) {
+                            self.message_draft = text;
+                            self.message_cursor = TextCursor::at_end(&self.message_draft);
+                            self.submit_message(window, cx);
+                        }
+                    }
+                    Command::RefreshChats => {}
+                }
             }
         }
     }

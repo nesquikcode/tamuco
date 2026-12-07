@@ -27,6 +27,7 @@ use crate::protocol::chat::{
     Attachments, ClientChat, ClientChatMember, ClientMessage, SizedContent, TextFormatting,
 };
 use crate::protocol::packets::ServerMetadata;
+use crate::protocol::plugin::{PluginAdvert, PluginId};
 
 mod chats;
 mod files;
@@ -71,6 +72,10 @@ const REGISTRATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Newest messages kept in a chat's local cache file. Older pages stay on the
 /// server and are fetched again when the user scrolls up.
 const CHAT_CACHE_MESSAGES_LIMIT: usize = 300;
+
+/// Plugin pushes waiting for the UI. Beyond this the oldest push is dropped so
+/// a plugin that never gets drained cannot grow the queue without bound.
+const PLUGIN_PUSH_LIMIT: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct ServerRuntime {
@@ -195,6 +200,22 @@ pub struct ChatHistoryStatus {
     pub error: Option<String>,
 }
 
+/// One plugin payload pushed by a server, waiting for the UI to drain it.
+#[derive(Debug, Clone)]
+pub struct PluginPush {
+    pub server_index: usize,
+    pub plugin_id: PluginId,
+    pub payload: Vec<u8>,
+}
+
+/// The plugin advertisement a server sent during the handshake.
+#[derive(Debug, Clone)]
+pub struct PluginAdvertsState {
+    pub api: u16,
+    pub plugins: Vec<PluginAdvert>,
+    pub required: Vec<PluginId>,
+}
+
 impl Global for NetGlobal {}
 
 /// Handle stored as a GPUI global so workers and the UI share one instance.
@@ -257,6 +278,14 @@ pub struct NetState {
     downloads: Mutex<Vec<DownloadJob>>,
     /// Last upload/download failure per server and digest.
     file_errors: Mutex<HashMap<(usize, String), String>>,
+    /// Plugin packets pushed by servers, drained by the UI.
+    plugin_pushes: Mutex<Vec<PluginPush>>,
+    /// Plugin ids this client loaded, sent in `PluginHello`.
+    installed_plugins: Mutex<Vec<PluginId>>,
+    /// Plugin adverts received from each server.
+    plugin_adverts: Mutex<HashMap<usize, PluginAdvertsState>>,
+    /// Required plugins a server reported as missing after `PluginHello`.
+    plugin_required: Mutex<HashMap<usize, Vec<PluginId>>>,
     /// Files up to this size download without a click; `0` disables that.
     auto_download_limit: AtomicU64,
 }

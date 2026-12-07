@@ -96,6 +96,10 @@ impl NetState {
             local_files: Mutex::new(HashMap::new()),
             downloads: Mutex::new(Vec::new()),
             file_errors: Mutex::new(HashMap::new()),
+            plugin_pushes: Mutex::new(Vec::new()),
+            installed_plugins: Mutex::new(Vec::new()),
+            plugin_adverts: Mutex::new(HashMap::new()),
+            plugin_required: Mutex::new(HashMap::new()),
             auto_download_limit: AtomicU64::new(config.memory.auto_download_limit()),
         };
 
@@ -161,6 +165,81 @@ impl NetState {
             .and_then(|runtime| runtime.metadata.clone())
     }
 
+    /// Plugin ids the UI loaded. Replaces the set advertised in `PluginHello`
+    /// on the next connection.
+    pub fn set_installed_plugins(&self, ids: Vec<PluginId>) {
+        *self.installed_plugins.lock().unwrap() = ids;
+    }
+
+    pub fn installed_plugins(&self) -> Vec<PluginId> {
+        self.installed_plugins.lock().unwrap().clone()
+    }
+
+    /// Queues one plugin payload for the UI, dropping the oldest push once the
+    /// queue reaches [`PLUGIN_PUSH_LIMIT`].
+    pub(in crate::client::net) fn store_plugin_push(
+        &self,
+        server_index: usize,
+        plugin_id: PluginId,
+        payload: Vec<u8>,
+    ) {
+        let mut pushes = self.plugin_pushes.lock().unwrap();
+        if pushes.len() >= PLUGIN_PUSH_LIMIT {
+            pushes.remove(0);
+        }
+        pushes.push(PluginPush {
+            server_index,
+            plugin_id,
+            payload,
+        });
+    }
+
+    pub fn take_plugin_pushes(&self) -> Vec<PluginPush> {
+        std::mem::take(&mut *self.plugin_pushes.lock().unwrap())
+    }
+
+    pub(in crate::client::net) fn store_plugin_adverts(
+        &self,
+        server_index: usize,
+        api: u16,
+        plugins: Vec<PluginAdvert>,
+        required: Vec<PluginId>,
+    ) {
+        self.plugin_adverts.lock().unwrap().insert(
+            server_index,
+            PluginAdvertsState {
+                api,
+                plugins,
+                required,
+            },
+        );
+    }
+
+    pub fn plugin_adverts(&self, index: usize) -> Option<PluginAdvertsState> {
+        self.plugin_adverts.lock().unwrap().get(&index).cloned()
+    }
+
+    pub(in crate::client::net) fn store_plugin_required(
+        &self,
+        server_index: usize,
+        missing: Vec<PluginId>,
+    ) {
+        self.plugin_required
+            .lock()
+            .unwrap()
+            .insert(server_index, missing);
+    }
+
+    /// Required plugins the server reported missing after `PluginHello`.
+    pub fn plugin_required(&self, index: usize) -> Vec<PluginId> {
+        self.plugin_required
+            .lock()
+            .unwrap()
+            .get(&index)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     pub(super) fn is_current(&self, index: usize, generation: u64) -> bool {
         self.runtimes
             .lock()
@@ -186,6 +265,12 @@ impl NetState {
         // Chunk reservations belong to the previous socket generation. Put
         // them back so the new download workers can fetch them.
         self.reset_download_claims(index);
+
+        // Plugin adverts are per connection: wait for the new server's
+        // advertisement before sending `PluginHello` again.
+        self.plugin_adverts.lock().unwrap().remove(&index);
+        self.plugin_required.lock().unwrap().remove(&index);
+
         Some(generation)
     }
 
