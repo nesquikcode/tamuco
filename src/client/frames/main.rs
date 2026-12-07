@@ -150,6 +150,10 @@ pub struct MainView {
     chat_closing: bool,
     /// Shared progress for every modal: 0 = hidden, 1 = fully shown.
     overlay_anim: Tween,
+    /// Fade-out of [`Self::closing_overlay`]. Kept separate from
+    /// `overlay_anim`: closing a dialog that sits on top of another page must
+    /// not hide the page that stays open.
+    closing_anim: Tween,
     /// Copy of the dialog that is currently animating out.
     closing_overlay: Option<ClosingOverlay>,
     /// Last recovery request shown, kept while its overlay animates out.
@@ -240,6 +244,7 @@ impl MainView {
             chat_slide: Tween::new(0.0),
             chat_closing: false,
             overlay_anim: Tween::new(0.0),
+            closing_anim: Tween::new(1.0),
             closing_overlay: None,
             recovery_request: None,
             message_draft: String::new(),
@@ -270,6 +275,7 @@ impl MainView {
     fn is_animating(&self, now: Instant) -> bool {
         self.menu_anim.is_animating(now)
             || self.overlay_anim.is_animating(now)
+            || self.closing_anim.is_animating(now)
             || self.chat_slide.is_animating(now)
     }
 
@@ -346,6 +352,7 @@ impl MainView {
     /// animation continuous instead of snapping.
     fn begin_open_overlay(&mut self) {
         self.closing_overlay = None;
+        self.closing_anim.set(1.0);
         self.overlay_anim.animate_to_with(
             1.0,
             Instant::now(),
@@ -353,13 +360,31 @@ impl MainView {
         );
     }
 
+    /// Whether any live overlay page is mounted. A dialog may close while the
+    /// servers/settings page below it stays open.
+    fn has_open_overlay(&self) -> bool {
+        self.server_settings_open
+            || self.settings_page.is_some()
+            || self.account_dialog.is_some()
+            || self.server_dialog.is_some()
+            || self.chat_dialog.is_some()
+            || self.recovery_request.is_some()
+    }
+
     fn start_overlay_close(&mut self, overlay: ClosingOverlay) {
+        let now = Instant::now();
+        let spec = AnimationSpec::new(OVERLAY_DURATION, Easing::EaseInOutCubic);
         self.closing_overlay = Some(overlay);
-        self.overlay_anim.animate_to_with(
-            0.0,
-            Instant::now(),
-            AnimationSpec::new(OVERLAY_DURATION, Easing::EaseInOutCubic),
-        );
+        self.closing_anim.set(1.0);
+        self.closing_anim.animate_to_with(0.0, now, spec);
+
+        if self.has_open_overlay() {
+            // Another page is still open under the fading snapshot: keep it
+            // fully visible and clickable.
+            self.overlay_anim.animate_to_with(1.0, now, spec);
+        } else {
+            self.overlay_anim.set(0.0);
+        }
     }
 
     fn close_account_overlay(&mut self) {
@@ -1520,11 +1545,14 @@ impl MainView {
     pub fn dialog_cancel(
         &mut self,
         _event: &gpui::ClickEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.close_server_overlay();
         crate::client::keyboard::hide_keyboard();
+        // The dialog owned keyboard focus; hand it back so the keyboard
+        // shortcuts and the menu keep working after the overlay is gone.
+        window.focus(&self.key_focus, cx);
         cx.notify();
     }
 
@@ -3280,7 +3308,7 @@ impl Render for MainView {
             self.chat_closing = false;
             self.selected_chat = None;
         }
-        if self.overlay_anim.target() <= f32::EPSILON && !self.overlay_anim.is_animating(now) {
+        if self.closing_anim.target() <= f32::EPSILON && !self.closing_anim.is_animating(now) {
             self.closing_overlay = None;
         }
 
@@ -3374,9 +3402,11 @@ impl Render for MainView {
         });
 
         let viewport = window.viewport_size();
-        // Lift the whole interface above the Android keyboard. The window may
-        // or may not have been resized by adjustResize; the Java listener
-        // reports 0 when it already shrank.
+        // On Android the window itself is not resized (the manifest uses
+        // `adjustNothing`, because a fullscreen theme defeats `adjustResize` and
+        // the system would pan the whole surface). Shrink the root instead: it
+        // is top-aligned, so the top bar and chat header stay put while the
+        // message list gets shorter and the input row rises above the IME.
         let keyboard_height = crate::client::keyboard::keyboard_height();
         let content_height = (f32::from(viewport.height) - keyboard_height).max(0.0);
         let layout = Layout::compute(f32::from(viewport.width), content_height, &config.layout);
@@ -3576,6 +3606,7 @@ impl Render for MainView {
         }
 
         let appear = self.overlay_anim.value(now);
+        let closing_appear = self.closing_anim.value(now);
 
         if self.server_settings_open {
             root = root.child(servers::settings_overlay(
@@ -3637,11 +3668,22 @@ impl Render for MainView {
         if let Some(overlay) = self.closing_overlay.as_ref() {
             match overlay {
                 ClosingOverlay::Account(draft) => {
-                    root = root.child(account_dialog::overlay(&theme, layout, draft, appear, cx));
+                    root = root.child(account_dialog::overlay(
+                        &theme,
+                        layout,
+                        draft,
+                        closing_appear,
+                        cx,
+                    ));
                 }
                 ClosingOverlay::Server(draft) => {
                     root = root.child(server_dialog::overlay(
-                        &config, &theme, layout, draft, appear, cx,
+                        &config,
+                        &theme,
+                        layout,
+                        draft,
+                        closing_appear,
+                        cx,
                     ));
                 }
                 ClosingOverlay::Servers => {
@@ -3651,7 +3693,7 @@ impl Render for MainView {
                         layout,
                         &net.statuses(),
                         server_index,
-                        appear,
+                        closing_appear,
                         cx,
                     ));
                 }
@@ -3663,12 +3705,18 @@ impl Render for MainView {
                         *page,
                         self.theme_edit.as_ref(),
                         self.settings_error.as_deref(),
-                        appear,
+                        closing_appear,
                         cx,
                     ));
                 }
                 ClosingOverlay::Chat(draft) => {
-                    root = root.child(chat_dialog::overlay(&theme, layout, draft, appear, cx));
+                    root = root.child(chat_dialog::overlay(
+                        &theme,
+                        layout,
+                        draft,
+                        closing_appear,
+                        cx,
+                    ));
                 }
                 ClosingOverlay::Recovery {
                     request,
@@ -3686,7 +3734,7 @@ impl Render for MainView {
                         error,
                         *pending,
                         false,
-                        appear,
+                        closing_appear,
                         cx,
                     ));
                 }
@@ -3789,6 +3837,7 @@ impl Render for MainView {
         // Keep the animation clock running while either transition is active.
         if self.chat_slide.is_animating(now)
             || self.overlay_anim.is_animating(now)
+            || self.closing_anim.is_animating(now)
             || self.menu_anim.is_animating(now)
         {
             window.request_animation_frame();
