@@ -1,7 +1,10 @@
-# Plugin architecture (design notes)
+# Plugin architecture
 
-Status: **design only**. No plugin loader, ABI or registry exists in code yet.
-This document exists so the module layout keeps the right seams.
+Status: **API v1 implemented; loader deferred**. The wire reservation, server
+host, client host and UI event delivery exist in code. How plugin modules are
+obtained (config list, `cdylib`, WASM, separate process) is intentionally
+unspecified; `PluginHost::new(Vec<Box<dyn Plugin>>)` is the seam every loader
+will target.
 
 Decision (2026-12-07):
 
@@ -47,9 +50,11 @@ Decision (2026-12-07):
 
 When a plugin API module is added, it is a **façade**:
 
-- server: `server::api` re-exporting the allowed subset of `data`, `files`,
-  `router` and `handlers` helpers, plus host traits;
-- client: `client::api` re-exporting `net` queries/commands and UI slot types.
+- server: `server::plugins` re-exporting the manifest/capability types and the
+  host traits; `Context` is the only way a plugin reaches `data`, `files`,
+  `router` or `handlers` helpers;
+- client: `client::plugins` re-exporting the host, command queue, event type and
+  declarative UI slot types.
 
 No new state is introduced by these façades; they only narrow what external
 code is allowed to touch.
@@ -87,8 +92,8 @@ Chosen constraints (loading mechanism itself stays replaceable):
 | Kind | Who knows | Advertisement | Missing-peer policy |
 |---|---|---|---|
 | `client` | only the client | not advertised; server may infer effects indirectly | server ignores it entirely |
-| `server` | only the server | optional capability hint in `ServerMetadata` (for UI hints) | client needs nothing; it just sees effects |
-| `both` | both | server advertises `plugin_id`; client reports the set it has | plugin decides: `optional` (run server-side only) or `required` (refuse connection) |
+| `server` | only the server | listed in `Server::PluginAdverts` (UI hint) | client needs nothing; it just sees effects |
+| `both` | both | server advertises `plugin_id` and `required`; client answers with `PluginHello` | plugin decides: `optional` (run server-side only) or `required` (refuse connection) |
 
 Rules per kind:
 
@@ -101,15 +106,13 @@ Rules per kind:
   If the server advertises an id the client does not know, the client hides the
   related UI and keeps working.
 - **Client + server** plugins share a stable `plugin_id` and payload schema.
-  During the handshake the server advertises
-  `plugin_ids: Vec<u16>` + `required_ids: Vec<u16>`; the client replies with
-  the ids it actually loaded. If a required id is missing:
-  - `required` → server rejects the session with a human-readable reason
-    (dedicated close reason, not a generic error), or
-  - `optional` / configured off → the server disables that plugin for this
-    client and continues.
-  The reverse direction is symmetric: a client whose `both` plugin is
-  `required` may refuse to continue against a server without it.
+  Once the session is `FULL`, the server sends
+  `PluginAdverts { api, plugins, required }` and the client replies with
+  `PluginHello { api, plugins }` listing the ids it actually loaded. If a
+  required id is missing, the server sends `PluginRequired` and closes the
+  session; otherwise the plugin runs. The reverse direction (a client refusing
+  a server without its required plugin) is symmetric and planned, not wired
+  yet.
 
 `plugin_id` allocation: 16-bit id from the manifest, checked for collisions at
 load; the plugin name is the stable identity, the id is only the wire tag.
@@ -132,16 +135,17 @@ resolution between plugins, remote install/update flow.
 
 ### 4.1 Server side
 
-Host passes a context per call; a plugin never stores it across calls.
+Host passes a context per call; a plugin never stores it across calls. The
+fields `state`, `router` and the granted capability list are private, so every
+access goes through a capability check.
 
 ```rust
 pub struct Context<'a> {
     pub caller: Uuid,              // authenticated user acting now
     pub access: ConnectionAccess,
-    pub state: &'a mut ServerVars,
-    pub files: &'a FileStore,      // read/metadata only
-    pub log: &'a Logger,
-    pub now_ms: u64,
+    pub now_ms: u64,               // server clock
+    pub log: &'a Logger,           // always allowed
+    // private: &mut ServerVars, &RouterHandle, &[Capability]
 }
 ```
 
@@ -152,78 +156,86 @@ Allowed operations (capability in brackets):
 | `chat(uuid) -> Option<&ServerChat>` | `messages.read` |
 | `chats_for(user) -> Vec<&ServerChat>` | `messages.read` |
 | `user(uuid) -> Option<&ServerUser>` | `users.read` |
-| `messages(chat, limit) -> &[ServerMessage]` | `messages.read` |
-| `send(recipient, Server)` | `net.send`; queued, never blocks |
-| `send_message(chat, author_limit, text, attachments) -> Result<AcceptedMessage>` | `messages.write`; goes through core validation, dedup and ordering |
-| `reject(reason)` | only inside `on_message_before_accept` |
-| `has_file / file_len / read_metadata` | `files.read` |
-| `log` | always |
+| `messages(chat) -> Option<&[ServerMessage]>` | `messages.read` |
+| `send(recipient, Server) -> bool` | `net.send`; queued, never blocks |
+| `send_message(chat, client_msg_id, content, formatting, attachments) -> Result<AcceptedMessage, String>` | `messages.write`; goes through core validation, dedup, ordering and broadcast |
+| `files_dir() -> Option<&Path>` | `files.read` |
+| `has_capability(Capability) -> bool` | always |
 
-Hooks (each optional, ordered, traced by plugin id):
+Hooks (each optional, called in load order, panics caught and logged):
 
 | Hook | Arguments | Core default |
 |---|---|---|
-| `on_startup` | `&mut ServerVars` | – |
-| `on_message_before_accept` | `&mut Context`, `&mut NewMessage` | accept |
-| `on_message_after_accept` | `&Context`, `&AcceptedMessage` | – |
+| `on_startup` | `&mut Context` | – |
+| `on_message_before_accept` | `&mut Context`, `&mut NewMessage` → `HookOutcome` | accept |
+| `on_message_after_accept` | `&Context`, `&ServerMessage` | – |
 | `on_chat_created` | `&Context`, `&ServerChat` | – |
-| `on_user_joined` / `on_user_left` | `&Context`, `chat`, `user` | – |
-| `on_shutdown` | `&ServerVars` | – |
+| `on_plugin_packet` | `&mut Context`, `&[u8]` → `PluginReply` | no reply |
+| `on_shutdown` | `&mut Context` | – |
 
-Rules: hooks are synchronous and bounded by a host deadline; hooks never run on
-the handshake path; plugin-originated messages are validated by the same code
-path as client-originated ones.
+Rules: hooks are synchronous; the handshake, authentication, registration and
+key recovery stay core-only. A rejection is only honoured when the plugin holds
+`messages.reject`. A `NewMessage` rewrite is applied before the canonical
+message is stored. Planned but not wired yet: `on_user_joined` /
+`on_user_left`, files write access, a per-hook deadline.
 
 ### 4.2 Client side
 
-UI thread owns all state; plugin code may run on a worker and submit commands.
+UI thread owns all state; plugin code never touches gpui. A plugin returns
+commands and declarative slots, and the view applies them.
+
+Implemented command enum:
 
 ```rust
 pub enum Command {
-    SendMessage { chat: Uuid, text: String, attachments: Vec<PathBuf> },
+    SendText { chat: Uuid, text: String },
     SetComposerText { chat: Uuid, text: String },
-    Notify { level: Level, text: String },
-    OpenPanel { panel: PanelId },
+    Notify { text: String },
+    OpenChat { chat: Uuid },
     RefreshChats,
 }
 ```
 
-Read API available to plugins (snapshot, cloned):
+`MainView::sync_plugins` drains `Server::Plugin` payloads from the network queue
+at the start of every frame, calls `Plugin::on_server_event`, and applies the
+returned commands in order. `SendText` only runs when the target chat is
+currently open; everything else is a no-op otherwise.
 
-- `chats() -> Vec<ClientChat>`, `messages(chat) -> Vec<ClientMessage>`
-- `status() -> Vec<ServerStatus>`, `config() -> &ClientConfig` (read-only),
-  `plugin_config() -> serde_json::Value`
-- `self_uuid(server) -> Option<Uuid>`
+Implemented UI slot types (rendering is next): `SettingsSection { title, rows }`
+with `SettingsRow::Text` / `SettingsRow::Button { label, command }`. Only
+plugins holding `ui.settings` are asked for sections. Planned types:
+`ComposerCommand`, `MessageBadge`, `Panel(PanelId)`.
 
-UI slots (declarative, no gpui handles cross the API):
+Planned read API (snapshot, cloned, not exposed yet): `chats()`, `messages(chat)`,
+`status()`, `config()`, `plugin_config()`, `self_uuid(server)`.
 
-- `SettingsSection { title, rows: Vec<Row> }`
-- `MessageBadge { chat, message, label, color }`
-- `ComposerCommand { label: String, command: Command }`
-- `Panel(PanelId)` with rows/buttons that emit `Command`
+Slots will obey the existing product rules: media ≤75% pane width, icons drawn
+via `canvas`/`PathBuilder`, debug-only content stays behind dev builds.
 
-Slots obey the existing product rules: media ≤75% pane width, icons drawn via
-`canvas`/`PathBuilder`, debug-only content stays behind dev builds.
+## 5. Wire compatibility (implemented)
 
-Push handling: `Server::Plugin { plugin_id, payload }` is routed to the owning
-client plugin; the same command queue is used so the UI never locks.
-
-## 5. Wire compatibility
-
-- Add exactly one reserved variant per direction:
+- Reserved variants, appended to the end of the postcard enums:
 
   ```rust
-  Plugin { plugin_id: u16, payload: Box<[u8]> }
+  Client::PluginHello { api: u16, plugins: Vec<PluginId> }
+  Client::Plugin { plugin_id: u16, payload: Vec<u8> }
+  Server::PluginAdverts { api: u16, plugins: Vec<PluginAdvert>, required: Vec<PluginId> }
+  Server::PluginRequired { missing: Vec<PluginId> }
+  Server::Plugin { plugin_id: u16, payload: Vec<u8> }
+  Server::PluginError { plugin_id: u16, reason: String }
   ```
 
-  Append to `Client`/`Server` enums only; never reorder existing variants.
-- Unknown `plugin_id` → normal error payload, connection stays open.
-- `ServerMetadata` gains optional fields: `plugin_protocol: Option<u16>`,
-  `plugin_ids: Vec<u16>`, `required_ids: Vec<u16>`. Absence means "no plugin
-  support"; the client hides related UI and reports an empty set.
-- Missing **required** `both` plugin ends the session with a dedicated,
-  human-readable close reason, so the client can show "install plugin X" rather
-  than a generic disconnect.
+- `PluginAdverts` is sent **encrypted**, right after the session is registered,
+  not in the plaintext handshake. A server with no plugins sends nothing, so
+  peers that predate this feature see a byte-identical stream. Once a server
+  loads any plugin it requires a peer that understands the advert frame; there
+  is no down-negotiation to the old wire format.
+- The client answers with `PluginHello` once it has received the advert frame;
+  a missing `required` id produces `PluginRequired` and closes the session with
+  a readable reason.
+- Unknown `plugin_id` → `PluginError`, connection stays open.
+- Payloads are capped at `MAX_PLUGIN_PAYLOAD` (64 KiB) and adverts at
+  `MAX_PLUGIN_ADVERTS` (64).
 - Persisted data stays forward compatible: `#[serde(default)]`, optional
   fields, no enum discriminants changed.
 
@@ -243,24 +255,38 @@ Capability strings (granted at construction, enforced by the façade):
 
 ## 7. Phases
 
-1. **Seams (now)** – module split only; no plugin code, no new abstractions.
-2. **Protocol reservation** – add the `Plugin` variants, metadata advertisement
-   and required-plugin close reason behind a default-off feature; old peers
-   unaffected.
-3. **Server façade + loader** – `server::api`, dynamic module loading from
-   `plugins/`, `Context`, `on_message_*` hooks, one example server-only plugin
-   and an integration test on the existing handshake harness.
-4. **Client façade + slots** – commands, read snapshots, settings section,
-   composer command, message badge; client-only plugin loading from the client
-   data dir.
-5. **Both-kind negotiation** – advertisement/required policy, missing-plugin UI
-   and session refusal; one end-to-end example.
+1. **Seams** – module split; done.
+2. **Protocol reservation** – done: `Plugin`/`PluginHello`/`PluginAdverts`/
+   `PluginRequired`/`PluginError`, payload limits, postcard roundtrip tests.
+3. **Server API + host** – done: `server::plugins` (`Plugin`, `PluginHost`,
+   `Context`, capabilities, panic isolation), hooks wired into message accept,
+   chat creation and packet dispatch; adverts + required-plugin enforcement.
+   The dynamic loader is still a stub (`PluginHost::empty()` in `main`).
+4. **Client API + delivery** – done: `client::plugins` (`Plugin`, `Command`,
+   `ServerEvent`, `SettingsSection`), `NetState` push queue/adverts/hello,
+   `MainView` host that drains events and applies commands.
+5. **Loader + UI slots** – next: `cdylib` loader, settings section rendering,
+   composer command buttons, message badges, one example of each kind.
 6. **Sandbox option** – replaceable loader (WASM/out-of-process) if needed.
 
-## 8. Non-goals for this round
+## 8. Implemented surface (v1)
 
-- No loader, manifest parser, ABI or sandbox **implementation in this round**
-  (the design in §3 is the target, not current code).
-- No behavioural change to packets, persistence or rendering.
-- The refactor stays mechanical: seams are where code already is, not new
-  layers on top.
+| Path | What is there |
+|---|---|
+| `protocol::plugin` | `PluginId`, `PluginAdvert`, `PluginManifest`, `Capability`, `PLUGIN_API_VERSION`, `MAX_PLUGIN_PAYLOAD`, `MAX_PLUGIN_ADVERTS`, `payload_fits` |
+| `server::plugins` | `Plugin`, `PluginHost`, `Context`, `NewMessage`, `HookOutcome`, `PluginReply`, `PluginDispatch` |
+| `client::plugins` | `Plugin`, `PluginHost`, `ServerEvent`, `Command`, `SettingsSection`, `SettingsRow` |
+| `client::net` | `PluginPush`, `PluginAdvertsState`, `take_plugin_pushes`, `plugin_adverts`, `plugin_required`, `set_installed_plugins` |
+| `client::frames::main` | `sync_plugins` drains pushes per frame and applies `Notify`/`OpenChat`/`SetComposerText`/`SendText`/`RefreshChats` |
+
+Still missing on purpose: module loading, manifest files, settings UI rendering,
+local client-only transforms, a sample plugin, hot reload.
+
+## 9. Non-goals for this round
+
+- No loader, manifest parser, ABI or sandbox **implementation** yet (the design
+  in §3 is the target, not current code).
+- No settings/composer/badge rendering; no local client-only transforms; no
+  sample plugin; no hot reload.
+- No change to persistence formats and no change to the behaviour of a server
+  or client that loads zero plugins.
