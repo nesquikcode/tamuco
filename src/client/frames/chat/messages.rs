@@ -1,0 +1,742 @@
+//! Chat message list: the virtualized row builder, author grouping, message
+//! rows with avatars and timestamps, outbox rows and the history control.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, Bounds, Div, ElementId, ListState, PathBuilder, Pixels, Rgba,
+    SharedString, WeakEntity, Window, canvas, div, ease_in_out, list, point, prelude::*, px,
+};
+use uuid::Uuid;
+
+use super::attachments::{attachment_content_width, attachments_container};
+use super::*;
+use crate::client::avatar;
+use crate::client::display;
+use crate::client::frames::main::view_listener;
+use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
+use crate::client::theme::Theme;
+use crate::protocol::chat::{ClientChatMember, ClientMessage};
+
+/// Break a run of same-author messages after this many milliseconds, so a nick
+/// is repeated when the conversation resumes after a pause.
+pub(super) const MESSAGE_GROUP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
+/// Whether `message` begins a new author run: the first message always does,
+/// as does a switch of author or a pause longer than the group window.
+pub(super) fn starts_message_group(
+    previous: Option<&ClientMessage>,
+    message: &ClientMessage,
+) -> bool {
+    previous.is_none_or(|previous| {
+        previous.uuid != message.uuid
+            || message.sent_at.saturating_sub(previous.sent_at) > MESSAGE_GROUP_WINDOW_MS
+    })
+}
+
+pub(super) fn message_list(
+    theme: &Theme,
+    chat_uuid: Uuid,
+    messages: &Arc<Vec<ClientMessage>>,
+    pending: &[PendingMessage],
+    members: &[ClientChatMember],
+    history: &ChatHistoryStatus,
+    list_state: &ListState,
+    server_index: Option<usize>,
+    own_uuid: Option<Uuid>,
+    max_message_width: f32,
+    media_max_width: f32,
+    message_font_size: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &Arc<NetState>,
+    view: WeakEntity<MainView>,
+) -> gpui::AnyElement {
+    // The list owns the scroll container: only rows inside the viewport (plus
+    // a small overdraw) are built and laid out, so a long history costs the
+    // same per frame as a short one.
+    let theme = theme.clone();
+    let messages = messages.clone();
+    let pending = pending.to_vec();
+    let history = history.clone();
+    let audio_state = audio_state.cloned();
+    let slider_bounds = slider_bounds.clone();
+    let net = net.clone();
+    let members = members.to_vec();
+    let gap = theme.metrics.small_spacing;
+    let horizontal_padding = theme.metrics.spacing;
+    let vertical_padding = theme.metrics.small_spacing;
+
+    // Nothing to show yet: keep the plain centered hint (with the history
+    // control, so a retry stays reachable) instead of an empty virtual list.
+    if messages.is_empty() && pending.is_empty() {
+        let text = if history.loading {
+            "Загрузка истории…"
+        } else if history.error.is_some() {
+            "Не удалось загрузить историю"
+        } else {
+            "Пока нет сообщений"
+        };
+        return div()
+            .id("message-scroll")
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .gap(px(vertical_padding))
+            .px(px(horizontal_padding))
+            .py(px(vertical_padding))
+            .child(history_control(&theme, &history, &view))
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_muted.rgba())
+                    .child(text),
+            )
+            .into_any_element();
+    }
+
+    // Item 0 is the history control; the view's sync keeps that offset in
+    // step with prepended pages.
+    let last_index = messages.len().saturating_sub(1);
+    let view = view.clone();
+    list(list_state.clone(), move |ix, window, _cx| {
+        let row = if ix == 0 {
+            history_control(&theme, &history, &view).into_any_element()
+        } else if ix <= messages.len() {
+            let index = ix - 1;
+            let message = &messages[index];
+            let previous = index
+                .checked_sub(1)
+                .and_then(|previous| messages.get(previous));
+            let starts_group = starts_message_group(previous, message);
+            let row = message_row(
+                &theme,
+                message,
+                &members,
+                server_index,
+                own_uuid,
+                starts_group,
+                max_message_width,
+                media_max_width,
+                message_font_size,
+                audio_state.as_ref(),
+                &slider_bounds,
+                net.as_ref(),
+                &view,
+                window,
+            );
+            // Only the newest received message fades in. Older rows keep their
+            // plain element, so loading a page or opening a chat does not
+            // animate the whole history at once. Own messages are skipped
+            // while the outbox row is on screen to avoid a blink on echo.
+            if index == last_index && own_uuid != Some(message.uuid) {
+                fade_in_row(row, format!("message-{}-{}", chat_uuid, message.uuid))
+                    .into_any_element()
+            } else {
+                row.into_any_element()
+            }
+        } else {
+            let pending_index = ix - 1 - messages.len();
+            let message = &pending[pending_index];
+            // Pending messages are always ours; they continue the previous run
+            // when that run was also ours (or another pending message).
+            let starts_group = if pending_index > 0 {
+                false
+            } else {
+                messages
+                    .last()
+                    .is_none_or(|previous| own_uuid != Some(previous.uuid))
+            };
+            fade_in_row(
+                pending_row(
+                    &theme,
+                    message,
+                    &members,
+                    server_index,
+                    own_uuid,
+                    starts_group,
+                    max_message_width,
+                    media_max_width,
+                    message_font_size,
+                    audio_state.as_ref(),
+                    &slider_bounds,
+                    net.as_ref(),
+                    &view,
+                    window,
+                ),
+                format!("pending-{}-{}", chat_uuid, message.client_msg_id),
+            )
+            .into_any_element()
+        };
+
+        // The list lays items out back to back; spacing lives on the wrapper
+        // instead of a flex gap. `w_full` keeps the list row as wide as the
+        // viewport so own messages still align to the right edge.
+        div().w_full().pb(px(gap)).child(row).into_any_element()
+    })
+    .flex_1()
+    .min_h(px(0.0))
+    .px(px(horizontal_padding))
+    .py(px(vertical_padding))
+    .into_any_element()
+}
+
+/// Applies the shared message entrance animation: fade in and rise a few
+/// pixels. The element ID keeps the animation from replaying on every frame.
+fn fade_in_row(row: Div, id: String) -> impl IntoElement {
+    row.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
+        |row, progress| row.opacity(progress).mt(px((1.0 - progress) * 8.0)),
+    )
+}
+
+/// Width of the widest visual row of `text` when wrapped to `max_width`.
+///
+/// `WrappedLineLayout` reports the wrap width for a wrapped paragraph, which
+/// makes the bubble as wide as the available space even when every row is
+/// short. The row ends are the glyph positions recorded at each wrap boundary,
+/// the same values gpui uses for painting and hit testing.
+fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f32) -> f32 {
+    if text.is_empty() || max_width <= 0.0 {
+        return 0.0;
+    }
+
+    let font_size = px(font_size.max(1.0));
+    let style = window.text_style();
+    let run = style.to_run(text.len());
+    let mut width = max_width;
+
+    // Re-shaping at the measured width can break a row differently, so shrink
+    // until the widest row stops moving. Widths never grow, so this converges.
+    for _ in 0..4 {
+        let Ok(lines) = window.text_system().shape_text(
+            SharedString::from(text.to_string()),
+            font_size,
+            std::slice::from_ref(&run),
+            Some(px(width)),
+            None,
+        ) else {
+            return width;
+        };
+
+        let mut widest = 0.0_f32;
+        for line in &lines {
+            let runs = line.runs();
+            let mut row_start = 0.0_f32;
+            for boundary in line.wrap_boundaries() {
+                let Some(run) = runs.get(boundary.run_ix) else {
+                    continue;
+                };
+                let Some(glyph) = run.glyphs.get(boundary.glyph_ix) else {
+                    continue;
+                };
+                let row_end = f32::from(glyph.position.x);
+                widest = widest.max(row_end - row_start);
+                row_start = row_end;
+            }
+            widest = widest.max(f32::from(line.unwrapped_layout.width) - row_start);
+        }
+
+        if widest <= 0.0 {
+            return width;
+        }
+        if widest >= width - 0.5 {
+            return width;
+        }
+        width = widest;
+    }
+
+    width
+}
+
+fn pending_row(
+    theme: &Theme,
+    message: &PendingMessage,
+    members: &[ClientChatMember],
+    server_index: Option<usize>,
+    own_uuid: Option<Uuid>,
+    starts_group: bool,
+    max_message_width: f32,
+    media_max_width: f32,
+    message_font_size: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    view: &WeakEntity<MainView>,
+    window: &Window,
+) -> Div {
+    let avatar_size = message_avatar_size(theme);
+    let avatar_gap = theme.metrics.small_spacing;
+    let bubble_max_width = (max_message_width - avatar_size - avatar_gap).max(96.0);
+    let mut bubble = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .max_w(px(bubble_max_width))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(theme.colors.message_own.rgba());
+
+    let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
+    let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
+    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
+    let text = message.content.text.trim();
+    let text_width = if text.is_empty() {
+        0.0
+    } else {
+        wrapped_text_width(
+            window,
+            text,
+            message_font_size,
+            (bubble_max_width - text_padding * 2.0).max(32.0),
+        )
+    };
+    let bubble_width = (text_width + text_padding * 2.0).max(attachment_width + 4.0);
+    if bubble_width > 1.0 {
+        bubble = bubble.w(px((bubble_width + 1.0).ceil()));
+    }
+
+    if !text.is_empty() {
+        bubble = bubble.child(
+            div()
+                .px(px(text_padding))
+                .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .min_w(px(0.0))
+                .text_size(px(message_font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(text.to_string()),
+        );
+    }
+
+    if !message.attachments.is_empty() {
+        bubble = bubble.child(attachments_container(
+            theme,
+            &message.attachments,
+            server_index,
+            attachment_max_width,
+            window,
+            audio_state,
+            slider_bounds,
+            net,
+            view,
+        ));
+    }
+
+    bubble = bubble.child(
+        div()
+            .p(px(2.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(pending_spinner(
+                theme,
+                12.0,
+                format!("pending-spinner-{}", message.client_msg_id),
+            ))
+            .child(
+                div()
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .child("Отправка…"),
+            ),
+    );
+
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .min_w(px(0.0))
+        .items_end()
+        .gap(px(2.0));
+    if starts_group {
+        content = content.child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child("Вы"),
+        );
+    }
+    content = content.child(bubble);
+
+    // Only the first pending row of a run paints the avatar; the slot stays
+    // reserved on the rest so the bubbles line up.
+    let avatar = if starts_group {
+        member_avatar(
+            theme,
+            net,
+            members,
+            own_uuid.unwrap_or_else(Uuid::nil),
+            "Вы",
+            avatar_size,
+        )
+    } else {
+        div().size(px(avatar_size)).flex_shrink_0()
+    };
+
+    div()
+        .flex()
+        .w_full()
+        .items_start()
+        .justify_end()
+        .gap(px(avatar_gap))
+        .child(content)
+        .child(avatar)
+}
+
+/// Small rotating arc shown while a message waits for the server echo.
+///
+/// The rotation is driven by an animation with an fps cap rather than by
+/// `request_animation_frame` on every paint: an unconfirmed message can stay in
+/// the outbox for as long as the server is unreachable, and an uncapped
+/// spinner would then repaint the whole view at the display refresh rate
+/// forever.
+fn pending_spinner(theme: &Theme, size: f32, id: String) -> impl IntoElement {
+    let track = theme.colors.text_secondary.rgba();
+    let spinner = canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let phase = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| (elapsed.as_millis() % 800) as f32 / 800.0)
+                .unwrap_or(0.0);
+            paint_spinner(bounds, phase, track, window);
+        },
+    )
+    .size(px(size));
+
+    spinner.with_animation(
+        ElementId::Name(id.into()),
+        Animation::new(Duration::from_millis(800))
+            .repeat()
+            .with_max_fps(20.0),
+        |spinner, _| spinner,
+    )
+}
+
+fn paint_spinner(bounds: Bounds<Pixels>, phase: f32, color: Rgba, window: &mut Window) {
+    let diameter = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    let thickness = 2.0;
+    let radius = (diameter - thickness) / 2.0 - 1.0;
+    if radius <= 0.0 {
+        return;
+    }
+
+    let center = bounds.center();
+    let center_x = f32::from(center.x);
+    let center_y = f32::from(center.y);
+    let radii = point(px(radius), px(radius));
+    let start_angle = -std::f32::consts::FRAC_PI_2 + phase * std::f32::consts::TAU;
+    let sweep = std::f32::consts::TAU * 0.35;
+    let end_angle = start_angle + sweep;
+
+    let mut builder = PathBuilder::stroke(px(thickness));
+    builder.move_to(point(
+        px(center_x + radius * start_angle.cos()),
+        px(center_y + radius * start_angle.sin()),
+    ));
+    builder.arc_to(
+        radii,
+        px(0.0),
+        false,
+        true,
+        point(
+            px(center_x + radius * end_angle.cos()),
+            px(center_y + radius * end_angle.sin()),
+        ),
+    );
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, with_alpha(color, 0.9));
+    }
+}
+
+fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity<MainView>) -> Div {
+    let row = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(theme.metrics.small_spacing))
+        .min_h(px(24.0))
+        .text_size(px(theme.metrics.small_font_size))
+        .text_color(theme.colors.text_muted.rgba());
+
+    if history.loading {
+        return row.child("Загрузка истории…");
+    }
+    if history.error.is_some() {
+        return row.child("История не загрузилась").child(
+            div()
+                .id("history-retry")
+                .px(px(8.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(theme.colors.input.rgba())
+                .text_color(theme.colors.text_secondary.rgba())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(view_listener(view, |view, _: &gpui::ClickEvent, _, cx| {
+                    view.retry_history(cx);
+                }))
+                .child("Повторить"),
+        );
+    }
+    if history.has_more {
+        return row.child(
+            div()
+                .id("history-older")
+                .px(px(10.0))
+                .py(px(3.0))
+                .rounded(px(theme.metrics.corner_radius))
+                .bg(theme.colors.input.rgba())
+                .text_color(theme.colors.text_secondary.rgba())
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .on_click(view_listener(view, |view, _: &gpui::ClickEvent, _, cx| {
+                    view.load_older_history(cx);
+                }))
+                .child("Загрузить ещё"),
+        );
+    }
+    if history.loaded {
+        return row.child("Начало истории");
+    }
+
+    div().h(px(0.0))
+}
+
+/// Local wall-clock time of a message as `HH:MM:SS`. Conversion failures
+/// (for example a timestamp that does not fit in `i64`) hide the label.
+pub(super) fn message_time_label(sent_at: u64) -> String {
+    let Ok(millis) = i64::try_from(sent_at) else {
+        return String::new();
+    };
+    let Ok(timestamp) = jiff::Timestamp::from_millisecond(millis) else {
+        return String::new();
+    };
+    timestamp
+        .to_zoned_datetime(system_time_zone().clone())
+        .strftime("%H:%M:%S")
+        .to_string()
+}
+
+/// System time zone resolved once. `TimeZone::system()` runs a platform
+/// heuristic (it may stat the zoneinfo database), and the message list would
+/// otherwise repeat it for every visible row on every frame.
+fn system_time_zone() -> &'static jiff::tz::TimeZone {
+    static ZONE: std::sync::OnceLock<jiff::tz::TimeZone> = std::sync::OnceLock::new();
+    ZONE.get_or_init(jiff::tz::TimeZone::system)
+}
+
+fn message_row(
+    theme: &Theme,
+    message: &ClientMessage,
+    members: &[ClientChatMember],
+    server_index: Option<usize>,
+    own_uuid: Option<Uuid>,
+    starts_group: bool,
+    max_message_width: f32,
+    media_max_width: f32,
+    message_font_size: f32,
+    audio_state: Option<&AudioUiState>,
+    slider_bounds: &SliderBounds,
+    net: &NetState,
+    view: &WeakEntity<MainView>,
+    window: &Window,
+) -> Div {
+    let author = display::user_name(Some(&message.author.text), message.uuid);
+    let own = own_uuid == Some(message.uuid);
+    let avatar_size = message_avatar_size(theme);
+    let avatar_gap = theme.metrics.small_spacing;
+    // The avatar column is reserved on every row of a run, so bubbles stay
+    // aligned whether or not the avatar is painted on this particular row.
+    let bubble_max_width = (max_message_width - avatar_size - avatar_gap).max(96.0);
+
+    let mut bubble = div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .max_w(px(bubble_max_width))
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(if own {
+            theme.colors.message_own.rgba()
+        } else {
+            theme.colors.message_other.rgba()
+        });
+
+    // A wrapped paragraph always reports its wrap width, so laying the bubble
+    // out from the text's intrinsic width gives every long message the full
+    // bubble width and leaves a gap after the last short row. Measure the real
+    // row widths instead and give the bubble exactly that width. Every media
+    // tile is sized independently by its own aspect ratio.
+    let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
+    let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
+    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
+    let text = message.content.text.trim();
+    let text_width = if text.is_empty() {
+        0.0
+    } else {
+        wrapped_text_width(
+            window,
+            text,
+            message_font_size,
+            (bubble_max_width - text_padding * 2.0).max(32.0),
+        )
+    };
+    let time_font_size = (theme.metrics.small_font_size * 0.92).max(9.0);
+    let time_label = message_time_label(message.sent_at);
+    // Reserve room for the timestamp even when the message itself is short,
+    // so it never wraps or gets clipped at the bubble edge.
+    let time_width = if time_label.is_empty() {
+        0.0
+    } else {
+        wrapped_text_width(
+            window,
+            "00:00:00",
+            time_font_size,
+            (bubble_max_width - text_padding * 2.0).max(32.0),
+        )
+    };
+    let bubble_width = (text_width + text_padding * 2.0)
+        .max(attachment_width + 4.0)
+        .max(time_width + text_padding * 2.0);
+    if bubble_width > 1.0 {
+        bubble = bubble.w(px((bubble_width + 1.0).ceil()));
+    }
+
+    if !text.is_empty() {
+        bubble = bubble.child(
+            div()
+                .px(px(text_padding))
+                .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .min_w(px(0.0))
+                .text_size(px(message_font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(text.to_string()),
+        );
+    }
+
+    if !message.attachments.is_empty() {
+        bubble = bubble.child(attachments_container(
+            theme,
+            &message.attachments,
+            server_index,
+            attachment_max_width,
+            window,
+            audio_state,
+            slider_bounds,
+            net,
+            view,
+        ));
+    }
+
+    if !time_label.is_empty() {
+        bubble = bubble.child(
+            div()
+                .flex()
+                .justify_end()
+                .px(px(text_padding))
+                .pb(px(2.0))
+                .text_size(px(time_font_size))
+                .text_color(with_alpha(theme.colors.text_muted.rgba(), 0.8))
+                .child(time_label),
+        );
+    }
+
+    let mut content = div()
+        .flex()
+        .flex_col()
+        .min_w(px(0.0))
+        .gap(px(2.0))
+        .when(own, |column| column.items_end())
+        .when(!own, |column| column.items_start());
+    if starts_group {
+        content = content.child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child(if own { "Вы".to_string() } else { author }),
+        );
+    }
+    content = content.child(bubble);
+
+    // One avatar per run, aligned with the first bubble; later rows keep the
+    // same slot empty so their bubbles end on the same edge.
+    let avatar = if starts_group {
+        member_avatar(
+            theme,
+            net,
+            members,
+            message.uuid,
+            &message.author.text,
+            avatar_size,
+        )
+    } else {
+        div().size(px(avatar_size)).flex_shrink_0()
+    };
+
+    let mut row = div()
+        .flex()
+        .w_full()
+        .items_start()
+        .gap(px(avatar_gap))
+        .when(own, |row| row.justify_end())
+        .when(!own, |row| row.justify_start());
+    if own {
+        row = row.child(content).child(avatar);
+    } else {
+        row = row.child(avatar).child(content);
+    }
+    row
+}
+
+/// Side length of the avatar shown next to a message. Smaller than the chat
+/// header avatar so a run of messages does not dominate the pane.
+fn message_avatar_size(theme: &Theme) -> f32 {
+    (theme.metrics.avatar_size * 0.7).max(24.0)
+}
+
+/// Round avatar of one chat member. Falls back to the first letter of the nick
+/// when the avatar is not downloaded or cannot be decoded.
+fn member_avatar(
+    theme: &Theme,
+    net: &NetState,
+    members: &[ClientChatMember],
+    uuid: Uuid,
+    name: &str,
+    size: f32,
+) -> Div {
+    let path = members
+        .iter()
+        .find(|member| member.uuid == uuid)
+        .and_then(|member| member.avatar_sha256.as_deref())
+        .and_then(|sha256| net.cached_file(sha256));
+    let fallback = name
+        .trim()
+        .chars()
+        .next()
+        .unwrap_or('?')
+        .to_uppercase()
+        .to_string();
+
+    let mut avatar = div()
+        .flex_shrink_0()
+        .size(px(size))
+        .rounded(px(size / 2.0))
+        .overflow_hidden()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(theme.colors.selected.rgba())
+        .text_size(px(theme.metrics.small_font_size))
+        .text_color(theme.colors.text_primary.rgba());
+    if let Some(path) = path {
+        avatar = avatar.child(avatar::element(&path));
+    } else {
+        avatar = avatar.child(fallback);
+    }
+    avatar
+}

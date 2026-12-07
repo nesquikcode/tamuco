@@ -1,0 +1,578 @@
+//! Unit tests for the per-server network state.
+
+use super::*;
+
+use crate::protocol::FILE_CHUNK_SIZE;
+use crate::protocol::SHA256_HEX_LEN;
+use crate::protocol::chat::{ChatPreview, SizedNickname};
+
+use super::chats::chat_file_hashes;
+use super::files::should_auto_download;
+
+fn test_net() -> NetState {
+    let cache_dir = std::env::temp_dir().join(format!("tamuco-test-cache-{}", Uuid::new_v4()));
+    NetState {
+        runtimes: Mutex::new(Vec::new()),
+        configs: Mutex::new(Vec::new()),
+        keys_dir: PathBuf::from("."),
+        profile: Mutex::new(ProfileConfig::default()),
+        avatar_hashes: Mutex::new(HashMap::new()),
+        chat_previews: Mutex::new(HashMap::new()),
+        username_errors: Mutex::new(HashMap::new()),
+        outbox: Mutex::new(Vec::new()),
+        chat_messages: Mutex::new(HashMap::new()),
+        history_states: Mutex::new(HashMap::new()),
+        history_requests: Mutex::new(Vec::new()),
+        chats: Mutex::new(HashMap::new()),
+        chat_creates: Mutex::new(HashMap::new()),
+        chat_create_attempts: Mutex::new(HashMap::new()),
+        chat_create_errors: Mutex::new(HashMap::new()),
+        rejected: Mutex::new(Vec::new()),
+        registration: Mutex::new(Vec::new()),
+        recovery_submissions: Mutex::new(HashMap::new()),
+        chat_cache_dir: cache_dir.join("chats"),
+        cache_dir,
+        uploads: Mutex::new(Vec::new()),
+        uploaded: Mutex::new(HashSet::new()),
+        local_files: Mutex::new(HashMap::new()),
+        downloads: Mutex::new(Vec::new()),
+        file_errors: Mutex::new(HashMap::new()),
+        auto_download_limit: AtomicU64::new(10 * 1024 * 1024),
+    }
+}
+
+fn test_net_with_cache(cache_dir: PathBuf) -> NetState {
+    NetState {
+        chat_cache_dir: cache_dir.join("chats"),
+        cache_dir,
+        ..test_net()
+    }
+}
+
+fn message(chat: Uuid, sent_at: u64) -> ClientMessage {
+    ClientMessage {
+        sent_at,
+        uuid: Uuid::new_v4(),
+        chat_uuid: chat,
+        author: Arc::new(SizedNickname {
+            text: "tester".to_string(),
+        }),
+        content: Arc::new(SizedContent {
+            text: "hello".to_string(),
+        }),
+        formatting: Vec::new().into(),
+        attachments: Vec::new().into(),
+    }
+}
+
+fn chat_row(chat: Uuid, name: &str) -> ClientChat {
+    ClientChat {
+        uuid: chat,
+        name: name.to_string(),
+        unique_name: None,
+        description: None,
+        avatar_sha256: None,
+        members: Vec::new().into(),
+    }
+}
+
+#[test]
+fn outbox_retries_until_confirmed() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let client_msg_id = net.queue_message(
+        0,
+        chat,
+        SizedContent {
+            text: "hello".to_string(),
+        },
+        Vec::new(),
+        Vec::new(),
+    );
+
+    assert_eq!(net.pending_messages(0).len(), 1);
+
+    let now = Instant::now();
+    let due = net.due_messages(0, now);
+    assert_eq!(due.len(), 1);
+    assert_eq!(due[0].client_msg_id, client_msg_id);
+
+    // The next attempt is scheduled into the future.
+    assert!(net.due_messages(0, now).is_empty());
+
+    net.complete_message(0, client_msg_id, message(chat, 100));
+    assert!(net.pending_messages(0).is_empty());
+    assert_eq!(net.messages(0, chat).len(), 1);
+}
+
+#[test]
+fn confirmed_messages_deduplicate_by_sent_at() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let echoed = message(chat, 100);
+
+    net.store_message(0, echoed.clone());
+    net.store_message(0, echoed);
+
+    assert_eq!(net.messages(0, chat).len(), 1);
+}
+
+#[test]
+fn chats_store_without_duplicating_same_uuid() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let first = chat_row(chat, "A");
+    net.store_chat(0, first);
+    let updated = chat_row(chat, "B");
+    net.store_chat(0, updated);
+
+    assert_eq!(net.chats(0).len(), 1);
+    assert_eq!(net.chats(0)[0].name, "B");
+}
+
+#[test]
+fn chat_file_hashes_include_chat_and_member_avatars() {
+    let chat_avatar = "a".repeat(64);
+    let member_avatar = "b".repeat(64);
+    let mut chat = chat_row(Uuid::new_v4(), "A");
+    chat.avatar_sha256 = Some(chat_avatar.clone());
+    chat.members = vec![ClientChatMember {
+        uuid: Uuid::new_v4(),
+        permissions: Default::default(),
+        username: None,
+        nickname: None,
+        avatar_sha256: Some(member_avatar.clone()),
+    }]
+    .into_boxed_slice();
+
+    let hashes = chat_file_hashes(&chat);
+    assert!(hashes.contains(&chat_avatar));
+    assert!(hashes.contains(&member_avatar));
+}
+
+#[test]
+fn auto_download_respects_the_configured_limit() {
+    let limit = 10 * 1024 * 1024;
+    assert!(should_auto_download(Some(5 * 1024 * 1024), limit));
+    assert!(should_auto_download(Some(limit), limit));
+    assert!(!should_auto_download(Some(limit + 1), limit));
+    assert!(!should_auto_download(Some(0), limit));
+    // Legacy photos have no size in their metadata.
+    assert!(should_auto_download(None, limit));
+}
+
+#[test]
+fn zero_limit_disables_automatic_downloads() {
+    assert!(!should_auto_download(Some(1), 0));
+    assert!(!should_auto_download(None, 0));
+}
+
+#[test]
+fn upload_batches_pipeline_chunks_and_track_progress() {
+    let path = std::env::temp_dir().join(format!("tamuco-upload-{}", Uuid::new_v4()));
+    let size = FILE_CHUNK_SIZE * 2 + 7;
+    std::fs::write(&path, vec![9u8; size]).unwrap();
+    let sha256 = "a".repeat(SHA256_HEX_LEN);
+    let net = test_net();
+
+    assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+    let batch = net.next_upload_batch(0);
+    assert_eq!(batch.len(), 3);
+    assert_eq!(batch[0].offset, 0);
+    assert_eq!(batch[1].offset, FILE_CHUNK_SIZE as u64);
+    assert_eq!(batch[2].offset, (FILE_CHUNK_SIZE * 2) as u64);
+    assert_eq!(batch[2].data.len(), 7);
+    assert_eq!(net.upload_progress(0, &sha256), Some(0.0));
+
+    net.advance_upload(0, &sha256, FILE_CHUNK_SIZE as u64);
+    let progress = net.upload_progress(0, &sha256).unwrap();
+    assert!(progress > 0.0 && progress < 1.0);
+
+    net.advance_upload(0, &sha256, size as u64);
+    assert_eq!(net.upload_progress(0, &sha256), None);
+    assert!(net.is_uploaded(0, &sha256));
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn upload_batches_share_the_window_between_files() {
+    let first_path =
+        std::env::temp_dir().join(format!("tamuco-upload-first-{}", Uuid::new_v4()));
+    let second_path =
+        std::env::temp_dir().join(format!("tamuco-upload-second-{}", Uuid::new_v4()));
+    let first_size = FILE_CHUNK_SIZE + 11;
+    let second_size = FILE_CHUNK_SIZE * 2 + 3;
+    std::fs::write(&first_path, vec![1u8; first_size]).unwrap();
+    std::fs::write(&second_path, vec![2u8; second_size]).unwrap();
+    let first_sha = "a".repeat(SHA256_HEX_LEN);
+    let second_sha = "b".repeat(SHA256_HEX_LEN);
+    let net = test_net();
+
+    assert!(net.queue_upload(0, first_path.clone(), first_sha.clone()));
+    assert!(net.queue_upload(0, second_path.clone(), second_sha.clone()));
+
+    let batch = net.next_upload_batch(0);
+    assert_eq!(batch.len(), 5);
+    assert_ne!(batch[0].sha256, batch[1].sha256);
+
+    let first_offsets = batch
+        .iter()
+        .filter(|chunk| chunk.sha256 == first_sha)
+        .map(|chunk| chunk.offset)
+        .collect::<Vec<_>>();
+    assert_eq!(first_offsets, vec![0, FILE_CHUNK_SIZE as u64]);
+
+    let second_offsets = batch
+        .iter()
+        .filter(|chunk| chunk.sha256 == second_sha)
+        .map(|chunk| chunk.offset)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        second_offsets,
+        vec![0, FILE_CHUNK_SIZE as u64, (FILE_CHUNK_SIZE * 2) as u64]
+    );
+
+    for chunk in &batch {
+        net.advance_upload(0, &chunk.sha256, chunk.data.len() as u64);
+    }
+    assert!(net.is_uploaded(0, &first_sha));
+    assert!(net.is_uploaded(0, &second_sha));
+
+    let _ = std::fs::remove_file(first_path);
+    let _ = std::fs::remove_file(second_path);
+}
+
+#[test]
+fn sender_sees_its_uploaded_file_without_downloading_it_back() {
+    let cache = std::env::temp_dir().join(format!("tamuco-sent-cache-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+    let path = std::env::temp_dir().join(format!("tamuco-sent-{}", Uuid::new_v4()));
+    let bytes = b"already local";
+    std::fs::write(&path, bytes).unwrap();
+    let sha256 = "9".repeat(SHA256_HEX_LEN);
+
+    assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+    let cached = net
+        .cached_file(&sha256)
+        .expect("the sender already has the bytes");
+    assert_eq!(std::fs::read(&cached).unwrap(), bytes);
+    assert!(!net.is_uploaded(0, &sha256));
+
+    net.advance_upload(0, &sha256, bytes.len() as u64);
+    assert!(net.is_uploaded(0, &sha256));
+    assert!(!net.download_pending(0));
+    let cached = net
+        .cached_file(&sha256)
+        .expect("the sender still has the bytes");
+    assert_eq!(std::fs::read(&cached).unwrap(), bytes);
+
+    drop(net);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn chat_cache_survives_a_restart() {
+    let cache = std::env::temp_dir().join(format!("tamuco-chat-cache-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let server = ServerConfig {
+        name: "test".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 1234,
+        ..Default::default()
+    };
+
+    let net = test_net_with_cache(cache.clone());
+    net.configs.lock().unwrap().push(server.clone());
+
+    let chat = Uuid::new_v4();
+    net.store_chats(0, vec![chat_row(chat, "Cached")]);
+    net.store_message(0, message(chat, 42));
+
+    drop(net);
+
+    let restored = test_net_with_cache(cache.clone());
+    restored.load_chat_cache(std::slice::from_ref(&server));
+
+    assert_eq!(restored.chats(0).len(), 1);
+    assert_eq!(restored.chats(0)[0].name, "Cached");
+    let messages = restored.messages(0, chat);
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].sent_at, 42);
+    assert_eq!(restored.last_message(0, chat).unwrap().sent_at, 42);
+
+    drop(restored);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn previews_keep_the_latest_message_and_clear_missing_chats() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    net.store_previews(
+        0,
+        vec![ChatPreview {
+            chat,
+            message: Some(message(chat, 100)),
+        }],
+    );
+    assert_eq!(net.last_message(0, chat).unwrap().sent_at, 100);
+
+    // A live message upgrades the cached preview.
+    net.store_message(0, message(chat, 120));
+    assert_eq!(net.last_message(0, chat).unwrap().sent_at, 120);
+
+    // An older response must not downgrade it.
+    net.store_previews(
+        0,
+        vec![ChatPreview {
+            chat,
+            message: Some(message(chat, 90)),
+        }],
+    );
+    assert_eq!(net.last_message(0, chat).unwrap().sent_at, 120);
+
+    // A chat without messages loses its stale preview.
+    net.store_previews(
+        0,
+        vec![ChatPreview {
+            chat,
+            message: None,
+        }],
+    );
+    assert!(net.last_message(0, chat).is_none());
+}
+
+#[test]
+fn download_reports_progress_and_stores_completed_file() {
+    let cache = std::env::temp_dir().join(format!("tamuco-download-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+    let sha256 = "c".repeat(64);
+    let total = FILE_CHUNK_SIZE * 2 + 4;
+
+    assert!(net.queue_download_sized(0, &sha256, Some(total as u64)));
+    assert!(net.is_downloading(0, &sha256));
+    assert_eq!(net.download_progress(0, &sha256), Some(0.0));
+
+    let first = net.claim_download_chunk(0).expect("first chunk");
+    assert_eq!(first.offset, 0);
+    let second = net.claim_download_chunk(0).expect("second chunk");
+    assert_eq!(second.offset, FILE_CHUNK_SIZE as u64);
+    let third = net.claim_download_chunk(0).expect("third chunk");
+    assert_eq!(third.offset, (FILE_CHUNK_SIZE * 2) as u64);
+    assert_eq!(first.sha256, sha256);
+    assert_eq!(second.sha256, sha256);
+
+    // Chunks may arrive out of order; the staging file is written at the
+    // offset carried by each reply.
+    assert!(
+        !net.receive_download_chunk(0, &sha256, third.offset, false, &[7, 8, 9, 10])
+            .unwrap()
+    );
+    let progress = net.download_progress(0, &sha256).unwrap();
+    assert!(progress > 0.0 && progress < 1.0);
+
+    let first_data = vec![1u8; FILE_CHUNK_SIZE];
+    assert!(
+        !net.receive_download_chunk(0, &sha256, first.offset, true, &first_data)
+            .unwrap()
+    );
+    let second_data = vec![2u8; FILE_CHUNK_SIZE];
+    assert!(
+        net.receive_download_chunk(0, &sha256, second.offset, true, &second_data)
+            .unwrap()
+    );
+
+    assert!(!net.is_downloading(0, &sha256));
+    assert!(net.download_progress(0, &sha256).is_none());
+    let path = net.cached_file(&sha256).expect("completed file is cached");
+    let bytes = std::fs::read(path).unwrap();
+    assert_eq!(bytes.len(), total);
+    assert_eq!(&bytes[..FILE_CHUNK_SIZE], &first_data[..]);
+    assert_eq!(
+        &bytes[FILE_CHUNK_SIZE..FILE_CHUNK_SIZE * 2],
+        &second_data[..]
+    );
+    assert_eq!(&bytes[FILE_CHUNK_SIZE * 2..], &[7, 8, 9, 10]);
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn unknown_size_downloads_use_an_ordered_stream() {
+    let cache = std::env::temp_dir().join(format!("tamuco-download-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+    let sha256 = "e".repeat(64);
+
+    assert!(net.queue_download_sized(0, &sha256, None));
+    let first = net.claim_download_chunk(0).expect("first chunk");
+    assert_eq!(first.offset, 0);
+    assert!(net.claim_download_chunk(0).is_none(), "one ordered stream");
+    assert!(
+        !net.receive_download_chunk(0, &sha256, 0, true, &[1, 2, 3])
+            .unwrap()
+    );
+
+    let second = net.claim_download_chunk(0).expect("second chunk");
+    assert_eq!(second.offset, 3);
+    assert!(
+        net.receive_download_chunk(0, &sha256, 3, false, &[4, 5])
+            .unwrap()
+    );
+    assert_eq!(
+        std::fs::read(net.cached_file(&sha256).unwrap()).unwrap(),
+        [1, 2, 3, 4, 5]
+    );
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn resetting_claims_makes_interrupted_chunks_available_again() {
+    let cache = std::env::temp_dir().join(format!("tamuco-download-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+    let sha256 = "f".repeat(64);
+    let total = FILE_CHUNK_SIZE + 1;
+
+    assert!(net.queue_download_sized(0, &sha256, Some(total as u64)));
+    let first = net.claim_download_chunk(0).expect("first chunk");
+    assert_eq!(first.offset, 0);
+    assert_eq!(
+        net.claim_download_chunk(0).expect("second chunk").offset,
+        FILE_CHUNK_SIZE as u64
+    );
+
+    net.reset_download_claims(0);
+    let claimed = net.claim_download_chunk(0).expect("chunk after reset");
+    assert!(claimed.offset == 0 || claimed.offset == FILE_CHUNK_SIZE as u64);
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn download_size_mismatch_is_rejected_and_staging_is_removed() {
+    let cache = std::env::temp_dir().join(format!("tamuco-download-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+    let sha256 = "d".repeat(64);
+
+    net.fail_download(0, &sha256, "previous failure".to_string());
+    assert!(net.download_error(0, &sha256).is_some());
+
+    assert!(net.queue_download_sized(0, &sha256, Some(4)));
+    assert!(
+        net.download_error(0, &sha256).is_none(),
+        "starting a retry clears the old error"
+    );
+    let error = net
+        .receive_download_chunk(0, &sha256, 0, false, &[1, 2, 3])
+        .expect_err("short download must fail");
+    assert!(error.contains("expected 4"));
+    net.fail_download(0, &sha256, error.clone());
+    assert!(!net.is_downloading(0, &sha256));
+    assert!(net.cached_file(&sha256).is_none());
+    assert_eq!(
+        net.download_error(0, &sha256).as_deref(),
+        Some(error.as_str())
+    );
+    assert!(std::fs::read_dir(&cache).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp-")
+    }));
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn storing_chats_and_avatar_updates_queue_downloads() {
+    let cache = std::env::temp_dir().join(format!("tamuco-cache-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+
+    let chat_uuid = Uuid::new_v4();
+    let member_uuid = Uuid::new_v4();
+    let chat_avatar = "a".repeat(64);
+    let member_avatar = "b".repeat(64);
+
+    let mut chat = chat_row(chat_uuid, "A");
+    chat.avatar_sha256 = Some(chat_avatar.clone());
+    chat.members = vec![ClientChatMember {
+        uuid: member_uuid,
+        permissions: Default::default(),
+        username: None,
+        nickname: None,
+        avatar_sha256: None,
+    }]
+    .into_boxed_slice();
+    net.store_chats(0, vec![chat]);
+
+    assert!(net.download_pending(0));
+    assert_eq!(net.downloads.lock().unwrap().len(), 1);
+
+    net.update_member_avatar(0, chat_uuid, member_uuid, Some(member_avatar.clone()));
+    assert_eq!(
+        net.chats(0)[0].members[0].avatar_sha256.as_deref(),
+        Some(member_avatar.as_str())
+    );
+    assert_eq!(net.downloads.lock().unwrap().len(), 2);
+
+    net.update_member_username(0, chat_uuid, member_uuid, Some("handle".to_string()));
+    net.update_member_nickname(0, chat_uuid, member_uuid, "Display".to_string());
+    let member = &net.chats(0)[0].members[0];
+    assert_eq!(member.username.as_deref(), Some("handle"));
+    assert_eq!(member.nickname.as_deref(), Some("Display"));
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn second_chat_create_queue_is_rejected() {
+    let net = test_net();
+    let request = ChatCreateRequest {
+        name: "chat".into(),
+        unique_name: None,
+        description: None,
+        avatar_sha256: None,
+        members: Vec::new(),
+    };
+    assert!(net.queue_chat_create(0, request.clone()));
+    assert!(!net.queue_chat_create(0, request.clone()));
+    assert!(net.pending_chat_create(0));
+}
+
+#[test]
+fn chat_create_retries_until_finish() {
+    let net = test_net();
+    let request = ChatCreateRequest {
+        name: "chat".into(),
+        unique_name: None,
+        description: None,
+        avatar_sha256: None,
+        members: Vec::new(),
+    };
+    net.queue_chat_create(0, request.clone());
+    let now = Instant::now();
+
+    // First attempt is due immediately.
+    assert!(net.chat_create_to_send(0, now).is_some());
+    // The next attempt is pushed into the future.
+    assert!(net.chat_create_to_send(0, now).is_none());
+
+    // A success clears the whole queue.
+    net.finish_chat_create(0);
+    assert!(!net.pending_chat_create(0));
+    assert!(net.chat_create_error(0).is_none());
+}

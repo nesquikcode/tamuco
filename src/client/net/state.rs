@@ -1,0 +1,329 @@
+//! `NetState` construction, storage directories, runtime status/metadata and
+//! registration plumbing.
+
+use std::path::Path;
+
+use crate::client::config::{ClientConfig, sanitize_file_stem};
+
+use super::*;
+
+/// Where per-server keys and the downloaded-file cache live.
+///
+/// Desktop: next to the config (`<config-dir>/keys`, `<config-dir>/cache`).
+/// Android: the private internal app dir — keys and file blobs must stay out
+/// of the user-visible external storage where the config and themes live.
+fn storage_dirs(_config: &ClientConfig) -> (PathBuf, PathBuf) {
+    #[cfg(target_os = "android")]
+    {
+        let private = crate::client::mobile::private_dir();
+        (private.join("keys"), private.join("cache"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let base = _config
+            .config_path()
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        (base.join("keys"), base.join("cache"))
+    }
+}
+
+impl NetState {
+    pub fn new(config: &ClientConfig) -> Self {
+        let (keys_dir, cache_dir) = storage_dirs(config);
+
+        // `Api::load_or_create` writes a new key file but does not create the
+        // directory, so make sure it exists before any worker starts.
+        if let Err(err) = std::fs::create_dir_all(&keys_dir) {
+            eprintln!(
+                "tamuco: failed to create client keys directory '{}': {err}",
+                keys_dir.display()
+            );
+        }
+        if let Err(err) = std::fs::create_dir_all(&cache_dir) {
+            eprintln!(
+                "tamuco: failed to create client cache directory '{}': {err}",
+                cache_dir.display()
+            );
+        }
+        let chat_cache_dir = cache_dir.join("chats");
+        if let Err(err) = std::fs::create_dir_all(&chat_cache_dir) {
+            eprintln!(
+                "tamuco: failed to create chat cache directory '{}': {err}",
+                chat_cache_dir.display()
+            );
+        }
+
+        let runtimes = config
+            .servers
+            .iter()
+            .enumerate()
+            .map(|(config_index, server)| ServerRuntime {
+                config_index,
+                name: server.name.clone(),
+                address: server.address(),
+                status: ServerStatus::Offline,
+                detail: None,
+                generation: 0,
+                metadata: None,
+            })
+            .collect::<Vec<_>>();
+
+        let net = Self {
+            runtimes: Mutex::new(runtimes),
+            configs: Mutex::new(config.servers.clone()),
+            keys_dir,
+            profile: Mutex::new(config.profile.clone()),
+            avatar_hashes: Mutex::new(HashMap::new()),
+            chat_previews: Mutex::new(HashMap::new()),
+            username_errors: Mutex::new(HashMap::new()),
+            outbox: Mutex::new(Vec::new()),
+            chat_messages: Mutex::new(HashMap::new()),
+            history_states: Mutex::new(HashMap::new()),
+            history_requests: Mutex::new(Vec::new()),
+            chats: Mutex::new(HashMap::new()),
+            chat_creates: Mutex::new(HashMap::new()),
+            chat_create_attempts: Mutex::new(HashMap::new()),
+            chat_create_errors: Mutex::new(HashMap::new()),
+            rejected: Mutex::new(Vec::new()),
+            registration: Mutex::new(Vec::new()),
+            recovery_submissions: Mutex::new(HashMap::new()),
+            cache_dir,
+            chat_cache_dir,
+            uploads: Mutex::new(Vec::new()),
+            uploaded: Mutex::new(HashSet::new()),
+            local_files: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(Vec::new()),
+            file_errors: Mutex::new(HashMap::new()),
+            auto_download_limit: AtomicU64::new(config.memory.auto_download_limit()),
+        };
+
+        net.load_chat_cache(&config.servers);
+        net
+    }
+
+    pub fn keys_dir(&self) -> &Path {
+        &self.keys_dir
+    }
+
+    /// Replaces the shared profile and restarts servers whose effective
+    /// profile changed.
+    pub fn set_global_profile(self: &Arc<Self>, profile: ProfileConfig) {
+        let old = {
+            let mut current = self.profile.lock().unwrap();
+            if *current == profile {
+                return;
+            }
+            std::mem::replace(&mut *current, profile)
+        };
+
+        let servers = self.configs.lock().unwrap().clone();
+        for (index, server) in servers.into_iter().enumerate() {
+            let old_effective = crate::client::config::EffectiveProfile {
+                nickname: server
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.nickname.clone())
+                    .or_else(|| old.nickname.clone()),
+                avatar: server
+                    .profile
+                    .as_ref()
+                    .and_then(|profile| profile.avatar.clone())
+                    .or_else(|| old.avatar.clone()),
+            };
+            if old_effective != self.profile_for(index) {
+                self.update_server(index, server);
+            }
+        }
+    }
+
+    pub fn runtimes(&self) -> Vec<ServerRuntime> {
+        self.runtimes.lock().unwrap().clone()
+    }
+
+    pub fn statuses(&self) -> Vec<ServerStatus> {
+        self.runtimes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|runtime| runtime.status)
+            .collect()
+    }
+
+    /// Last `ConnectionAccept` metadata for a config index.
+    pub fn metadata(&self, index: usize) -> Option<ServerMetadata> {
+        self.runtimes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|runtime| runtime.config_index == index)
+            .and_then(|runtime| runtime.metadata.clone())
+    }
+
+    pub(super) fn is_current(&self, index: usize, generation: u64) -> bool {
+        self.runtimes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|runtime| runtime.config_index == index)
+            .is_some_and(|runtime| runtime.generation == generation)
+    }
+
+    /// Invalidates older workers and marks a fresh connection attempt.
+    pub(super) fn start_attempt(&self, index: usize) -> Option<u64> {
+        let generation = {
+            let mut runtimes = self.runtimes.lock().unwrap();
+            let runtime = runtimes
+                .iter_mut()
+                .find(|runtime| runtime.config_index == index)?;
+            runtime.generation += 1;
+            runtime.status = ServerStatus::Connecting;
+            runtime.detail = None;
+            runtime.generation
+        };
+
+        // Chunk reservations belong to the previous socket generation. Put
+        // them back so the new download workers can fetch them.
+        self.reset_download_claims(index);
+        Some(generation)
+    }
+
+    pub(super) fn set_metadata(&self, index: usize, generation: u64, metadata: ServerMetadata) {
+        let mut runtimes = self.runtimes.lock().unwrap();
+        if let Some(runtime) = runtimes
+            .iter_mut()
+            .find(|runtime| runtime.config_index == index)
+        {
+            if runtime.generation == generation {
+                runtime.metadata = Some(metadata);
+            }
+        }
+    }
+
+    pub fn registration_requests(&self) -> Vec<RegistrationRequest> {
+        self.registration.lock().unwrap().clone()
+    }
+
+    /// Called by the recovery dialog. The worker picks the password up on its
+    /// next poll and sends `SetRecovery`.
+    pub fn submit_recovery(&self, server_index: usize, secret: String) {
+        self.recovery_submissions
+            .lock()
+            .unwrap()
+            .insert(server_index, secret);
+    }
+
+    pub(super) fn begin_registration(
+        &self,
+        server_index: usize,
+        config: &ServerConfig,
+        generation: u64,
+        recovery: bool,
+    ) {
+        if !self.is_current(server_index, generation) {
+            return;
+        }
+
+        let mut requests = self.registration.lock().unwrap();
+        if let Some(request) = requests
+            .iter_mut()
+            .find(|request| request.server_index == server_index)
+        {
+            request.name = config.name.clone();
+            request.address = config.address();
+            request.recovery = recovery;
+            request.error = None;
+        } else {
+            requests.push(RegistrationRequest {
+                server_index,
+                name: config.name.clone(),
+                address: config.address(),
+                recovery,
+                error: None,
+            });
+        }
+        drop(requests);
+
+        self.set_runtime(
+            server_index,
+            generation,
+            ServerStatus::Connecting,
+            Some("set recovery password".to_string()),
+        );
+    }
+
+    pub(super) fn set_registration_error(
+        &self,
+        server_index: usize,
+        generation: u64,
+        error: String,
+    ) {
+        if !self.is_current(server_index, generation) {
+            return;
+        }
+        let mut requests = self.registration.lock().unwrap();
+        if let Some(request) = requests
+            .iter_mut()
+            .find(|request| request.server_index == server_index)
+        {
+            request.error = Some(error);
+        }
+    }
+
+    pub(super) fn clear_registration(&self, server_index: usize) {
+        self.registration
+            .lock()
+            .unwrap()
+            .retain(|request| request.server_index != server_index);
+        self.recovery_submissions
+            .lock()
+            .unwrap()
+            .remove(&server_index);
+    }
+
+    pub(super) fn take_recovery_submission(&self, server_index: usize) -> Option<String> {
+        self.recovery_submissions
+            .lock()
+            .unwrap()
+            .remove(&server_index)
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Directory holding the cached chat list and messages of one server.
+    pub(super) fn server_cache_dir(&self, server_index: usize) -> Option<PathBuf> {
+        let address = self.configs.lock().unwrap().get(server_index)?.address();
+        Some(self.chat_cache_dir.join(sanitize_file_stem(&address)))
+    }
+
+    pub(super) fn status(&self, index: usize) -> Option<ServerStatus> {
+        self.runtimes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|runtime| runtime.config_index == index)
+            .map(|runtime| runtime.status)
+    }
+
+    pub(super) fn set_runtime(
+        &self,
+        index: usize,
+        generation: u64,
+        status: ServerStatus,
+        detail: Option<String>,
+    ) {
+        let mut runtimes = self.runtimes.lock().unwrap();
+        if let Some(runtime) = runtimes
+            .iter_mut()
+            .find(|runtime| runtime.config_index == index)
+        {
+            if runtime.generation == generation {
+                runtime.status = status;
+                runtime.detail = detail;
+            }
+        }
+    }
+}

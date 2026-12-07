@@ -1,0 +1,572 @@
+//! Message composer: the draft input row, queued attachment chips, and the
+//! upload progress overlays shown while a file is stored on the server.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui::{
+    Bounds, Context, Div, Image, ObjectFit, PathBuilder, Pixels, Rgba, Window, canvas, div, img,
+    point, prelude::*, px,
+};
+use sha2::Digest;
+
+use super::attachments::size_chip;
+use super::*;
+use crate::client::animation::{AnimationSpec, Easing, Tween};
+use crate::client::avatar;
+use crate::client::frames::main::{
+    EditTarget, MainView, field_activate, field_context, field_drag,
+};
+use crate::client::net::NetState;
+use crate::client::theme::Theme;
+use crate::client::thumbnail;
+use crate::client::widgets::text_edit::TextCursor;
+use crate::client::widgets::text_input::TextField;
+use crate::protocol::chat::Attachments;
+
+/// Upload progress fills towards the server-reported value smoothly instead of
+/// jumping once per acknowledgement.
+const UPLOAD_PROGRESS_DURATION: std::time::Duration = std::time::Duration::from_millis(420);
+
+/// Side length of an attachment thumbnail in the message input.
+const ATTACHMENT_THUMBNAIL_SIZE: f32 = 64.0;
+
+/// Visual preview shown for a queued attachment.
+#[derive(Clone, Debug)]
+pub enum AttachmentThumbnail {
+    /// Square-cropped photo or the first frame of a video.
+    Image(Arc<Image>),
+    /// `.PDF`-style label for files without a visual preview.
+    Extension(String),
+}
+
+/// A file picked for the next message. The upload starts immediately, and the
+/// attachment is sent once the whole file is stored on the server.
+#[derive(Clone, Debug)]
+pub struct PendingAttachment {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub attachment: Attachments,
+    pub thumbnail: AttachmentThumbnail,
+    /// Animated upload fraction in `0..=1`, updated by `MainView::render`.
+    pub upload: Tween,
+}
+
+/// Moves each attachment's displayed upload progress towards the value the
+/// server has acknowledged. Returns `true` while any animation still needs
+/// frames, so the view can request another one.
+pub fn sync_upload_animations(
+    attachments: &mut [PendingAttachment],
+    server_index: usize,
+    net: &NetState,
+    now: Instant,
+) {
+    let spec = AnimationSpec::new(UPLOAD_PROGRESS_DURATION, Easing::Linear);
+
+    for attachment in attachments {
+        let target = if net.is_uploaded(server_index, &attachment.sha256) {
+            1.0
+        } else if net.upload_error(server_index, &attachment.sha256).is_some() {
+            // Keep the ring where it stopped; the failure overlay replaces it.
+            attachment.upload.target()
+        } else {
+            net.upload_progress(server_index, &attachment.sha256)
+                .unwrap_or(0.0)
+        };
+
+        attachment.upload.animate_to_with(target, now, spec);
+    }
+}
+
+/// Reads a file and turns it into a message attachment. Decodable images use
+/// the inline `Photo` variant; videos get a first-frame thumbnail and every
+/// other file gets an extension label.
+pub fn pending_attachment(path: &Path) -> Result<PendingAttachment, String> {
+    let bytes = std::fs::read(path).map_err(|err| format!("не удалось прочитать файл: {err}"))?;
+    if bytes.is_empty() {
+        return Err("файл пуст".to_string());
+    }
+
+    let sha256 = hex_digest(&bytes);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| sha256.clone());
+    let name = name.chars().take(128).collect::<String>();
+
+    let decoded = image::load_from_memory(&bytes)
+        .ok()
+        .filter(|image| image.width() > 0 && image.height() > 0);
+
+    let size = bytes.len() as u64;
+    let (attachment, thumbnail) = match decoded {
+        Some(decoded) => {
+            let attachment = match thumbnail::photo_preview(&decoded) {
+                Some(preview) => Attachments::PhotoFile {
+                    file_sha256: sha256.clone(),
+                    name: name.clone(),
+                    size,
+                    width: preview.width,
+                    height: preview.height,
+                    preview: preview.jpeg,
+                    preview_width: preview.preview_width,
+                    preview_height: preview.preview_height,
+                },
+                None => photo_attachment(&decoded, &sha256),
+            };
+            let thumbnail = avatar::square_decoded(decoded)
+                .map(AttachmentThumbnail::Image)
+                .unwrap_or_else(|| {
+                    AttachmentThumbnail::Extension(thumbnail::extension_label(&name))
+                });
+            (attachment, thumbnail)
+        }
+        None if thumbnail::is_video(&name) => {
+            let (preview, thumbnail) = thumbnail::video_details(path);
+            let attachment = Attachments::Video {
+                file_sha256: sha256.clone(),
+                name: name.clone(),
+                size,
+                width: preview.as_ref().map_or(0, |preview| preview.width),
+                height: preview.as_ref().map_or(0, |preview| preview.height),
+                duration_ms: thumbnail::media_duration_ms(path).unwrap_or(0),
+                preview: preview
+                    .as_ref()
+                    .map(|preview| preview.jpeg.clone())
+                    .unwrap_or_default(),
+                preview_width: preview.as_ref().map_or(0, |preview| preview.preview_width),
+                preview_height: preview.as_ref().map_or(0, |preview| preview.preview_height),
+            };
+            let thumbnail = thumbnail
+                .map(AttachmentThumbnail::Image)
+                .unwrap_or_else(|| {
+                    AttachmentThumbnail::Extension(thumbnail::extension_label(&name))
+                });
+            (attachment, thumbnail)
+        }
+        None if thumbnail::is_audio(&name) => {
+            let attachment = Attachments::Audio {
+                file_sha256: sha256.clone(),
+                name: name.clone(),
+                size,
+                duration_ms: thumbnail::media_duration_ms(path).unwrap_or(0),
+            };
+            (
+                attachment,
+                AttachmentThumbnail::Extension(thumbnail::extension_label(&name)),
+            )
+        }
+        None => {
+            let attachment = Attachments::File {
+                file_sha256: sha256.clone(),
+                name: name.clone(),
+                size,
+            };
+            (
+                attachment,
+                AttachmentThumbnail::Extension(thumbnail::extension_label(&name)),
+            )
+        }
+    };
+
+    Ok(PendingAttachment {
+        path: path.to_path_buf(),
+        sha256,
+        attachment,
+        thumbnail,
+        upload: Tween::new(0.0),
+    })
+}
+
+pub(super) fn input_area(
+    theme: &Theme,
+    draft: &str,
+    cursor: TextCursor,
+    focused: bool,
+    attachments: &[PendingAttachment],
+    server_index: Option<usize>,
+    can_send: bool,
+    error: Option<&str>,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let mut frame = div()
+        .flex()
+        .flex_col()
+        .flex_shrink_0()
+        .w_full()
+        .border_t_1()
+        .border_color(theme.colors.divider.rgba())
+        .bg(theme.colors.chat_list.rgba());
+
+    if !attachments.is_empty() {
+        let mut chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(theme.metrics.small_spacing))
+            .px(px(theme.metrics.spacing))
+            .pt(px(theme.metrics.small_spacing))
+            .overflow_hidden();
+
+        for (index, attachment) in attachments.iter().enumerate() {
+            chips = chips.child(attachment_chip(
+                theme,
+                index,
+                attachment,
+                server_index,
+                net,
+                cx,
+            ));
+        }
+
+        frame = frame.child(chips);
+    }
+
+    if let Some(error) = error {
+        frame = frame.child(
+            div()
+                .px(px(theme.metrics.spacing))
+                .pt(px(4.0))
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.danger.rgba())
+                .child(error.to_string()),
+        );
+    }
+
+    frame.child(
+        div()
+            .flex()
+            .items_center()
+            .gap(px(theme.metrics.small_spacing))
+            .px(px(theme.metrics.spacing))
+            .py(px(theme.metrics.small_spacing))
+            .child(
+                div()
+                    .id("attach-file")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(theme.metrics.message_input_height))
+                    .px(px(theme.metrics.small_spacing + 2.0))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(theme.colors.input.rgba())
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.colors.hover.rgba()))
+                    .on_click(cx.listener(MainView::attach_message_file))
+                    .child("FILE"),
+            )
+            .child(
+                TextField::new("message-input", theme, draft.to_string(), "Сообщение...")
+                    .focused(focused)
+                    .editing(cursor)
+                    .content_types(EditTarget::Message.content_types())
+                    .grow()
+                    .multiline()
+                    .height(theme.metrics.message_input_height)
+                    .max_height(theme.metrics.message_input_height * 4.5)
+                    .padding(theme.metrics.small_spacing + 2.0)
+                    .radius(theme.metrics.corner_radius)
+                    .on_activate(field_activate(cx, EditTarget::Message))
+                    .on_drag(field_drag(cx, EditTarget::Message))
+                    .on_context(field_context(cx, EditTarget::Message)),
+            )
+            .child(
+                div()
+                    .id("sticker-menu")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .h(px(theme.metrics.message_input_height))
+                    .px(px(theme.metrics.small_spacing + 2.0))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(theme.colors.input.rgba())
+                    .text_size(px(theme.metrics.small_font_size))
+                    .text_color(theme.colors.text_secondary.rgba())
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.colors.hover.rgba()))
+                    .child("GIF"),
+            )
+            .child(
+                div()
+                    .id("send-message")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(theme.metrics.message_input_height))
+                    .rounded(px(theme.metrics.corner_radius))
+                    .bg(if can_send {
+                        theme.colors.accent.rgba()
+                    } else {
+                        theme.colors.input.rgba()
+                    })
+                    .text_size(px(theme.metrics.title_font_size))
+                    .text_color(if can_send {
+                        theme.colors.text_primary.rgba()
+                    } else {
+                        theme.colors.text_muted.rgba()
+                    })
+                    .cursor_pointer()
+                    .when(can_send, |this| {
+                        this.hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+                    })
+                    .on_click(cx.listener(MainView::send_message))
+                    .child("→"),
+            ),
+    )
+}
+
+fn attachment_chip(
+    theme: &Theme,
+    index: usize,
+    attachment: &PendingAttachment,
+    server_index: Option<usize>,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let uploaded = server_index.is_some_and(|server| net.is_uploaded(server, &attachment.sha256));
+    let failed = server_index
+        .and_then(|server| net.upload_error(server, &attachment.sha256))
+        .is_some();
+    let now = Instant::now();
+    let progress = attachment.upload.value(now);
+    let animating = attachment.upload.is_animating(now);
+
+    let mut tile = div()
+        .relative()
+        .size(px(ATTACHMENT_THUMBNAIL_SIZE))
+        .rounded(px(theme.metrics.corner_radius))
+        .overflow_hidden()
+        .bg(theme.colors.input.rgba());
+
+    tile = match &attachment.thumbnail {
+        AttachmentThumbnail::Image(image) => tile.child(
+            img(Arc::clone(image))
+                .object_fit(ObjectFit::Fill)
+                .size_full()
+                .rounded(px(theme.metrics.corner_radius)),
+        ),
+        AttachmentThumbnail::Extension(label) => tile
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(theme.metrics.small_font_size))
+            .text_color(theme.colors.text_secondary.rgba())
+            .child(div().max_w(px(56.0)).truncate().child(label.clone())),
+    };
+
+    if failed {
+        tile = tile.child(attachment_status_overlay(theme, "!", true));
+    } else if !uploaded {
+        tile = tile.child(upload_progress_overlay(theme, progress, animating));
+    }
+
+    if let Some(size) = attachment.attachment.size() {
+        tile = tile.child(
+            size_chip(theme, format_size(size))
+                .absolute()
+                .left(px(4.0))
+                .bottom(px(4.0)),
+        );
+    }
+
+    tile.child(
+        remove_attachment_button(index, cx)
+            .absolute()
+            .top(px(2.0))
+            .right(px(2.0))
+            .size(px(16.0))
+            .rounded_full()
+            .bg(with_alpha(gpui::black().into(), 0.55))
+            .text_size(px(10.0))
+            .text_color(theme.colors.text_primary.rgba())
+            .hover(|style| style.bg(theme.colors.danger.rgba())),
+    )
+}
+
+fn remove_attachment_button(index: usize, cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
+    div()
+        .id(("remove-attachment", index))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
+            view.remove_message_attachment(index, cx);
+        }))
+        .child("×")
+}
+
+fn attachment_status_overlay(theme: &Theme, glyph: &str, danger: bool) -> Div {
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(with_alpha(gpui::black().into(), 0.55))
+        .text_size(px(theme.metrics.title_font_size))
+        .text_color(if danger {
+            theme.colors.danger.rgba()
+        } else {
+            theme.colors.text_primary.rgba()
+        })
+        .child(glyph.to_string())
+}
+
+fn upload_progress_overlay(theme: &Theme, progress: f32, animating: bool) -> Div {
+    let progress = progress.clamp(0.0, 1.0);
+    let percent = (progress * 100.0).round() as u32;
+    let track = with_alpha(theme.colors.text_primary.rgba(), 0.28);
+    let fill = theme.colors.accent.rgba();
+    let text_color = theme.colors.text_primary.rgba();
+
+    div()
+        .absolute()
+        .top(px(0.0))
+        .left(px(0.0))
+        .size_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(theme.metrics.corner_radius))
+        .bg(with_alpha(gpui::black().into(), 0.45))
+        .child(
+            div()
+                .relative()
+                .size(px(40.0))
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            paint_progress_ring(bounds, progress, track, fill, window);
+                            if animating {
+                                window.request_animation_frame();
+                            }
+                        },
+                    )
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(10.0))
+                        .text_color(text_color)
+                        .child(format!("{percent}%")),
+                ),
+        )
+}
+
+pub(super) fn paint_progress_ring(
+    bounds: Bounds<Pixels>,
+    progress: f32,
+    track: Rgba,
+    fill: Rgba,
+    window: &mut Window,
+) {
+    let diameter = f32::from(bounds.size.width).min(f32::from(bounds.size.height));
+    let thickness = 3.0;
+    let radius = (diameter - thickness) / 2.0 - 1.0;
+    if radius <= 0.0 {
+        return;
+    }
+
+    let center = bounds.center();
+    let center_x = f32::from(center.x);
+    let center_y = f32::from(center.y);
+    let radii = point(px(radius), px(radius));
+    let top = point(px(center_x), px(center_y - radius));
+    let bottom = point(px(center_x), px(center_y + radius));
+
+    let mut track_builder = PathBuilder::stroke(px(thickness));
+    track_builder.move_to(top);
+    track_builder.arc_to(radii, px(0.0), false, true, bottom);
+    track_builder.arc_to(radii, px(0.0), false, true, top);
+    if let Ok(path) = track_builder.build() {
+        window.paint_path(path, track);
+    }
+
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.001 {
+        return;
+    }
+
+    let start = -std::f32::consts::FRAC_PI_2;
+    let start_point = point(
+        px(center_x + radius * start.cos()),
+        px(center_y + radius * start.sin()),
+    );
+    let mut builder = PathBuilder::stroke(px(thickness));
+    builder.move_to(start_point);
+
+    if progress >= 0.999 {
+        // A 360° SVG arc is degenerate; two half circles draw the full ring.
+        builder.arc_to(radii, px(0.0), false, true, bottom);
+        builder.arc_to(radii, px(0.0), false, true, top);
+    } else {
+        let sweep = progress * std::f32::consts::TAU;
+        let end = start + sweep;
+        let end_point = point(
+            px(center_x + radius * end.cos()),
+            px(center_y + radius * end.sin()),
+        );
+        builder.arc_to(
+            radii,
+            px(0.0),
+            sweep > std::f32::consts::PI,
+            true,
+            end_point,
+        );
+    }
+
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, fill);
+    }
+}
+
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let digest = sha2::Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Builds a 32×32 RGBA preview and the original dimensions.
+fn photo_attachment(decoded: &image::DynamicImage, sha256: &str) -> Attachments {
+    let (width, height) = (decoded.width(), decoded.height());
+
+    let thumbnail = decoded.thumbnail(32, 32).to_rgba8();
+    let mut preview = [0u8; 4096];
+    for (index, pixel) in thumbnail.pixels().enumerate().take(32 * 32) {
+        let offset = index * 4;
+        preview[offset..offset + 4].copy_from_slice(&pixel.0);
+    }
+
+    Attachments::Photo {
+        photo_sha256: sha256.to_string(),
+        width: width.min(u16::MAX as u32) as u16,
+        height: height.min(u16::MAX as u32) as u16,
+        preview,
+        preview_width: thumbnail.width() as u16,
+        preview_height: thumbnail.height() as u16,
+    }
+}
