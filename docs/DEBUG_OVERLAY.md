@@ -44,7 +44,9 @@ section sits at the bottom, below the settings shortcuts:
 - `Clear lines` empties the captured ring buffer.
 
 The ring buffer keeps 32 `gpui-wgpu` log lines. The renderer emits a summary
-every ~2 s; the panel repaints on the client's existing 500 ms refresh timer.
+every ~2 s; the panel repaints on the client's refresh poll, which now fires
+only when the net state changed (an idle client no longer repaints every
+500 ms, so the overlay updates on demand and on the 2 s log lines).
 
 ```sh
 cargo run --features client,desktop,debug-overlay --bin client-desktop

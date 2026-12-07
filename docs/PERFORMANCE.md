@@ -34,17 +34,17 @@ Items marked **[measure]** need a device trace before we change behaviour.
    unbounded history, both mobile panes mounted during the slide). The lists
    are now virtualized, so loaded history no longer adds per-frame work; the
    remaining costs dominate only on content-heavy screens and are not why an
-   empty client animates badly.
+   empty client animates badly. The dual-pane slide mount and the mounted body
+   under the full-screen settings page are still open (section 8, P3).
 6. The theme in `themes/Tamuco_Dark.json` sets the window background to
    `#31333800` (alpha 0). On Android there is no blur, so the window is
    transparent and every frame blends the full screen over a transparent clear.
    This is a correctness bug and a small extra cost.
-7. `refresh_statuses` re-lays out and repaints the **entire window every 500 ms,
-   forever**, and it bypasses the view cache (`cx.refresh()` sets
-   `window.refreshing`). This happens even when the client is idle or animating,
-   so it is both a periodic hitch and a reason the client never actually idles.
-   It is a one-line workaround for background status updates and should be
-   replaced with change detection.
+7. `refresh_statuses` used to re-lay out and repaint the **entire window every
+   500 ms, forever**, bypassing the view cache (`cx.refresh()` sets
+   `window.refreshing`). **Fixed:** it now refreshes only when a
+   `NetState.revision` counter moved (section 5.6), so an unchanged client
+   draws nothing.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -370,8 +370,8 @@ should ignore the alpha channel of `window_background` (or fall back to
 
 ### 5.6 Unconditional 500 ms full refresh
 
-`refresh_statuses` (`main.rs:3590-3603`) spawns a loop that calls `cx.refresh()`
-every 500 ms and never stops:
+`refresh_statuses` (`frames/main/render.rs`) spawns a loop that calls
+`cx.refresh()` every 500 ms and never stops:
 
 ```rust
 loop {
@@ -386,16 +386,19 @@ which sets `window.refreshing = true` for every window
 while `refreshing` is set (`gpui-pre/src/view.rs:558`), so each tick is a full,
 uncached `MainView::render` + layout + prepaint.
 
-This exists to notice background worker updates (statuses, recovery state), but
-it is both a periodic multi-millisecond hitch and the reason the client never
-reaches an idle state where it draws nothing.
+This existed to notice background worker updates (statuses, recovery state), but
+it was both a periodic multi-millisecond hitch and the reason the client never
+reached an idle state where it draws nothing.
 
-Mitigated in this tree: the poll now skips the forced refresh while a
-view-driven tween is running, because those frames already read fresh net state
-in `render` and pick changes up within one frame. The idle case still polls at
-2 Hz; the proper fix is change detection (a `NetState` revision bumped by the
-workers, or a `cx.notify()` from the worker side) so an unchanged client draws
-nothing at all.
+**Fixed in this tree:** `NetState` carries a monotonic `revision: AtomicU64`
+(`src/client/net.rs`), bumped by every mutator the UI paints (statuses,
+metadata, registration, chats, messages, previews, chat-create outcomes,
+uploads, downloads, plugin state). `refresh_statuses` captures the `Arc<NetState>`,
+skips the forced refresh while a tween is running (those frames read fresh net
+state in `render` anyway), and refreshes only when the revision moved between
+polls. An unchanged client draws nothing at all; a changed one repaints within
+500 ms. Unit test `mutators_bump_the_ui_revision` (`net/tests.rs`) proves the
+mutators move the counter.
 
 ---
 
@@ -606,14 +609,16 @@ transparent background, so `border_r_1()` on a full-height panel costs a
 panel-sized quad for a 2.5-device-pixel line. The measured layers:
 
 - root background, 2.475M on every screen, always covered by the top bar and
-  the mounted pane (`main.rs:3392-3398`);
+  the mounted pane (`main.rs:3392-3398`); **gone** (§7.3);
 - chat rows repaint the panel colour under themselves, 19 × 1080 × 115 ≈ 2.36M
-  (`chatlist.rs:115-119`);
-- panel and drawer edges as full-element border quads, 2.1-2.3M each;
-- drawer scrim (`menu.rs:167-182`) and settings scrim (`settings.rs:203-209`)
-  dim the whole screen including the area an opaque panel then covers;
+  (`chatlist.rs:115-119`); **gone** (§7.3);
+- panel and drawer edges as full-element border quads, 2.1-2.3M each; **cut to
+  their ring** by `prepare_quads` (border-only quads, §7.4 renderer) and the
+  drawer edge is a 1 px child line (§7.3);
+- drawer scrim and settings scrim dimmed the whole screen including the area an
+  opaque panel then covers; **both are now strips outside the panel** (§7.3);
 - on mobile, both panes stay mounted for the 200 ms slide, adding a whole chat
-  screen (`main.rs:3277,3355-3366`).
+  screen (`main.rs:3277,3355-3366`); **still open** (P3).
 
 `.occlude()` does not help: `div.rs:763-769` sets `HitboxBehavior::BlockMouse`,
 which feeds `hit_test` only (`window.rs:1172-1182`). And `content_mask` is a
@@ -666,12 +671,18 @@ area-independent part has to shrink for the theme screen to reach 60 fps.
   full-height border quads.
 - The drawer scrim starts at the panel's right edge (`menu.rs:176-196`), so it
   no longer darkens the 908 device pixels the opaque panel covers.
+- Every dialog and the settings page now dim only the strip outside their
+  opaque centered panel (inset by the corner radius), matching the drawer
+  (`settings/page.rs`, `servers.rs`, `account_dialog.rs`,
+  `server_dialog/render.rs`, `recovery_dialog.rs`, `chat_dialog.rs`).
 
 Expected: the empty screen drops from ~5.0M to ~2.5M shaded pixels (about
-3 ms), a populated list by another 2.36M, and the drawer by ~2M. All of it is
-visually identical; the remaining overdraw (settings scrim, both panes during
-the slide, borders on rounded dialogs) needs either a design decision
-(full-screen settings page) or the renderer changes in (b).
+3 ms), a populated list by another 2.36M, the drawer by ~2M, and each open
+dialog/theme screen by the panel's area of blended pixels. All of it is
+visually identical; the remaining overdraw (the body still mounted under the
+full-screen settings page, both panes during the slide, borders on rounded
+dialogs) needs either a design decision (full-screen settings page) or the
+renderer changes in (b).
 
 ### 7.4 Round two: frame pacing and plain-quad shading
 
@@ -1015,15 +1026,16 @@ aspect ratio inside the available pane.
 
 **P3 — client constant costs (small, safe).**
 - Replace the 500 ms `cx.refresh()` loop with change detection (section 5.6).
-  **Partly done:** the forced refresh is skipped while a tween runs; the idle
-  poll and a worker-side revision are still open.
-  **Next:** revision-checked notify — bump an `AtomicU64` in `NetState` on the
-  mutators (`set_runtime`/`set_metadata`/registration changes/`store_message`),
-  have `refresh_statuses` compare and only `cx.refresh()` on change
-  (`src/client/frames/main/render.rs:647-665`). This is also the only thing
-  defeating the `view.rs` element cache (`gpui-pre/src/view.rs:552-558`), so it
-  makes the client truly idle (verified by the core agent). Test on device:
-  idle 10 s, count renders = 0.
+  **Done:** `NetState` gained a monotonic `revision: AtomicU64`
+  (`src/client/net.rs`), bumped by every mutator the UI paints (statuses,
+  metadata, registration, chats, messages, previews, chat-create outcomes,
+  uploads, downloads, plugin state) and read by `refresh_statuses`
+  (`src/client/frames/main/render.rs`), which now refreshes only when the
+  revision moved. This also stops defeating the `view.rs` element cache
+  (`gpui-pre/src/view.rs:552-558`), so the client is truly idle. Test on
+  device: idle 10 s, count renders = 0. Unit test
+  `mutators_bump_the_ui_revision` (`net/tests.rs`) proves the mutators move
+  the counter.
 - Run `adopt_server_metadata` without cloning the server list each frame.
   **Done.**
 - `Arc` config/theme globals; stop cloning `ClientConfig` every frame.
@@ -1040,12 +1052,12 @@ aspect ratio inside the available pane.
   scrim plus its own border quad. Either draw the scrim only on the strip the
   panel does not cover, or make the page a full-screen frame on mobile (design
   decision, ~7M px).
-  **Next (exact, mirror of the drawer):** clip every dialog/settings scrim to
-  the strip outside the opaque panel, inset by the corner radius, like the
-  drawer already does (`menu/drawer.rs:84-95`). Files:
-  `settings/page.rs:82-88`, `servers.rs:125-136`, `account_dialog.rs:151-162`,
-  `server_dialog/render.rs:326-336`, `recovery_dialog.rs:61-74`,
-  `chat_dialog.rs:232-245`. Saves the panel area of blended pixels per frame.
+  **Done (exact, mirror of the drawer):** every dialog/settings scrim is now a
+  single absolute strip outside the opaque centered panel, inset by the corner
+  radius, with the scroll container keeping its full hit area. Files:
+  `settings/page.rs`, `servers.rs`, `account_dialog.rs`, `server_dialog/render.rs`,
+  `recovery_dialog.rs`, `chat_dialog.rs`. The body is still mounted under the
+  overlay; only the full-screen blend is gone.
 - Next: both mobile panes during the 200 ms slide — a flat placeholder instead
   of the list once the chat pane covers it.
   **Next (exact):** unmount the covered chat list once the chat pane's offset
@@ -1061,6 +1073,15 @@ aspect ratio inside the available pane.
   cache the converged width per `(text, font_size, max_width)`.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
+
+**P3.5 — message bubble presentation (product change, landed).**
+- The author nick now sits inside the bubble above the text in the same small
+  face as the timestamp, painted only on the first message of a run
+  (`frames/chat/messages.rs`). Timestamps are `HH:MM` (were `HH:MM:SS`) and
+  use the full `text_secondary` tone on own bubbles so they stay readable on
+  the blue `message_own` background. Own messages draw no avatar and no `Вы`
+  nick; pending (outbox) rows follow the same rule. Author grouping was
+  already by author UUID (`starts_message_group`, 5-minute window).
 
 **P4 — list virtualization and history cap (large).**
 - Windowed chat list and message list. **Done:** both use `ListState`, keep
