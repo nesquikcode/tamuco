@@ -312,6 +312,11 @@ impl RenderOnce for TextField {
                 row = row.child(caret(&theme, font_size, caret_id(&caret_prefix, 0)));
             }
             row = row.child(div().min_w(px(0.0)).whitespace_nowrap().child(placeholder));
+            // A multi-line field is taller than one line: center the placeholder
+            // row in the free space instead of pinning it to the top edge.
+            if multiline {
+                area = area.justify_center();
+            }
             area = area.child(row);
         } else {
             let mut cursor = editing.unwrap_or_else(|| TextCursor::at_end(&value));

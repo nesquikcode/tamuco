@@ -1,15 +1,19 @@
 use gpui::{Context, FontWeight, IntoElement, WindowControlArea, div, prelude::*, px};
 
 use crate::client::frames::main::MainView;
+#[cfg(not(target_os = "android"))]
 use crate::client::platform::toggle_maximize;
 use crate::client::theme::Theme;
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
 use crate::client::widgets::button::top_bar_button;
+#[cfg(not(target_os = "android"))]
 use crate::client::widgets::button::{WindowIcon, top_bar_icon_button};
 
 /// Hand-drawn top bar: a drag region on the left, window controls on the
 /// right. Compact mode is one of the window control buttons (desktop only).
-/// On mobile the window controls are hidden: there is no OS window to manage.
+/// On mobile and in the Android build the window controls are not compiled:
+/// the layout switches to the desktop shell in landscape and on tablets, but
+/// there is no OS window to manage there either.
 pub fn render(
     theme: &Theme,
     maximized: bool,
@@ -18,7 +22,10 @@ pub fn render(
 ) -> impl IntoElement {
     let title = theme.colors.text_primary.rgba();
 
-    let mut bar = div()
+    #[cfg(target_os = "android")]
+    let _ = (maximized, mobile);
+
+    let bar = div()
         .flex()
         .items_center()
         .h(px(theme.metrics.top_bar_height))
@@ -55,8 +62,9 @@ pub fn render(
                 ),
         );
 
-    if !mobile {
-        bar = bar.child(
+    #[cfg(not(target_os = "android"))]
+    let bar = if !mobile {
+        bar.child(
             div()
                 .flex()
                 .items_center()
@@ -90,8 +98,10 @@ pub fn render(
                     top_bar_icon_button("window-close", WindowIcon::Close, theme, true, 38.0)
                         .on_click(|_, window, _| window.remove_window()),
                 ),
-        );
-    }
+        )
+    } else {
+        bar
+    };
 
     bar
 }
@@ -136,14 +146,14 @@ fn menu_button(theme: &Theme, cx: &mut Context<MainView>) -> impl IntoElement {
 }
 
 /// The compact toggle button; it only exists on desktop builds.
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", not(target_os = "android")))]
 fn compact_control(theme: &Theme, cx: &mut Context<MainView>) -> impl IntoElement {
     top_bar_button("compact", "Compact", theme, 96.0)
         .on_click(cx.listener(MainView::toggle_compact))
 }
 
 /// Placeholder used by mobile builds, where there is no compact window.
-#[cfg(not(feature = "desktop"))]
+#[cfg(all(not(feature = "desktop"), not(target_os = "android")))]
 fn compact_control(_theme: &Theme, _cx: &mut Context<MainView>) -> impl IntoElement {
     div()
 }

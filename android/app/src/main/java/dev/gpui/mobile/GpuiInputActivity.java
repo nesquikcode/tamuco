@@ -46,10 +46,11 @@ public class GpuiInputActivity extends NativeActivity {
         }
         super.onCreate(state);
 
-        // The window uses FLAG_FULLSCREEN (Theme.NoTitleBar.Fullscreen), which
-        // is known to defeat `adjustResize`: the native surface stays full
-        // height and the IME simply covers it. Measure the covered area and
-        // hand it to Rust so the UI can lift above the keyboard.
+        // The window uses FLAG_FULLSCREEN (Theme.NoTitleBar.Fullscreen), so the
+        // platform cannot resize it for the IME; `adjustResize` used to fall
+        // back to panning the whole surface, which pushed the top bar off
+        // screen. The activity opts out with `adjustNothing` and measures the
+        // covered area itself, so only the chat list and the input row move.
         View decor = getWindow().getDecorView();
         decor.getViewTreeObserver().addOnGlobalLayoutListener(this::publishKeyboardHeight);
         decor.post(this::publishKeyboardHeight);
@@ -60,10 +61,10 @@ public class GpuiInputActivity extends NativeActivity {
      * visible at all.
      *
      * The visibility is measured from the real window insets rather than from
-     * the height heuristic: when the window *was* resized by `adjustResize`,
-     * the decor is already shorter than the display and the IME does not
-     * overlap the surface, so the reported height is 0 and the UI must not
-     * shrink twice — yet Back still has to know the IME is showing.
+     * the height heuristic: should a vendor build still resize the window, the
+     * decor is already shorter than the display and the IME does not overlap
+     * the surface, so the reported height is 0 and the UI must not shrink
+     * twice — yet Back still has to know the IME is showing.
      */
     private void publishKeyboardHeight() {
         View decor = getWindow().getDecorView();
