@@ -40,9 +40,9 @@ const FILE_THUMBNAIL_SIZE: f32 = 56.0;
 /// Longest side of a photo or video thumbnail in the chat message list.
 const MEDIA_THUMBNAIL_SIZE: f32 = 320.0;
 
-/// Break a run of same-author messages after this many seconds, so a nick is
-/// repeated when the conversation resumes after a pause.
-const MESSAGE_GROUP_WINDOW_SECS: u64 = 5 * 60;
+/// Break a run of same-author messages after this many milliseconds, so a nick
+/// is repeated when the conversation resumes after a pause.
+const MESSAGE_GROUP_WINDOW_MS: u64 = 5 * 60 * 1_000;
 
 /// Fixed width of a generic file tile in the chat message list.
 const FILE_TILE_WIDTH: f32 = 340.0;
@@ -381,21 +381,33 @@ fn header(
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
+                .justify_center()
                 .gap(px(1.0))
                 .child(
                     div()
                         .truncate()
                         .text_size(px(theme.metrics.title_font_size))
+                        .line_height(px(theme.metrics.title_font_size))
                         .text_color(theme.colors.text_primary.rgba())
                         .child(chat.name.clone()),
                 )
                 .child(
                     div()
                         .text_size(px(theme.metrics.small_font_size))
+                        .line_height(px(theme.metrics.small_font_size))
                         .text_color(theme.colors.text_muted.rgba())
                         .child(members_label(members)),
                 ),
         )
+}
+
+/// Whether `message` begins a new author run: the first message always does,
+/// as does a switch of author or a pause longer than the group window.
+fn starts_message_group(previous: Option<&ClientMessage>, message: &ClientMessage) -> bool {
+    previous.is_none_or(|previous| {
+        previous.uuid != message.uuid
+            || message.sent_at.saturating_sub(previous.sent_at) > MESSAGE_GROUP_WINDOW_MS
+    })
 }
 
 fn message_list(
@@ -477,11 +489,7 @@ fn message_list(
             let previous = index
                 .checked_sub(1)
                 .and_then(|previous| messages.get(previous));
-            let starts_group = !previous.is_some_and(|previous| {
-                previous.uuid == message.uuid
-                    && message.sent_at.saturating_sub(previous.sent_at)
-                        <= MESSAGE_GROUP_WINDOW_SECS
-            });
+            let starts_group = starts_message_group(previous, message);
             let row = message_row(
                 &theme,
                 message,
@@ -818,6 +826,29 @@ fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity
     div().h(px(0.0))
 }
 
+/// Local wall-clock time of a message as `HH:MM:SS`. Conversion failures
+/// (for example a timestamp that does not fit in `i64`) hide the label.
+fn message_time_label(sent_at: u64) -> String {
+    let Ok(millis) = i64::try_from(sent_at) else {
+        return String::new();
+    };
+    let Ok(timestamp) = jiff::Timestamp::from_millisecond(millis) else {
+        return String::new();
+    };
+    timestamp
+        .to_zoned_datetime(system_time_zone().clone())
+        .strftime("%H:%M:%S")
+        .to_string()
+}
+
+/// System time zone resolved once. `TimeZone::system()` runs a platform
+/// heuristic (it may stat the zoneinfo database), and the message list would
+/// otherwise repeat it for every visible row on every frame.
+fn system_time_zone() -> &'static jiff::tz::TimeZone {
+    static ZONE: std::sync::OnceLock<jiff::tz::TimeZone> = std::sync::OnceLock::new();
+    ZONE.get_or_init(jiff::tz::TimeZone::system)
+}
+
 fn message_row(
     theme: &Theme,
     message: &ClientMessage,
@@ -875,7 +906,23 @@ fn message_row(
             (bubble_max_width - text_padding * 2.0).max(32.0),
         )
     };
-    let bubble_width = (text_width + text_padding * 2.0).max(attachment_width + 4.0);
+    let time_font_size = (theme.metrics.small_font_size * 0.92).max(9.0);
+    let time_label = message_time_label(message.sent_at);
+    // Reserve room for the timestamp even when the message itself is short,
+    // so it never wraps or gets clipped at the bubble edge.
+    let time_width = if time_label.is_empty() {
+        0.0
+    } else {
+        wrapped_text_width(
+            window,
+            "00:00:00",
+            time_font_size,
+            (bubble_max_width - text_padding * 2.0).max(32.0),
+        )
+    };
+    let bubble_width = (text_width + text_padding * 2.0)
+        .max(attachment_width + 4.0)
+        .max(time_width + text_padding * 2.0);
     if bubble_width > 1.0 {
         bubble = bubble.w(px((bubble_width + 1.0).ceil()));
     }
@@ -904,6 +951,19 @@ fn message_row(
             net,
             view,
         ));
+    }
+
+    if !time_label.is_empty() {
+        bubble = bubble.child(
+            div()
+                .flex()
+                .justify_end()
+                .px(px(text_padding))
+                .pb(px(2.0))
+                .text_size(px(time_font_size))
+                .text_color(with_alpha(theme.colors.text_muted.rgba(), 0.8))
+                .child(time_label),
+        );
     }
 
     let mut content = div()
@@ -1337,9 +1397,13 @@ fn media_tile(
     // into a texture costs several milliseconds per frame once a message is on
     // screen. Use the cached 512 px thumbnail instead and keep the embedded
     // preview until the worker thread has produced it.
-    let chat_image = cached_path
-        .as_deref()
-        .and_then(|path| thumbnail::chat_image(media.sha256, path));
+    let chat_image = cached_path.as_deref().and_then(|path| {
+        if media.video {
+            thumbnail::video_chat_image(media.sha256, path)
+        } else {
+            thumbnail::chat_image(media.sha256, path)
+        }
+    });
     // The decode finishes on a worker thread that cannot wake the view, so ask
     // for one more frame while the thumbnail is pending. Without this the photo
     // only swaps in on the next unrelated repaint, which makes a burst of four
@@ -2333,6 +2397,7 @@ fn photo_attachment(decoded: &image::DynamicImage, sha256: &str) -> Attachments 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::chat::{SizedContent, SizedNickname};
 
     #[test]
     fn member_label_uses_russian_plurals() {
@@ -2426,5 +2491,76 @@ mod tests {
             "width was {width}"
         );
         assert!((height - 180.0).abs() < 0.01, "height was {height}");
+    }
+
+    fn test_message(uuid: Uuid, sent_at: u64) -> ClientMessage {
+        ClientMessage {
+            sent_at,
+            uuid,
+            chat_uuid: Uuid::nil(),
+            author: Arc::new(SizedNickname {
+                text: "tester".to_string(),
+            }),
+            content: Arc::new(SizedContent {
+                text: "hello".to_string(),
+            }),
+            formatting: Vec::new().into(),
+            attachments: Vec::new().into(),
+        }
+    }
+
+    #[test]
+    fn message_group_starts_without_previous_message() {
+        let message = test_message(Uuid::from_u128(1), 1_000);
+        assert!(starts_message_group(None, &message));
+    }
+
+    #[test]
+    fn same_author_inside_or_at_the_window_continues_group() {
+        let author = Uuid::from_u128(1);
+        let previous = test_message(author, 1_000);
+        let inside = test_message(author, 1_000 + MESSAGE_GROUP_WINDOW_MS - 1);
+        let at_window = test_message(author, 1_000 + MESSAGE_GROUP_WINDOW_MS);
+        assert!(!starts_message_group(Some(&previous), &inside));
+        assert!(!starts_message_group(Some(&previous), &at_window));
+    }
+
+    #[test]
+    fn same_author_beyond_the_window_starts_group() {
+        let author = Uuid::from_u128(1);
+        let previous = test_message(author, 1_000);
+        let later = test_message(author, 1_000 + MESSAGE_GROUP_WINDOW_MS + 1);
+        assert!(starts_message_group(Some(&previous), &later));
+    }
+
+    #[test]
+    fn different_author_starts_group() {
+        let previous = test_message(Uuid::from_u128(1), 1_000);
+        let message = test_message(Uuid::from_u128(2), 1_001);
+        assert!(starts_message_group(Some(&previous), &message));
+    }
+
+    #[test]
+    fn message_time_label_formats_hh_mm_ss() {
+        let label = message_time_label(1_700_000_000_000);
+        assert_eq!(label.len(), 8, "label was {label:?}");
+        let bytes = label.as_bytes();
+        assert_eq!(bytes[2], b':');
+        assert_eq!(bytes[5], b':');
+        assert!(bytes[0..2].iter().all(u8::is_ascii_digit));
+        assert!(bytes[3..5].iter().all(u8::is_ascii_digit));
+        assert!(bytes[6..8].iter().all(u8::is_ascii_digit));
+
+        let hours: u32 = label[0..2].parse().unwrap();
+        let minutes: u32 = label[3..5].parse().unwrap();
+        let seconds: u32 = label[6..8].parse().unwrap();
+        assert!(hours < 24, "hours were {hours}");
+        assert!(minutes < 60, "minutes were {minutes}");
+        assert!(seconds < 60, "seconds were {seconds}");
+    }
+
+    #[test]
+    fn message_time_label_hides_out_of_range_timestamp() {
+        assert_eq!(message_time_label(u64::MAX), "");
     }
 }

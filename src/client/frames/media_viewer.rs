@@ -684,6 +684,11 @@ mod video_backend {
     pub struct Backend {
         player: Option<VideoPlayer>,
         surface: Option<Arc<PlatformViewHandle>>,
+        /// Rectangle last pushed to the platform view, in logical px. The video
+        /// surface is a native view that the compositor re-positions; calling
+        /// `show_surface` on every frame makes it chase the GPUI layer and the
+        /// two flicker against each other, so only real moves are forwarded.
+        applied: Option<(f32, f32, f32, f32)>,
         error: Option<String>,
     }
 
@@ -692,6 +697,7 @@ mod video_backend {
             let mut backend = Self {
                 player: None,
                 surface: None,
+                applied: None,
                 error: None,
             };
             let mut duration = None;
@@ -761,9 +767,24 @@ mod video_backend {
                 return;
             };
             let (x, y, width, height) = bounds;
-            if let Err(err) = player.show_surface(x, y, width, height) {
-                self.error = Some(err);
+            // The viewer starts with an off-screen sentinel rectangle that is
+            // replaced during the first paint. Creating the platform view there
+            // would place it off-screen for a frame, so wait for real bounds.
+            let visible = width > 1.0 && height > 1.0;
+            let moved = self.applied.is_none_or(|(ax, ay, aw, ah)| {
+                (ax - x).abs() > 0.5
+                    || (ay - y).abs() > 0.5
+                    || (aw - width).abs() > 0.5
+                    || (ah - height).abs() > 0.5
+            });
+            if visible && moved {
+                match player.show_surface(x, y, width, height) {
+                    Ok(()) => self.applied = Some(bounds),
+                    Err(err) => self.error = Some(err),
+                }
             }
+            // The handle may only exist now that `show_surface` ran, so always
+            // refresh it instead of caching the first `None`.
             self.surface = player.platform_view_handle();
         }
 
@@ -825,15 +846,37 @@ pub fn render(
     let video_error = video.and_then(|video| video.error());
     let controls_enabled = video_ready && video_error.is_none();
 
+    // The Android player renders into its own native view above this layer.
+    // Once that view exists it owns the whole rectangle, so the GPUI layer must
+    // stay a plain black backdrop: drawing the thumbnail underneath and the
+    // surface on top makes the two flicker against each other, and the
+    // extension label can leak out from under the playing first frame.
+    #[cfg(target_os = "android")]
+    let native_surface = video.and_then(|video| video.surface());
+    #[cfg(target_os = "android")]
+    let surface_owned = native_surface.is_some();
+    #[cfg(not(target_os = "android"))]
+    let surface_owned = false;
+
     // Only the thumbnail cache or the embedded preview: never the original.
-    let image = video
-        .and_then(|video| video.frame())
-        .or_else(|| {
-            cached
-                .as_deref()
-                .and_then(|path| thumbnail::chat_image(&item.sha256, path))
-        })
-        .or_else(|| item.preview.clone());
+    // Videos decode their first frame, photos are decoded as stills.
+    let image = if surface_owned {
+        None
+    } else if item.video {
+        video
+            .and_then(|video| video.frame())
+            .or_else(|| {
+                cached
+                    .as_deref()
+                    .and_then(|path| thumbnail::video_chat_image(&item.sha256, path))
+            })
+            .or_else(|| item.preview.clone())
+    } else {
+        cached
+            .as_deref()
+            .and_then(|path| thumbnail::chat_image(&item.sha256, path))
+            .or_else(|| item.preview.clone())
+    };
 
     let mut media = div()
         .id("media-viewer-media")
@@ -852,7 +895,7 @@ pub fn render(
 
     if let Some(image) = image {
         media = media.child(img(image).object_fit(ObjectFit::Contain).size_full());
-    } else {
+    } else if !surface_owned {
         media = media
             .text_size(px(theme.metrics.title_font_size))
             .text_color(theme.colors.text_secondary.rgba())
@@ -860,11 +903,13 @@ pub fn render(
     }
 
     #[cfg(target_os = "android")]
-    if let Some(handle) = video.and_then(|video| video.surface()) {
+    if let Some(handle) = native_surface {
         media = media.child(platform_view_element(handle).size_full());
     }
 
-    let download_label = if item.video && cached.is_none() {
+    // The overlay disappears as soon as the file is cached and the backend has
+    // a video for it (on Android the native surface is created by then too).
+    let download_label = if item.video && !video_ready {
         let progress = net
             .download_progress(item.server_index, &item.sha256)
             .unwrap_or(0.0)

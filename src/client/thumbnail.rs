@@ -171,6 +171,24 @@ fn chat_images() -> &'static Mutex<ChatImages> {
 /// the next repaint will find the image. Returns `None` while decoding is in
 /// progress, when the file is missing, or when it already failed to decode.
 pub fn chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
+    chat_image_with(sha256, path, false)
+}
+
+/// Same cache and worker pool as [`chat_image`], but decodes the first frame of
+/// a downloaded video instead of treating the file as a still image.
+///
+/// Decoding goes through [`first_video_frame`], so the whole container is never
+/// read into memory. Until the worker finishes callers should keep drawing the
+/// preview embedded in the message; the digest is shared with the photo cache,
+/// so [`has_chat_image`], [`chat_image_pending`] and [`clear_chat_image`] work
+/// for videos as well.
+pub fn video_chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
+    chat_image_with(sha256, path, true)
+}
+
+/// Shared cache lookup, claim and worker spawn for photos and videos. `video`
+/// only selects the decoder that runs on the worker thread.
+fn chat_image_with(sha256: &str, path: &Path, video: bool) -> Option<Arc<Image>> {
     if let Ok(mut cache) = chat_images().lock()
         && let Some(image) = cache.get(sha256)
     {
@@ -201,7 +219,11 @@ pub fn chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
     let path = path.to_path_buf();
     let key: Arc<str> = Arc::from(sha256);
     std::thread::spawn(move || {
-        let decoded = decode_chat_image(&path);
+        let decoded = if video {
+            decode_video_chat_image(&path)
+        } else {
+            decode_chat_image(&path)
+        };
         if let Ok(mut cache) = chat_images().lock() {
             cache.in_flight.remove(&*key);
             match decoded {
@@ -246,6 +268,13 @@ fn decode_chat_image(path: &Path) -> Option<Arc<Image>> {
     let bytes = std::fs::read(path).ok()?;
     let decoded = image::load_from_memory(&bytes).ok()?;
     downscale_chat_image(decoded)
+}
+
+/// Extracts the first frame of a video and downscales it like a photo. Runs on
+/// the worker thread; the container is handed to the platform decoder or
+/// `ffmpeg`, never read into memory as an image.
+fn decode_video_chat_image(path: &Path) -> Option<Arc<Image>> {
+    downscale_chat_image(first_video_frame(path)?)
 }
 
 fn downscale_chat_image(decoded: image::DynamicImage) -> Option<Arc<Image>> {
@@ -592,6 +621,23 @@ mod tests {
 
     #[test]
     fn first_video_frame_becomes_a_square_thumbnail() {
+        let Some(path) = tiny_mp4() else {
+            // Video thumbnails degrade to extension labels without ffmpeg.
+            return;
+        };
+
+        let (preview, thumbnail) = video_details(&path);
+        let preview = preview.expect("preview should encode");
+        assert_eq!((preview.width, preview.height), (64, 32));
+        assert_eq!((preview.preview_width, preview.preview_height), (128, 64));
+        assert!(thumbnail.is_some(), "upload tray should get a thumbnail");
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Generates a one-second 64×32 mp4 in the temp directory. Returns `None`
+    /// when ffmpeg is not installed, so video tests can skip quietly.
+    fn tiny_mp4() -> Option<std::path::PathBuf> {
         if Command::new("ffmpeg")
             .arg("-version")
             .stdout(Stdio::null())
@@ -599,8 +645,7 @@ mod tests {
             .status()
             .is_err()
         {
-            // Video thumbnails degrade to extension labels without ffmpeg.
-            return;
+            return None;
         }
 
         let path = std::env::temp_dir().join(format!("tamuco-video-{}.mp4", uuid::Uuid::new_v4()));
@@ -620,18 +665,57 @@ mod tests {
             ])
             .arg(&path)
             .status();
-        if !generated.is_ok_and(|status| status.success()) {
+        if generated.is_ok_and(|status| status.success()) {
+            Some(path)
+        } else {
             let _ = std::fs::remove_file(path);
-            return;
+            None
         }
+    }
 
-        let (preview, thumbnail) = video_details(&path);
-        let preview = preview.expect("preview should encode");
-        assert_eq!((preview.width, preview.height), (64, 32));
-        assert_eq!((preview.preview_width, preview.preview_height), (128, 64));
-        assert!(thumbnail.is_some(), "upload tray should get a thumbnail");
+    #[test]
+    fn video_chat_thumbnail_is_the_first_frame() {
+        let Some(path) = tiny_mp4() else {
+            // Without ffmpeg a downloaded video falls back to its label.
+            return;
+        };
+        crate::client::path_cache::record(&path, true);
 
+        let sha256 = format!("test-video-{}", uuid::Uuid::new_v4());
+        assert!(
+            video_chat_image(&sha256, &path).is_none(),
+            "first call schedules a decode"
+        );
+        let image = wait_for_video_chat_image(&sha256, &path)
+            .expect("first frame should be decoded");
+        assert!(
+            image.bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "frame thumbnails are JPEG encoded"
+        );
+        let decoded = image::load_from_memory(&image.bytes).unwrap();
+        assert_eq!(
+            (decoded.width(), decoded.height()),
+            (64, 32),
+            "the frame keeps the video aspect ratio"
+        );
+        assert!(has_chat_image(&sha256), "the shared cache reports videos too");
+        assert!(
+            !chat_image_pending(&sha256),
+            "a cached video thumbnail is not pending"
+        );
+
+        clear_chat_image(&sha256);
         let _ = std::fs::remove_file(path);
+    }
+
+    fn wait_for_video_chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
+        for _ in 0..500 {
+            if let Some(image) = video_chat_image(sha256, path) {
+                return Some(image);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
     }
 
     fn wait_for_chat_image(sha256: &str, path: &Path) -> Option<Arc<Image>> {
