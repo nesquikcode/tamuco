@@ -1418,6 +1418,9 @@ impl MainView {
         self.set_menu_open(open);
         if open {
             window.focus(&self.key_focus, cx);
+            // A canceled Android installer leaves the update status in
+            // `Installing`; re-check when the drawer is opened again.
+            crate::client::update::recheck_if_installing();
         }
         cx.notify();
     }

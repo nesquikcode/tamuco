@@ -124,6 +124,16 @@ pub fn current_tag() -> &'static str {
         .unwrap_or(env!("CARGO_PKG_VERSION"))
 }
 
+/// Re-checks when a system installer was dismissed without replacing this
+/// build. On Android the updater keeps the app alive and leaves `Installing`
+/// set while the installer activity is open; if the user cancels, opening the
+/// drawer must not leave the update section stuck.
+pub fn recheck_if_installing() {
+    if matches!(status(), UpdateStatus::Installing) {
+        check();
+    }
+}
+
 /// Starts a check on the stored channel. No-op while a check is already
 /// running; a previous result is replaced by `Checking`.
 pub fn check() {

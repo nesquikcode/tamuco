@@ -9,8 +9,6 @@ import android.media.AudioManager;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 import android.view.KeyEvent;
 
@@ -168,9 +166,11 @@ public class GpuiActivity extends GpuiInputActivity {
      * Hands a downloaded APK to the system package installer.
      *
      * Called from the Rust updater on a background thread, so everything that
-     * touches the activity is posted to the UI thread. The activity closes a
-     * moment after the installer opens; the process stays alive long enough
-     * for FileProvider to serve the file.
+     * touches the activity is posted to the UI thread. The activity stays
+     * alive: closing it also tears down the update process, and Android will
+     * stop this process itself when the installed version no longer matches
+     * the running one. The process must also stay alive long enough for
+     * FileProvider to serve the file.
      *
      * @return true when the install intent was launched
      */
@@ -195,8 +195,6 @@ public class GpuiActivity extends GpuiInputActivity {
                     } catch (Exception e) {
                         Log.e("GpuiActivity", "install intent failed", e);
                     }
-                    new Handler(Looper.getMainLooper()).postDelayed(
-                            GpuiActivity.this::finishAffinity, 1500);
                 }
             });
             return true;
