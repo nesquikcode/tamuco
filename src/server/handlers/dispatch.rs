@@ -3,11 +3,14 @@
 
 use uuid::Uuid;
 
+use crate::logging::logger::Logger;
 use crate::protocol::chat::ChatPreview;
+use crate::protocol::packets::ConnectionAccess;
 use crate::protocol::packets::packets::{Client, Server};
 use crate::protocol::{MAX_CHAT_HISTORY_BYTES, MAX_CHAT_HISTORY_MESSAGES, validate_username};
 use crate::server::data::ServerVars;
 use crate::server::files;
+use crate::server::plugins::{HookOutcome, NewMessage, PluginHost};
 use crate::server::router::RouterHandle;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,14 +22,16 @@ pub enum PacketOutcome {
 /// Handles the plaintext application packets of a fully authenticated
 /// connection.
 ///
-/// The protocol currently defines no post-handshake client packets except
-/// `KeyRecovery`, which is a no-op when access is already `FULL`. New packet
-/// variants land here.
+/// `Client::PluginHello` and `Client::Plugin` are intercepted by the session
+/// loop and never reach this dispatcher. Everything else lands here;
+/// `KeyRecovery` is a no-op when access is already `FULL`.
 pub fn handle_packet(
     state: &mut ServerVars,
     router: &RouterHandle,
+    plugins: &mut PluginHost,
     uuid: Uuid,
     packet: Client,
+    log: &Logger,
 ) -> PacketOutcome {
     match packet {
         // The comment on the packet itself says: in full access this changes
@@ -138,10 +143,39 @@ pub fn handle_packet(
         Client::SendMessage {
             client_msg_id,
             chat,
-            content,
+            mut content,
             formatting,
-            attachments,
+            mut attachments,
         } => {
+            // Plugins may rewrite or reject before the core validates.
+            let mut message = NewMessage {
+                chat,
+                author: uuid,
+                text: content.text.clone(),
+                attachments: attachments.clone(),
+            };
+            let hook = plugins.before_accept(
+                uuid,
+                ConnectionAccess::FULL,
+                state,
+                router,
+                log,
+                &mut message,
+            );
+            if let HookOutcome::Reject { reason } = hook {
+                let _ = router.send_to(
+                    uuid,
+                    Server::SendMessageRejected {
+                        client_msg_id,
+                        chat,
+                        reason,
+                    },
+                );
+                return PacketOutcome::Continue;
+            }
+            content.text = message.text;
+            attachments = message.attachments;
+
             match state.accept_message(uuid, chat, client_msg_id, content, formatting, attachments)
             {
                 Ok(accepted) => {
@@ -166,6 +200,15 @@ pub fn handle_packet(
                                 },
                             );
                         }
+
+                        plugins.after_accept(
+                            uuid,
+                            ConnectionAccess::FULL,
+                            state,
+                            router,
+                            log,
+                            &accepted.message,
+                        );
                     }
                 }
                 Err(reason) => {
@@ -206,6 +249,8 @@ pub fn handle_packet(
                                 .send_to(member.uuids.real_uuid, Server::NewChat(client_chat));
                         }
                     }
+
+                    plugins.chat_created(uuid, ConnectionAccess::FULL, state, router, log, &chat);
                 }
                 Err(reason) => {
                     let _ = router.send_to(uuid, Server::ChatCreationFailed(reason));
@@ -319,6 +364,13 @@ pub fn handle_packet(
         Client::GetUsers { .. }
         | Client::GetUserByUsername { .. }
         | Client::GetUserByUUID { .. } => PacketOutcome::Continue,
+
+        // Plugin packets are intercepted by the session loop; reaching this
+        // dispatcher means the connection is out of sync.
+        Client::PluginHello { .. } | Client::Plugin { .. } => {
+            log.warn(&format!("{uuid}: plugin packet reached the core dispatcher"));
+            PacketOutcome::Close
+        }
 
         // File packets are handled before the state lock in `full_session`,
         // because disk IO must not stall other connections.

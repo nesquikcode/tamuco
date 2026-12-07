@@ -10,6 +10,7 @@ use tamuco::protocol::chat::{ServerUser, UuidPair};
 use tamuco::protocol::packets::ConnectionAccess;
 use tamuco::server::connection::{ServerContext, serve_connection};
 use tamuco::server::handlers::hash_recovery_secret;
+use tamuco::server::plugins::PluginHost;
 use tamuco::server::router::RouterHandle;
 use tamuco::server::data::ServerVars;
 use uuid::Uuid;
@@ -18,6 +19,7 @@ fn context(vars: Arc<Mutex<ServerVars>>, router: RouterHandle) -> ServerContext 
     ServerContext {
         vars,
         router,
+        plugins: Arc::new(Mutex::new(PluginHost::empty())),
         logger: Arc::new(Logger::new("test", LogLevel::ERR)),
         challenge: challenge_server::ServerConfig { secret: [7u8; 32] },
         noise_private: [9u8; 32],

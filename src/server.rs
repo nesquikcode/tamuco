@@ -5,5 +5,6 @@ pub mod handlers;
 pub mod keys;
 #[cfg(feature = "server")]
 pub mod main;
+pub mod plugins;
 pub mod router;
 pub mod data;

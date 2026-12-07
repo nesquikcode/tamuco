@@ -6,6 +6,7 @@ use crate::logging::logger::{LogLevel, Logger};
 use crate::protocol::challenge::server as challenge_server;
 use crate::server::connection::{CHALLENGE_DIFFICULTY, ServerContext, serve_connection};
 use crate::server::keys;
+use crate::server::plugins::PluginHost;
 use crate::server::router::RouterHandle;
 use crate::server::data::{ServerConfig, ServerVars};
 
@@ -31,6 +32,7 @@ pub fn main() {
     let ctx = ServerContext {
         vars: Arc::new(Mutex::new(vars)),
         router: RouterHandle::new(Arc::clone(&logger)),
+        plugins: Arc::new(Mutex::new(PluginHost::empty())),
         logger: Arc::clone(&logger),
         challenge: challenge_server::ServerConfig {
             secret: keys.challenge_secret,
@@ -38,6 +40,16 @@ pub fn main() {
         noise_private: keys.noise_private,
         challenge_difficulty: CHALLENGE_DIFFICULTY,
     };
+
+    // Plugins start before the listener accepts anything, so their startup
+    // hooks can populate state the first client already sees.
+    {
+        let mut vars = ctx.vars.lock().unwrap();
+        ctx.plugins
+            .lock()
+            .unwrap()
+            .startup(&mut vars, &ctx.router, &logger);
+    }
 
     let address = format!("{}:{}", config.host, config.port);
 
@@ -84,6 +96,16 @@ pub fn main() {
 
         smol::future::race(accept_loop, shutdown).await;
         logger.info("shutting down");
+
+        // Shutdown hooks run before the final save so a plugin that touches
+        // server state is persisted too.
+        {
+            let mut vars = ctx.vars.lock().unwrap();
+            ctx.plugins
+                .lock()
+                .unwrap()
+                .shutdown(&mut vars, &ctx.router, &logger);
+        }
 
         // Every mutation already persists; this final save also reports a
         // failed write on the way out instead of losing it silently.

@@ -26,6 +26,7 @@ use crate::protocol::challenge::server as challenge_server;
 use crate::protocol::packets::packets::{Client, Server};
 use crate::server::data::ServerVars;
 use crate::server::frame::{MAX_FRAME_LEN, read_frame, write_frame};
+use crate::server::plugins::PluginHost;
 use crate::server::router::RouterHandle;
 
 pub type ServerError = Box<dyn std::error::Error + Send + Sync>;
@@ -43,6 +44,8 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct ServerContext {
     pub vars: Arc<Mutex<ServerVars>>,
     pub router: RouterHandle,
+    /// Loaded plugins, shared by every connection. Empty by default.
+    pub plugins: Arc<Mutex<PluginHost>>,
     pub logger: Arc<Logger>,
     pub challenge: challenge_server::ServerConfig,
     pub noise_private: [u8; 32],

@@ -14,9 +14,11 @@ use tamuco::protocol::challenge::server as challenge_server;
 use tamuco::protocol::chat::{ServerUser, UuidPair};
 use tamuco::protocol::packets::ConnectionAccess;
 use tamuco::protocol::packets::packets::{Client, Server};
+use tamuco::protocol::plugin::{PLUGIN_API_VERSION, PluginManifest};
 use tamuco::server::connection::{ServerContext, serve_connection};
 use tamuco::server::frame::{MAX_FRAME_LEN, read_frame, write_frame};
 use tamuco::server::handlers::hash_recovery_secret;
+use tamuco::server::plugins::{Context, Plugin, PluginHost};
 use tamuco::server::router::RouterHandle;
 use tamuco::server::data::ServerVars;
 
@@ -122,9 +124,18 @@ async fn register_client(stream: &mut TcpStream, transport: &mut TransportState,
 }
 
 fn context(vars: Arc<Mutex<ServerVars>>, router: RouterHandle) -> ServerContext {
+    context_with_plugins(vars, router, PluginHost::empty())
+}
+
+fn context_with_plugins(
+    vars: Arc<Mutex<ServerVars>>,
+    router: RouterHandle,
+    plugins: PluginHost,
+) -> ServerContext {
     ServerContext {
         vars,
         router,
+        plugins: Arc::new(Mutex::new(plugins)),
         logger: Arc::new(Logger::new("test", LogLevel::ERR)),
         challenge: challenge_server::ServerConfig { secret: [7u8; 32] },
         noise_private: [9u8; 32],
@@ -462,4 +473,170 @@ fn server_keys_persist_across_loads() {
     assert_eq!(std::fs::read(&path).unwrap().len(), 64);
 
     let _ = std::fs::remove_file(path);
+}
+
+/// A plugin that advertises itself and echoes packets back, so the test can
+/// check the whole session path without a real dynamic loader.
+struct EchoPlugin {
+    manifest: PluginManifest,
+}
+
+impl Plugin for EchoPlugin {
+    fn manifest(&self) -> &PluginManifest {
+        &self.manifest
+    }
+
+    fn on_plugin_packet(
+        &mut self,
+        _ctx: &mut Context<'_>,
+        payload: &[u8],
+    ) -> tamuco::server::plugins::PluginReply {
+        tamuco::server::plugins::PluginReply::Reply(payload.to_vec())
+    }
+}
+
+fn echo_plugin(id: u16, required: bool) -> PluginHost {
+    PluginHost::new(vec![Box::new(EchoPlugin {
+        manifest: PluginManifest::new(id, format!("echo-{id}")).required(required),
+    })])
+    .unwrap()
+}
+
+#[test]
+fn plugin_adverts_and_required_refusal() {
+    smol::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let vars = Arc::new(Mutex::new(ServerVars::new()));
+        let router = RouterHandle::new(Arc::new(Logger::new("test-router", LogLevel::ERR)));
+        let ctx = context_with_plugins(
+            Arc::clone(&vars),
+            router,
+            echo_plugin(11, true),
+        );
+
+        let server = smol::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_connection(stream, peer, ctx).await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let uuid = Uuid::new_v4();
+        let (mut transport, _) = client_handshake(&mut client, uuid).await;
+        register_client(&mut client, &mut transport, "last-chance").await;
+
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::PluginAdverts {
+                api,
+                plugins,
+                required,
+            } => {
+                assert_eq!(api, PLUGIN_API_VERSION);
+                assert_eq!(plugins.len(), 1);
+                assert_eq!(plugins[0].id, 11);
+                assert!(plugins[0].required);
+                assert_eq!(required, vec![11]);
+            }
+            other => panic!("expected PluginAdverts, got {other:?}"),
+        }
+
+        send_encrypted_client(
+            &mut client,
+            &mut transport,
+            &Client::PluginHello {
+                api: PLUGIN_API_VERSION,
+                plugins: Vec::new(),
+            },
+        )
+        .await;
+
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::PluginRequired { missing } => assert_eq!(missing, vec![11]),
+            other => panic!("expected PluginRequired, got {other:?}"),
+        }
+
+        // The session is closed after the required-plugin refusal.
+        assert!(read_frame(&mut client, MAX_FRAME_LEN).await.is_err());
+
+        client.close().await.unwrap();
+        server.await;
+    });
+}
+
+#[test]
+fn plugin_packets_roundtrip_and_unknown_ids_error() {
+    smol::block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let vars = Arc::new(Mutex::new(ServerVars::new()));
+        let router = RouterHandle::new(Arc::new(Logger::new("test-router", LogLevel::ERR)));
+        let ctx = context_with_plugins(Arc::clone(&vars), router, echo_plugin(21, false));
+
+        let server = smol::spawn(async move {
+            let (stream, peer) = listener.accept().await.unwrap();
+            serve_connection(stream, peer, ctx).await;
+        });
+
+        let mut client = TcpStream::connect(address).await.unwrap();
+        let uuid = Uuid::new_v4();
+        let (mut transport, _) = client_handshake(&mut client, uuid).await;
+        register_client(&mut client, &mut transport, "last-chance").await;
+
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::PluginAdverts { plugins, .. } => assert_eq!(plugins[0].id, 21),
+            other => panic!("expected PluginAdverts, got {other:?}"),
+        }
+
+        send_encrypted_client(
+            &mut client,
+            &mut transport,
+            &Client::PluginHello {
+                api: PLUGIN_API_VERSION,
+                plugins: vec![21],
+            },
+        )
+        .await;
+
+        send_encrypted_client(
+            &mut client,
+            &mut transport,
+            &Client::Plugin {
+                plugin_id: 21,
+                payload: b"ping".to_vec(),
+            },
+        )
+        .await;
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::Plugin {
+                plugin_id,
+                payload,
+            } => {
+                assert_eq!(plugin_id, 21);
+                assert_eq!(payload, b"ping");
+            }
+            other => panic!("expected Plugin reply, got {other:?}"),
+        }
+
+        send_encrypted_client(
+            &mut client,
+            &mut transport,
+            &Client::Plugin {
+                plugin_id: 99,
+                payload: b"ping".to_vec(),
+            },
+        )
+        .await;
+        match recv_encrypted(&mut client, &mut transport).await {
+            Server::PluginError { plugin_id, reason } => {
+                assert_eq!(plugin_id, 99);
+                assert!(reason.contains("no such plugin"));
+            }
+            other => panic!("expected PluginError, got {other:?}"),
+        }
+
+        client.close().await.unwrap();
+        server.await;
+    });
 }

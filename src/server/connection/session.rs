@@ -2,6 +2,7 @@
 //! disconnect/unregister handling.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use smol::io::AsyncWriteExt;
 use smol::net::TcpStream;
@@ -11,8 +12,10 @@ use uuid::Uuid;
 use crate::protocol::ConnectionRole;
 use crate::protocol::packets::ConnectionAccess;
 use crate::protocol::packets::packets::{Client, Server};
+use crate::protocol::plugin::PLUGIN_API_VERSION;
 use crate::server::files::UploadManager;
 use crate::server::handlers;
+use crate::server::plugins::PluginDispatch;
 use crate::server::router::Connection;
 
 use super::{ServerContext, read_encrypted_packet, write_encrypted_packet};
@@ -45,6 +48,24 @@ pub(super) async fn full_session(
         role,
     });
 
+    // Advertise plugins as the first encrypted session packet, before the
+    // read loop can answer anything. It shares the connection's outgoing
+    // channel, so responses queued later are written after it. File-transfer
+    // sockets use a strict request/response stream and never get adverts.
+    if role == ConnectionRole::Session {
+        let host = ctx.plugins.lock().unwrap();
+        if !host.is_empty() {
+            let _ = ctx.router.send_to(
+                real_uuid,
+                Server::PluginAdverts {
+                    api: PLUGIN_API_VERSION,
+                    plugins: host.adverts(),
+                    required: host.required(),
+                },
+            );
+        }
+    }
+
     let (mut reader, mut writer) = smol::io::split(stream);
 
     let read_loop = async {
@@ -67,6 +88,73 @@ pub(super) async fn full_session(
             }
 
             let outcome = match packet {
+                // Plugin negotiation is handled here and never reaches
+                // `handle_packet`: the session owns the API version check and
+                // the required-plugin gate.
+                Client::PluginHello { api, plugins } => {
+                    if api != PLUGIN_API_VERSION {
+                        ctx.logger.warn(&format!(
+                            "{real_uuid}: unsupported plugin api {api}; ignoring PluginHello"
+                        ));
+                        handlers::PacketOutcome::Continue
+                    } else {
+                        let missing = ctx.plugins.lock().unwrap().missing_required(&plugins);
+                        if missing.is_empty() {
+                            handlers::PacketOutcome::Continue
+                        } else {
+                            ctx.logger.debug(&format!(
+                                "{real_uuid}: missing required plugins {missing:?}"
+                            ));
+                            let _ = ctx
+                                .router
+                                .send_to(real_uuid, Server::PluginRequired { missing });
+                            // Let the write loop flush the rejection before the
+                            // session is torn down.
+                            smol::Timer::after(Duration::from_millis(50)).await;
+                            handlers::PacketOutcome::Close
+                        }
+                    }
+                }
+                Client::Plugin { plugin_id, payload } => {
+                    let mut vars = ctx.vars.lock().unwrap();
+                    let mut plugins = ctx.plugins.lock().unwrap();
+                    let dispatch = plugins.handle_packet(
+                        real_uuid,
+                        ConnectionAccess::FULL,
+                        &mut vars,
+                        &ctx.router,
+                        &ctx.logger,
+                        plugin_id,
+                        &payload,
+                    );
+                    drop(plugins);
+                    drop(vars);
+
+                    match dispatch {
+                        PluginDispatch::Unknown => {
+                            let _ = ctx.router.send_to(
+                                real_uuid,
+                                Server::PluginError {
+                                    plugin_id,
+                                    reason: String::from("no such plugin"),
+                                },
+                            );
+                        }
+                        PluginDispatch::Handled => {}
+                        PluginDispatch::Reply { plugin_id, payload } => {
+                            let _ = ctx
+                                .router
+                                .send_to(real_uuid, Server::Plugin { plugin_id, payload });
+                        }
+                        PluginDispatch::Error { plugin_id, reason } => {
+                            let _ = ctx
+                                .router
+                                .send_to(real_uuid, Server::PluginError { plugin_id, reason });
+                        }
+                    }
+
+                    handlers::PacketOutcome::Continue
+                }
                 Client::UploadFile { .. } | Client::RequestFile { .. } => {
                     let files_dir = files_dir.clone();
                     let router = ctx.router.clone();
@@ -86,7 +174,15 @@ pub(super) async fn full_session(
                 }
                 packet => {
                     let mut vars = ctx.vars.lock().unwrap();
-                    handlers::handle_packet(&mut vars, &ctx.router, real_uuid, packet)
+                    let mut plugins = ctx.plugins.lock().unwrap();
+                    handlers::handle_packet(
+                        &mut vars,
+                        &ctx.router,
+                        &mut plugins,
+                        real_uuid,
+                        packet,
+                        &ctx.logger,
+                    )
                 }
             };
 
