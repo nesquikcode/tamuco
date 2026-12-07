@@ -11,7 +11,7 @@ use tamuco::protocol::packets::ConnectionAccess;
 use tamuco::server::connection::{ServerContext, serve_connection};
 use tamuco::server::handlers::hash_recovery_secret;
 use tamuco::server::router::RouterHandle;
-use tamuco::server::structs::ServerVars;
+use tamuco::server::data::ServerVars;
 use uuid::Uuid;
 
 fn context(vars: Arc<Mutex<ServerVars>>, router: RouterHandle) -> ServerContext {

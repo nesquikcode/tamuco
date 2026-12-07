@@ -18,7 +18,7 @@ use tamuco::server::connection::{ServerContext, serve_connection};
 use tamuco::server::frame::{MAX_FRAME_LEN, read_frame, write_frame};
 use tamuco::server::handlers::hash_recovery_secret;
 use tamuco::server::router::RouterHandle;
-use tamuco::server::structs::ServerVars;
+use tamuco::server::data::ServerVars;
 
 const NOISE_PATTERN: &str = "Noise_XX_25519_ChaChaPoly_BLAKE2s";
 

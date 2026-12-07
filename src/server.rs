@@ -6,4 +6,4 @@ pub mod keys;
 #[cfg(feature = "server")]
 pub mod main;
 pub mod router;
-pub mod structs;
+pub mod data;

@@ -7,7 +7,7 @@ use crate::protocol::challenge::server as challenge_server;
 use crate::server::connection::{CHALLENGE_DIFFICULTY, ServerContext, serve_connection};
 use crate::server::keys;
 use crate::server::router::RouterHandle;
-use crate::server::structs::{ServerConfig, ServerVars};
+use crate::server::data::{ServerConfig, ServerVars};
 
 pub fn main() {
     let logger = Arc::new(Logger::new("server", LogLevel::DBG));
