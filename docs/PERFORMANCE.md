@@ -957,6 +957,18 @@ aspect ratio inside the available pane.
   opaque-cover culling are in (§7.4); the content mask is now a real scissor
   (§7.5), so a complex quad in a scroll view no longer rasterizes its full
   bounds.
+  **Done:** border-only quads are cut to their ring (`border_hole` + band loop
+  in `prepare_quads`), so the settings panel border and rounded button borders
+  no longer rasterize their interiors (`vendor/gpui-pre-wgpu`, landed with the
+  crate's own test-suite build fixes).
+- **Next (renderer, measured candidates):** `fs_quad` still re-reads the
+  160-byte instance per covered pixel and runs the border/dash branches. Forward
+  `bounds`/radii/border widths/style/background tag as flat varyings and split
+  the pipeline by what the fragment stage must do (`RoundedSolid`,
+  `BorderSolid`); expected 3-6 ms on the theme page, ~0 on the empty list. Also
+  a `GPUI_FRAME_PROBE=repeat` mode and a per-run `qc_border`/`qc_round`/
+  `qc_gradient` split to attribute the remaining ~7.5 ms fixed part. **Deferred:
+  `[measure]` — needs on-device `probe_gpu` A/B to justify the shader change.**
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**
 - **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded
@@ -984,14 +996,34 @@ aspect ratio inside the available pane.
   **Done:** the vsync-gated pacer, the 2-interval backstop and the lost-callback
   watchdog are in the vendored `gpui-mobile` (§7.4).
 - Still open: pipeline the vsync callback (arm the next one while demand
-  exists) instead of posting it from inside the frame.
+  exists) instead of posting it from inside the frame. Platform agent verdict:
+  this is the only real cadence win left on the platform side — it removes the
+  up-to-one-vsync tail (p95 `interval` 50 → 33-35 ms), median `interval` and
+  `acquire` are unchanged (GPU-bound). Ship with a watchdog fix (the 33.3 ms
+  threshold would misfire below a 35 ms draw) and a `!had_pending` gate, plus
+  pacer tests. **Deferred: needs on-device verification of the tail, so it was
+  not landed without a device.**
 - Still open: pass the real refresh rate to the pacer instead of the 60 Hz
-  fallback constant.
+  fallback constant. Platform agent: derive an EMA from the choreographer's
+  `frame_time_nanos`, clamp to [4 ms, 50 ms], feed a `set_interval` on the loop
+  thread; `AndroidDisplay::refresh_interval()` returns `Some`; drop the 120 Hz
+  hint constant. Matters for 90/120 Hz panels and for the C1 watchdog threshold.
+  **Deferred to a device-capable round.**
+- Still open: split `draw` into acquire/render/present so frame N+1's acquire
+  starts right after N's present — the actual owner of the 20 ms `acquire`
+  (renderer lane, dead end to touch from the platform side).
 
 **P3 — client constant costs (small, safe).**
 - Replace the 500 ms `cx.refresh()` loop with change detection (section 5.6).
   **Partly done:** the forced refresh is skipped while a tween runs; the idle
   poll and a worker-side revision are still open.
+  **Next:** revision-checked notify — bump an `AtomicU64` in `NetState` on the
+  mutators (`set_runtime`/`set_metadata`/registration changes/`store_message`),
+  have `refresh_statuses` compare and only `cx.refresh()` on change
+  (`src/client/frames/main/render.rs:647-665`). This is also the only thing
+  defeating the `view.rs` element cache (`gpui-pre/src/view.rs:552-558`), so it
+  makes the client truly idle (verified by the core agent). Test on device:
+  idle 10 s, count renders = 0.
 - Run `adopt_server_metadata` without cloning the server list each frame.
   **Done.**
 - `Arc` config/theme globals; stop cloning `ClientConfig` every frame.
@@ -1008,8 +1040,25 @@ aspect ratio inside the available pane.
   scrim plus its own border quad. Either draw the scrim only on the strip the
   panel does not cover, or make the page a full-screen frame on mobile (design
   decision, ~7M px).
+  **Next (exact, mirror of the drawer):** clip every dialog/settings scrim to
+  the strip outside the opaque panel, inset by the corner radius, like the
+  drawer already does (`menu/drawer.rs:84-95`). Files:
+  `settings/page.rs:82-88`, `servers.rs:125-136`, `account_dialog.rs:151-162`,
+  `server_dialog/render.rs:326-336`, `recovery_dialog.rs:61-74`,
+  `chat_dialog.rs:232-245`. Saves the panel area of blended pixels per frame.
 - Next: both mobile panes during the 200 ms slide — a flat placeholder instead
   of the list once the chat pane covers it.
+  **Next (exact):** unmount the covered chat list once the chat pane's offset
+  ≥ width, replacing it with a flat `chat_list`-coloured panel
+  (`render.rs:179-182, 256-283`); keep the list mounted until the tween is 1.0.
+- **Done (renderer):** border-only quads are cut to their ring inside
+  `prepare_quads` (`vendor/gpui-pre-wgpu`, `border_hole` + band loop); the
+  settings panel border and rounded button borders stop rasterizing their
+  interiors. Upstream `gpui-pre` already splits border-only quads into strips
+  at paint time (`window.rs:4886-4923, 4966-4987`), so both layers are exact.
+- Next (client CPU): message row re-shaping — `wrapped_text_width` calls
+  `shape_text` up to 4× per row per frame (`frames/chat/messages.rs:206-257`);
+  cache the converged width per `(text, font_size, max_width)`.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
 
