@@ -13,7 +13,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::AtomicU64,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -288,4 +288,8 @@ pub struct NetState {
     plugin_required: Mutex<HashMap<usize, Vec<PluginId>>>,
     /// Files up to this size download without a click; `0` disables that.
     auto_download_limit: AtomicU64,
+    /// Monotonic revision bumped by every mutator that changes what the UI
+    /// paints, so an idle poll can skip rendering when nothing changed
+    /// (`MainView::refresh_statuses`).
+    revision: AtomicU64,
 }

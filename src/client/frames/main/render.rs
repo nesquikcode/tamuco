@@ -645,7 +645,9 @@ pub(super) fn hex_bytes(bytes: &[u8]) -> String {
 /// frames read the net state anyway, so they pick the change up within one
 /// frame. Skip the forced refresh while a tween is running.
 pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
+    let net = cx.global::<NetGlobal>().net.clone();
     cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
+        let mut seen = net.revision();
         loop {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
@@ -656,9 +658,22 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
                 return;
             };
             if animating {
+                // A tween already repaints every vsync and reads the net state
+                // itself, so it picks any change up within one frame. Keep the
+                // poll alive without forcing a second, uncached repaint.
+                seen = net.revision();
                 continue;
             }
-            cx.refresh();
+            // Background workers mutate `NetState` without notifying any view,
+            // so the client polls. Repaint only when the state actually moved;
+            // an idle screen with no changes stays silent instead of redrawing
+            // every 500 ms (which would also defeat the element cache in
+            // gpui-pre's `view.rs`).
+            let revision = net.revision();
+            if revision != seen {
+                seen = revision;
+                cx.refresh();
+            }
         }
     })
     .detach();

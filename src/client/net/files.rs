@@ -335,6 +335,7 @@ impl NetState {
                 .unwrap()
                 .insert((server_index, sha256.to_string()));
         }
+        self.bump_revision();
     }
 
     pub(super) fn fail_upload(&self, server_index: usize, sha256: &str, reason: String) {
@@ -359,6 +360,7 @@ impl NetState {
         if referenced {
             self.fail_chat_create(server_index, format!("avatar upload failed: {reason}"));
         }
+        self.bump_revision();
     }
 
     /// Queues a download whose size is unknown (for example an avatar).
@@ -444,6 +446,7 @@ impl NetState {
             .lock()
             .unwrap()
             .remove(&(server_index, sha256.to_string()));
+        self.bump_revision();
         true
     }
 
@@ -686,6 +689,7 @@ impl NetState {
             if job.total_size.is_none() {
                 job.next_offset = offset + data.len() as u64;
             }
+            self.bump_revision();
             return Ok(false);
         }
 
@@ -719,6 +723,7 @@ impl NetState {
             .lock()
             .unwrap()
             .remove(&(server_index, sha256.to_string()));
+        self.bump_revision();
 
         Ok(true)
     }
@@ -738,6 +743,7 @@ impl NetState {
             .lock()
             .unwrap()
             .insert((server_index, sha256.to_string()), reason);
+        self.bump_revision();
     }
 }
 

@@ -236,6 +236,7 @@ impl NetState {
         state.error = None;
         drop(states);
         self.save_chat_messages(server_index, chat);
+        self.bump_revision();
     }
 
     pub(super) fn fail_history(&self, server_index: usize, chat: Uuid, reason: String) {
@@ -279,6 +280,7 @@ impl NetState {
             self.queue_download(server_index, &hash);
         }
         self.save_chats(server_index);
+        self.bump_revision();
     }
 
     /// Merges a fetched chat list into the local cache.
@@ -303,6 +305,7 @@ impl NetState {
             self.queue_download(server_index, &hash);
         }
         self.save_chats(server_index);
+        self.bump_revision();
     }
 
     /// Applies a live member avatar update and fetches the new image.
@@ -473,6 +476,7 @@ impl NetState {
             .lock()
             .unwrap()
             .remove(&server_index);
+        self.bump_revision();
     }
 
     pub(super) fn fail_chat_create(&self, server_index: usize, error: String) {
@@ -485,6 +489,7 @@ impl NetState {
             .lock()
             .unwrap()
             .insert(server_index, error);
+        self.bump_revision();
     }
 
     /// Stores the authoritative echo. Duplicate `sent_at` values are ignored,
@@ -512,6 +517,7 @@ impl NetState {
         }
         self.store_preview(server_index, preview);
         self.save_chat_messages(server_index, chat);
+        self.bump_revision();
     }
 
     pub(super) fn store_preview(&self, server_index: usize, message: ClientMessage) {
@@ -522,6 +528,7 @@ impl NetState {
         if message.sent_at >= slot.sent_at {
             *slot = message;
         }
+        self.bump_revision();
     }
 
     /// Applies the latest-message response for the chat list.
@@ -542,6 +549,7 @@ impl NetState {
                 }
             }
         }
+        self.bump_revision();
     }
 
     /// Latest known message for a chat, used by the chat list.
@@ -583,6 +591,7 @@ impl NetState {
             chat,
             reason,
         });
+        self.bump_revision();
     }
 }
 

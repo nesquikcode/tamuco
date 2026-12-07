@@ -42,6 +42,7 @@ fn test_net() -> NetState {
         plugin_adverts: Mutex::new(HashMap::new()),
         plugin_required: Mutex::new(HashMap::new()),
         auto_download_limit: AtomicU64::new(10 * 1024 * 1024),
+        revision: AtomicU64::new(0),
     }
 }
 
@@ -119,6 +120,46 @@ fn confirmed_messages_deduplicate_by_sent_at() {
     net.store_message(0, echoed);
 
     assert_eq!(net.messages(0, chat).len(), 1);
+}
+
+#[test]
+fn mutators_bump_the_ui_revision() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let baseline = net.revision();
+
+    // A live message moves the revision.
+    net.store_message(0, message(chat, 100));
+    assert!(net.revision() > baseline, "store_message must bump the revision");
+    let after_message = net.revision();
+
+    // A chat-list update moves it again.
+    net.store_chat(0, chat_row(chat, "A"));
+    assert!(net.revision() > after_message, "store_chat must bump the revision");
+    let after_chat = net.revision();
+
+    // A status change moves it too. `start_attempt` needs a runtime slot, so
+    // add a server first (which itself bumps).
+    let net = Arc::new(net);
+    net.add_server(0, crate::client::config::ServerConfig::default());
+    let after_add = net.revision();
+    assert!(after_add > after_chat, "add_server must bump the revision");
+    net.start_attempt(0).expect("a runtime exists after add_server");
+    let after_attempt = net.revision();
+    assert!(
+        after_attempt > after_add,
+        "start_attempt must bump the revision"
+    );
+    net.set_runtime(
+        0,
+        net.runtimes()[0].generation,
+        crate::client::state::ServerStatus::Online,
+        None,
+    );
+    assert!(
+        net.revision() > after_attempt,
+        "set_runtime must bump the revision"
+    );
 }
 
 #[test]

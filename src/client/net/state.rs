@@ -101,6 +101,7 @@ impl NetState {
             plugin_adverts: Mutex::new(HashMap::new()),
             plugin_required: Mutex::new(HashMap::new()),
             auto_download_limit: AtomicU64::new(config.memory.auto_download_limit()),
+            revision: AtomicU64::new(0),
         };
 
         net.load_chat_cache(&config.servers);
@@ -146,6 +147,17 @@ impl NetState {
         self.runtimes.lock().unwrap().clone()
     }
 
+    /// Monotonic revision bumped by every mutator that changes what the UI
+    /// paints. An idle poll compares it across ticks and skips a repaint when
+    /// nothing changed.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::Relaxed)
+    }
+
+    pub fn bump_revision(&self) {
+        self.revision.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn statuses(&self) -> Vec<ServerStatus> {
         self.runtimes
             .lock()
@@ -169,6 +181,7 @@ impl NetState {
     /// on the next connection.
     pub fn set_installed_plugins(&self, ids: Vec<PluginId>) {
         *self.installed_plugins.lock().unwrap() = ids;
+        self.bump_revision();
     }
 
     pub fn installed_plugins(&self) -> Vec<PluginId> {
@@ -192,6 +205,7 @@ impl NetState {
             plugin_id,
             payload,
         });
+        self.bump_revision();
     }
 
     pub fn take_plugin_pushes(&self) -> Vec<PluginPush> {
@@ -213,6 +227,7 @@ impl NetState {
                 required,
             },
         );
+        self.bump_revision();
     }
 
     pub fn plugin_adverts(&self, index: usize) -> Option<PluginAdvertsState> {
@@ -228,6 +243,7 @@ impl NetState {
             .lock()
             .unwrap()
             .insert(server_index, missing);
+        self.bump_revision();
     }
 
     /// Required plugins the server reported missing after `PluginHello`.
@@ -271,6 +287,7 @@ impl NetState {
         self.plugin_adverts.lock().unwrap().remove(&index);
         self.plugin_required.lock().unwrap().remove(&index);
 
+        self.bump_revision();
         Some(generation)
     }
 
@@ -282,6 +299,7 @@ impl NetState {
         {
             if runtime.generation == generation {
                 runtime.metadata = Some(metadata);
+                self.bump_revision();
             }
         }
     }
@@ -353,6 +371,7 @@ impl NetState {
             .find(|request| request.server_index == server_index)
         {
             request.error = Some(error);
+            self.bump_revision();
         }
     }
 
@@ -365,6 +384,7 @@ impl NetState {
             .lock()
             .unwrap()
             .remove(&server_index);
+        self.bump_revision();
     }
 
     pub(super) fn take_recovery_submission(&self, server_index: usize) -> Option<String> {
@@ -408,6 +428,7 @@ impl NetState {
             if runtime.generation == generation {
                 runtime.status = status;
                 runtime.detail = detail;
+                self.bump_revision();
             }
         }
     }

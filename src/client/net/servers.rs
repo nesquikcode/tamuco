@@ -194,6 +194,7 @@ impl NetState {
         if server.auto_connect {
             self.spawn_worker(config_index, server);
         }
+        self.bump_revision();
     }
 
     /// Updates the display name without reconnecting. Used when a server
@@ -211,6 +212,7 @@ impl NetState {
         {
             runtime.name = name;
         }
+        self.bump_revision();
     }
 
     /// Starts one worker thread per auto-connect server, then the sequential
@@ -241,6 +243,7 @@ impl NetState {
         if server.auto_connect {
             self.spawn_worker(config_index, server);
         }
+        self.bump_revision();
     }
 
     fn spawn_worker(self: &Arc<Self>, index: usize, config: ServerConfig) {

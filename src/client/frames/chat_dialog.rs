@@ -104,6 +104,10 @@ pub fn overlay(
     let appear = appear.clamp(0.0, 1.0);
     let panel_width =
         (440.0_f32.min((layout.width - 32.0).max(300.0)) * (0.92 + 0.08 * appear)).max(240.0);
+    // The panel is opaque and horizontally centered, so dimming only the strips
+    // outside it (plus the corner-radius inset) is enough (drawer pattern).
+    let inset = theme.metrics.corner_radius + 1.0;
+    let scrim_left = (layout.width - panel_width) / 2.0 - inset;
     let backdrop = gpui::Rgba {
         r: 0.0,
         g: 0.0,
@@ -237,11 +241,23 @@ pub fn overlay(
         .flex()
         .items_center()
         .justify_center()
-        .bg(backdrop)
         .occlude()
         .on_mouse_down(
             gpui::MouseButton::Left,
             cx.listener(MainView::dismiss_text_input),
+        )
+        .child(
+            // The panel is opaque and horizontally centered, so dimming only
+            // the strips outside it (plus the corner-radius inset) is enough
+            // (drawer pattern). The strip is an absolute child behind the
+            // panel so the centering container keeps its full hit area.
+            div()
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .h_full()
+                .left(px(scrim_left))
+                .bg(backdrop),
         )
         .child(
             div()
