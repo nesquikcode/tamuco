@@ -879,6 +879,39 @@ aspect ratio inside the available pane.
   arrives. Chat tiles therefore no longer reveal downloaded files; audio, generic
   files and URL-only photos keep their existing behaviour.
 
+### 7.10 Round eight: instant history, stable video surface, message metadata
+
+- The chat list and the newest messages of every chat are now cached locally:
+  `cache/chats/<host_port>/chats.bin` and one postcard file per chat. The newest
+  300 messages per chat are enough for an instant first paint; older pages are
+  fetched again on scroll. `NetState::new` loads the files without marking the
+  history as loaded, so the newest page is still refreshed after reconnect and
+  the `sent_at` dedupe merges both. Saves run on the worker threads and are
+  written through `<file>.tmp` + rename, so the UI never blocks on disk and a
+  crash cannot leave a half-written cache.
+- Editing a server's address or account wipes that server's cache directory, so
+  another identity's messages cannot appear after the change.
+- A file sent from this device is copied into `cache/<sha256>` on a detached
+  thread. After a restart `cached_file` finds the permanent copy and the sender
+  no longer waits for the same bytes to download from the server. The staging
+  name ends in `.upload-part`, which is not a valid digest, so a half-written
+  copy is never served.
+- Message grouping used the millisecond `sent_at` against a 300-second constant,
+  i.e. the run broke after 300 ms. The window is now `5 * 60 * 1_000` ms, so a
+  nick and avatar appear once per author run and again after a real pause.
+- Every confirmed bubble ends with a small muted `HH:MM:SS` in the bottom-right.
+  The system time zone is resolved once (`OnceLock`) instead of once per row and
+  the bubble reserves room for `00:00:00`, so short messages and media-only
+  bubbles keep the label at the edge.
+- Downloaded videos use `thumbnail::video_chat_image`, which extracts the first
+  frame through the platform retriever (Android) or `ffmpeg` and shares the
+  digest cache with photos, so a video tile replaces its `.MP4` label without
+  decoding the whole container. In the fullscreen viewer an Android platform
+  surface owns its rectangle: the GPUI layer paints only black behind it (no
+  thumbnail and no extension label), and the native view is re-positioned only
+  when the rectangle actually moves by more than 0.5 px. Calling `show_surface`
+  every frame made the surface chase the GL layer and flicker.
+
 ---
 
 ## 8. Prioritized roadmap
