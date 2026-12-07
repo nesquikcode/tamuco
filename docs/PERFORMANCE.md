@@ -768,6 +768,56 @@ and a click mapped to the wrong character. Rendering, the caret, the selection
 and pointer hit-testing now read the same wrapped layout. Shift+Enter still
 inserts a hard break (`handle_edit_key`) and plain Enter still sends.
 
+### 7.7 Round five: bubble width, attachment gaps and overlay state
+
+A wrapped paragraph always reports its wrap width through
+`WrappedLineLayout::size()`, so a message whose last word moved to the next line
+still got a full-width bubble and left a gap after every shorter row. The text
+in `message_row` / `pending_row` is now shaped by the same
+`WindowTextSystem::shape_text` the renderer uses, with the row ends taken from
+`layout.runs[..].glyphs[..].position.x` and the wrap width re-fitted two to
+three times until it converges. The bubble gets that measured width plus its
+padding, so a text-only bubble hugs its longest row; media still sets a floor
+and keeps the text wrap independent.
+
+Attachments of one message now share one 2 px inset container with a 2 px gap,
+instead of each tile carrying its own 2 px padding. The gap between two images
+therefore equals the gap from the bubble edge to the first thumbnail. All photo
+and video tiles are fitted to the message's widest natural tile
+(`attachment_content_width`) at the exact source aspect ratio, so a narrow image
+in a mixed message grows to the shared right edge instead of leaving a hole; a
+portrait may not exceed twice its width and never shrinks below its standalone
+thumbnail size.
+
+The active-chat header is 3 px shorter (`chat_header_height - 3`) and sizes its
+avatar from the new height. The message placeholder is centred vertically in the
+multi-line field. The top bar's minimize/maximize/compact/close cluster is
+compiled out on Android with `#[cfg]` rather than hidden at runtime, since the
+phone has no OS window even when the shell switches to the desktop layout in
+landscape.
+
+Overlay close animations share one `overlay_anim`. Closing a server dialog while
+the servers page stayed open animated the shared tween to 0, leaving the page
+rendered at `appear = 0` behind a full-screen `occlude()` backdrop until an
+unrelated action re-opened it. A separate `closing_anim` now fades only the
+snapshot in `closing_overlay`, `overlay_anim` stays at 1 while any page remains
+mounted and is retargeted to 0 otherwise, and `dialog_cancel` returns keyboard
+focus.
+
+Android landscape IME: `Theme.NoTitleBar.Fullscreen` defeats `adjustResize`, so
+the platform panned the whole surface and the top bar left the screen. The
+manifest now uses `adjustNothing` and the activity keeps measuring the IME
+inset, so only `content_height = viewport - keyboard_height` shrinks; the top
+bar and chat header stay put while the list and the input row lift.
+
+Video previews from phones had always been empty (`Attachments::Video.preview`
+came from `ffmpeg`, which Android does not ship), so every upload rendered as a
+plain `.MP4` label with 0x0 dimensions and 0 duration. `thumbnail::video_details`
+now extracts the first frame and duration through the platform
+`MediaMetadataRetriever` over JNI on Android, while desktop keeps the ffmpeg
+path; one decode now feeds both the embedded preview and the upload-tray square
+thumbnail.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -905,6 +955,8 @@ inserts a hard break (`handle_edit_key`) and plain Enter still sends.
 | `src/client/net.rs` | per-frame locks, `Arc` snapshots, history growth |
 | `src/client/avatar.rs`, `path_cache.rs` | avatar/file TTL caching |
 | `src/client/app.rs`, `mobile.rs` | Android startup, window options |
+| `android/app/src/main/java/dev/gpui/mobile/GpuiActivity.java` | install intent, video frame/duration JNI helpers |
+| `android/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java` | IME inset measurement, input proxy |
 | `themes/Tamuco_Dark.json` | alpha-0 window background |
 | gpui-mobile `src/android/frame_source.rs` | demand + vsync pacing |
 | gpui-mobile `src/frame_pacer.rs` | one-frame-per-vsync policy |
