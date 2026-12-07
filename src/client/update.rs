@@ -440,16 +440,28 @@ fn entry_tag(entry: &str) -> Option<String> {
     None
 }
 
-/// The tag comparator: semver first, then dev builds over stable builds of
-/// the same version, then the dev build timestamp, then the commit prefix.
+/// The tag comparator: semver first, then a pre-release suffix (`v0.1.0b`),
+/// then dev builds over stable builds of the same version, then the dev build
+/// timestamp, then the commit prefix.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct VersionKey {
     semver: (u64, u64, u64),
+    /// Trailing letters after the patch number. A final version (`v0.1.0`)
+    /// outranks its pre-release suffixes, and suffixes sort alphabetically.
+    stability: Stability,
     /// 0 = stable, 1 = dev.
     dev: u8,
     /// `(YYYYMMDD, HHMMSS)` from the dev tag; `(0, 0)` for stable.
     stamp: (u32, u32),
     sha: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stability {
+    /// `v0.1.0b`: a non-numeric suffix on the patch component.
+    PreRelease(String),
+    /// `v0.1.0`.
+    Final,
 }
 
 fn parse_tag(tag: &str) -> Option<VersionKey> {
@@ -466,15 +478,19 @@ fn parse_tag(tag: &str) -> Option<VersionKey> {
         if sha.is_empty() {
             return None;
         }
+        let (semver, stability) = parse_semver(semver)?;
         Some(VersionKey {
-            semver: parse_semver(semver)?,
+            semver,
+            stability,
             dev: 1,
             stamp: (date, time),
             sha: sha.to_string(),
         })
     } else {
+        let (semver, stability) = parse_semver(tag.strip_prefix('v').unwrap_or(tag))?;
         Some(VersionKey {
-            semver: parse_semver(tag.strip_prefix('v').unwrap_or(tag))?,
+            semver,
+            stability,
             dev: 0,
             stamp: (0, 0),
             sha: String::new(),
@@ -482,16 +498,48 @@ fn parse_tag(tag: &str) -> Option<VersionKey> {
     }
 }
 
-fn parse_semver(input: &str) -> Option<(u64, u64, u64)> {
+/// Parses the version part of a tag. Tags here use both plain semver
+/// (`v0.2.0`) and a trailing letter on the patch component (`v0.1.0b`), so the
+/// numeric core is parsed strictly and the letters become
+/// [`Stability::PreRelease`].
+fn parse_semver(input: &str) -> Option<((u64, u64, u64), Stability)> {
     let core = input.split(['-', '+']).next()?;
     let mut parts = core.split('.');
-    let major = parts.next()?.parse().ok()?;
-    let minor = parts.next()?.parse().ok()?;
-    let patch = parts.next()?.parse().ok()?;
+    let major = parse_digits(parts.next()?)?;
+    let minor = parse_digits(parts.next()?)?;
+    let (patch, suffix) = split_digits(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch))
+    if !suffix.is_empty() && !suffix.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let stability = if suffix.is_empty() {
+        Stability::Final
+    } else {
+        Stability::PreRelease(suffix.to_ascii_lowercase())
+    };
+    Some(((major, minor, patch), stability))
+}
+
+/// A component that must be all digits, e.g. the major or minor number.
+fn parse_digits(part: &str) -> Option<u64> {
+    if part.is_empty() || !part.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// Splits a component into its leading digits and an optional trailing suffix:
+/// `0b` becomes `(0, "b")`, `0` becomes `(0, "")`.
+fn split_digits(part: &str) -> Option<(u64, &str)> {
+    let end = part
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(part.len());
+    if end == 0 {
+        return None;
+    }
+    Some((part[..end].parse().ok()?, &part[end..]))
 }
 
 /// Picks the newest release the given channel may install, or `None` when the
@@ -585,6 +633,45 @@ mod tests {
             select_update(
                 &releases,
                 "dev-20261206-120000-abcdef1-v0.2.0",
+                UpdateChannel::Dev
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn letter_suffixed_tags_are_parsed_and_ordered() {
+        let older = parse_tag("dev-20261206-214721-3688dae-v0.1.0b").unwrap();
+        let newer = parse_tag("dev-20261207-000303-36815cb-v0.1.0b").unwrap();
+        assert!(
+            newer > older,
+            "a later dev stamp must win inside one beta line"
+        );
+        assert_eq!(
+            parse_semver("0.1.0b").unwrap(),
+            ((0, 1, 0), Stability::PreRelease("b".into()))
+        );
+        assert!(parse_tag("v0.1.0").unwrap() > parse_tag("v0.1.0b").unwrap());
+        assert!(parse_tag("v0.1.0c").unwrap() > parse_tag("v0.1.0b").unwrap());
+    }
+
+    #[test]
+    fn letter_suffixed_dev_build_is_offered_to_an_older_build() {
+        let releases = vec![
+            Release {
+                tag: "dev-20261207-000303-36815cb-v0.1.0b".into(),
+            },
+            Release {
+                tag: "dev-20261206-214721-3688dae-v0.1.0b".into(),
+            },
+        ];
+        let current = "dev-20261206-214721-3688dae-v0.1.0b";
+        let picked = select_update(&releases, current, UpdateChannel::Dev).unwrap();
+        assert_eq!(picked.tag, "dev-20261207-000303-36815cb-v0.1.0b");
+        assert!(
+            select_update(
+                &releases,
+                "dev-20261207-000303-36815cb-v0.1.0b",
                 UpdateChannel::Dev
             )
             .is_none()
