@@ -149,22 +149,18 @@ fn different_author_starts_group() {
 }
 
 #[test]
-fn message_time_label_formats_hh_mm_ss() {
+fn message_time_label_formats_hh_mm() {
     let label = message_time_label(1_700_000_000_000);
-    assert_eq!(label.len(), 8, "label was {label:?}");
+    assert_eq!(label.len(), 5, "label was {label:?}");
     let bytes = label.as_bytes();
     assert_eq!(bytes[2], b':');
-    assert_eq!(bytes[5], b':');
     assert!(bytes[0..2].iter().all(u8::is_ascii_digit));
     assert!(bytes[3..5].iter().all(u8::is_ascii_digit));
-    assert!(bytes[6..8].iter().all(u8::is_ascii_digit));
 
     let hours: u32 = label[0..2].parse().unwrap();
     let minutes: u32 = label[3..5].parse().unwrap();
-    let seconds: u32 = label[6..8].parse().unwrap();
     assert!(hours < 24, "hours were {hours}");
     assert!(minutes < 60, "minutes were {minutes}");
-    assert!(seconds < 60, "seconds were {seconds}");
 }
 
 #[test]

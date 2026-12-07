@@ -144,23 +144,11 @@ pub(super) fn message_list(
         } else {
             let pending_index = ix - 1 - messages.len();
             let message = &pending[pending_index];
-            // Pending messages are always ours; they continue the previous run
-            // when that run was also ours (or another pending message).
-            let starts_group = if pending_index > 0 {
-                false
-            } else {
-                messages
-                    .last()
-                    .is_none_or(|previous| own_uuid != Some(previous.uuid))
-            };
             fade_in_row(
                 pending_row(
                     &theme,
                     message,
-                    &members,
                     server_index,
-                    own_uuid,
-                    starts_group,
                     max_message_width,
                     media_max_width,
                     message_font_size,
@@ -259,10 +247,7 @@ fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f3
 fn pending_row(
     theme: &Theme,
     message: &PendingMessage,
-    members: &[ClientChatMember],
     server_index: Option<usize>,
-    own_uuid: Option<Uuid>,
-    starts_group: bool,
     max_message_width: f32,
     media_max_width: f32,
     message_font_size: f32,
@@ -353,39 +338,16 @@ fn pending_row(
         .min_w(px(0.0))
         .items_end()
         .gap(px(2.0));
-    if starts_group {
-        content = content.child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child("Вы"),
-        );
-    }
     content = content.child(bubble);
 
-    // Only the first pending row of a run paints the avatar; the slot stays
-    // reserved on the rest so the bubbles line up.
-    let avatar = if starts_group {
-        member_avatar(
-            theme,
-            net,
-            members,
-            own_uuid.unwrap_or_else(Uuid::nil),
-            "Вы",
-            avatar_size,
-        )
-    } else {
-        div().size(px(avatar_size)).flex_shrink_0()
-    };
-
+    // Pending messages are always ours: no avatar and no nick, so the row is
+    // just the bubble pushed to the right edge.
     div()
         .flex()
         .w_full()
         .items_start()
         .justify_end()
-        .gap(px(avatar_gap))
         .child(content)
-        .child(avatar)
 }
 
 /// Small rotating arc shown while a message waits for the server echo.
@@ -508,7 +470,7 @@ fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity
     div().h(px(0.0))
 }
 
-/// Local wall-clock time of a message as `HH:MM:SS`. Conversion failures
+/// Local wall-clock time of a message as `HH:MM`. Conversion failures
 /// (for example a timestamp that does not fit in `i64`) hide the label.
 pub(super) fn message_time_label(sent_at: u64) -> String {
     let Ok(millis) = i64::try_from(sent_at) else {
@@ -519,7 +481,7 @@ pub(super) fn message_time_label(sent_at: u64) -> String {
     };
     timestamp
         .to_zoned_datetime(system_time_zone().clone())
-        .strftime("%H:%M:%S")
+        .strftime("%H:%M")
         .to_string()
 }
 
@@ -595,7 +557,7 @@ fn message_row(
     } else {
         wrapped_text_width(
             window,
-            "00:00:00",
+            "00:00",
             time_font_size,
             (bubble_max_width - text_padding * 2.0).max(32.0),
         )
@@ -605,6 +567,21 @@ fn message_row(
         .max(time_width + text_padding * 2.0);
     if bubble_width > 1.0 {
         bubble = bubble.w(px((bubble_width + 1.0).ceil()));
+    }
+
+    // The author's nickname sits inside the bubble, above the text, in the
+    // same small face as the timestamp. Only the first message of a run
+    // carries it, and own messages never do.
+    if starts_group && !own {
+        bubble = bubble.child(
+            div()
+                .px(px(text_padding))
+                .pt(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .pb(px(0.0))
+                .text_size(px(time_font_size))
+                .text_color(theme.colors.text_secondary.rgba())
+                .child(author),
+        );
     }
 
     if !text.is_empty() {
@@ -641,7 +618,14 @@ fn message_row(
                 .px(px(text_padding))
                 .pb(px(2.0))
                 .text_size(px(time_font_size))
-                .text_color(with_alpha(theme.colors.text_muted.rgba(), 0.8))
+                .text_color(if own {
+                    // Own bubbles sit on the accent colour; keep the
+                    // timestamp readable there by using the light secondary
+                    // tone at full opacity.
+                    theme.colors.text_secondary.rgba()
+                } else {
+                    theme.colors.text_muted.rgba()
+                })
                 .child(time_label),
         );
     }
@@ -653,29 +637,24 @@ fn message_row(
         .gap(px(2.0))
         .when(own, |column| column.items_end())
         .when(!own, |column| column.items_start());
-    if starts_group {
-        content = content.child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child(if own { "Вы".to_string() } else { author }),
-        );
-    }
     content = content.child(bubble);
 
-    // One avatar per run, aligned with the first bubble; later rows keep the
-    // same slot empty so their bubbles end on the same edge.
-    let avatar = if starts_group {
-        member_avatar(
+    // Own messages have no avatar and no nick; other-author runs paint one
+    // avatar per run, aligned with the first bubble. Later rows of a run keep
+    // the same slot empty so their bubbles end on the same edge.
+    let avatar = if own {
+        None
+    } else if starts_group {
+        Some(member_avatar(
             theme,
             net,
             members,
             message.uuid,
             &message.author.text,
             avatar_size,
-        )
+        ))
     } else {
-        div().size(px(avatar_size)).flex_shrink_0()
+        Some(div().size(px(avatar_size)).flex_shrink_0())
     };
 
     let mut row = div()
@@ -685,10 +664,9 @@ fn message_row(
         .gap(px(avatar_gap))
         .when(own, |row| row.justify_end())
         .when(!own, |row| row.justify_start());
-    if own {
-        row = row.child(content).child(avatar);
-    } else {
-        row = row.child(avatar).child(content);
+    match avatar {
+        Some(avatar) if !own => row = row.child(avatar).child(content),
+        _ => row = row.child(content),
     }
     row
 }
