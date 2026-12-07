@@ -818,6 +818,67 @@ now extracts the first frame and duration through the platform
 path; one decode now feeds both the embedded preview and the upload-tray square
 thumbnail.
 
+### 7.8 Round six: grouped messages, compact header, per-tile media sizing
+
+- The active-chat header no longer subtracts 3 px from the theme metric. It uses
+  80% of `chat_header_height` (floored at 24 px), and its avatar is
+  `height - 14`. On the reference phone (`ui_scale = 1.35`) the bar drops from
+  about 67 px to about 56 px without shrinking the title or member count.
+- Consecutive messages from one author within five minutes form a run: only the
+  first row paints the nick (own rows say "Вы") and the round member avatar,
+  right-aligned for own messages and left-aligned for others, with the first
+  letter of the nick as the fallback. Later rows keep an empty avatar slot, so
+  their bubbles stay on the same edge; that column is part of the bubble width
+  calculation so long text still wraps inside the pane.
+- The equal-width attachment strategy from 7.7 is repealed. It widened every
+  tile to the widest tile in the message, which made portraits and screenshots
+  enormous and produced the wrong horizontal size. Each photo/video is now
+  measured on its own with `media_dimensions(width, height, max_width)`;
+  `attachment_content_width` only supplies the bubble's width hint. File and
+  audio tiles use `min(fixed_width, max_width)` and no longer inherit a photo's
+  width.
+- The audio tile is a compact vertical mini-player: transport, name and size on
+  the first row, a full-width seek bar, then elapsed/total time. Tapping the row
+  plays or toggles instead of opening the file manager.
+- `thumbnail::chat_image` now encodes the 512 px downscale as JPEG (quality 85)
+  instead of PNG, keys the LRU cache with the digest itself, moves cache hits to
+  the back so scrolling back does not evict visible photos, and scales the decode
+  pool with the device cores (2-4) instead of a fixed two. While a decode is
+  pending, the tile asks for one more frame (`chat_image_pending` +
+  `request_animation_frame`) because the worker has no way to wake the view;
+  otherwise a finished thumbnail only appeared on the next unrelated repaint.
+- Android CI pays one Gradle configuration/startup instead of three: ABI splits
+  emit the two per-ABI APKs and the universal APK from a single
+  `assembleRelease`, `gradle/actions/setup-gradle` persists the Gradle caches,
+  and the `cargo-ndk` binary is cached by version.
+
+### 7.9 Round seven: fullscreen media viewer
+
+Tapping a photo or video in a chat used to reveal the downloaded file in the
+file manager, and videos always opened an external window. Photos and videos now
+open `media_viewer` as an in-app overlay: the current chat's media is collected
+in message order (confirmed messages, then the outbox), the chosen attachment
+becomes the start index, and Left/Right (or the centred overlay arrows) walk the
+list. The overlay paints a 90% black backdrop and fits the media with its exact
+aspect ratio inside the available pane.
+
+- Photos draw the existing 512 px `thumbnail::chat_image` entry and fall back to
+  the JPEG preview embedded in the message; opening the viewer never samples the
+  multi-megapixel original, and the same cache serves the chat tile.
+- Android videos use the platform `MediaPlayer` view already wrapped by
+  `gpui-mobile`, positioned at the computed media rectangle every frame. Desktop
+  pipes `ffmpeg` RGBA frames (longest side 640 px, 12 fps) through a background
+  JPEG encoder and starts `ffplay` for the audio, so the video plays in the same
+  overlay instead of a separate player window.
+- Video controls are canvas-painted: play/pause, a full-width seek timeline with
+  elapsed/total time, and a mute toggle. Space toggles playback, `M` mutes, and
+  `Escape` closes. The overlay owns keyboard focus while it is open, and opening
+  it hides the software keyboard.
+- Opening (and each step to) an item queues its download if it is not cached, so
+  the viewer shows the preview immediately and swaps in the original when it
+  arrives. Chat tiles therefore no longer reveal downloaded files; audio, generic
+  files and URL-only photos keep their existing behaviour.
+
 ---
 
 ## 8. Prioritized roadmap
