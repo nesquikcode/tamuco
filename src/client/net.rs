@@ -68,6 +68,10 @@ const DOWNLOAD_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 /// How often a REGISTERING worker checks for a password submitted by the UI.
 const REGISTRATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Newest messages kept in a chat's local cache file. Older pages stay on the
+/// server and are fetched again when the user scrolls up.
+const CHAT_CACHE_MESSAGES_LIMIT: usize = 300;
+
 #[derive(Debug, Clone)]
 pub struct ServerRuntime {
     pub config_index: usize,
@@ -239,6 +243,8 @@ pub struct NetState {
     recovery_submissions: Mutex<HashMap<usize, String>>,
     /// Downloaded files live in `cache/<sha256>` next to the config.
     cache_dir: PathBuf,
+    /// Cached chat lists and messages live in `cache/chats/<server>/`.
+    chat_cache_dir: PathBuf,
     /// Uploads queued for the session loop, one chunk at a time.
     uploads: Mutex<Vec<UploadJob>>,
     /// Digests already stored on a server, so the same file is not uploaded
@@ -295,6 +301,13 @@ impl NetState {
                 cache_dir.display()
             );
         }
+        let chat_cache_dir = cache_dir.join("chats");
+        if let Err(err) = std::fs::create_dir_all(&chat_cache_dir) {
+            eprintln!(
+                "tamuco: failed to create chat cache directory '{}': {err}",
+                chat_cache_dir.display()
+            );
+        }
 
         let runtimes = config
             .servers
@@ -311,7 +324,7 @@ impl NetState {
             })
             .collect::<Vec<_>>();
 
-        Self {
+        let net = Self {
             runtimes: Mutex::new(runtimes),
             configs: Mutex::new(config.servers.clone()),
             keys_dir,
@@ -331,13 +344,17 @@ impl NetState {
             registration: Mutex::new(Vec::new()),
             recovery_submissions: Mutex::new(HashMap::new()),
             cache_dir,
+            chat_cache_dir,
             uploads: Mutex::new(Vec::new()),
             uploaded: Mutex::new(HashSet::new()),
             local_files: Mutex::new(HashMap::new()),
             downloads: Mutex::new(Vec::new()),
             file_errors: Mutex::new(HashMap::new()),
             auto_download_limit: AtomicU64::new(config.memory.auto_download_limit()),
-        }
+        };
+
+        net.load_chat_cache(&config.servers);
+        net
     }
 
     pub fn keys_dir(&self) -> &Path {
@@ -486,16 +503,18 @@ impl NetState {
     /// Applies an edited config entry. Bumps the runtime generation so any
     /// worker still connected with the old settings stops updating state.
     pub fn update_server(self: &Arc<Self>, config_index: usize, server: ServerConfig) {
-        let identity_changed = self
-            .configs
-            .lock()
-            .unwrap()
-            .get(config_index)
-            .is_some_and(|old| {
-                old.host != server.host
-                    || old.port != server.port
-                    || old.client_uuid != server.client_uuid
-            });
+        let (identity_changed, old_address) = {
+            let configs = self.configs.lock().unwrap();
+            match configs.get(config_index) {
+                Some(old) => (
+                    old.host != server.host
+                        || old.port != server.port
+                        || old.client_uuid != server.client_uuid,
+                    Some(old.address()),
+                ),
+                None => (false, None),
+            }
+        };
 
         if let Some(slot) = self.configs.lock().unwrap().get_mut(config_index) {
             *slot = server.clone();
@@ -579,6 +598,14 @@ impl NetState {
                 .lock()
                 .unwrap()
                 .retain(|(server_index, _), _| *server_index != config_index);
+
+            // The cached chats belong to the old address/account. Drop them
+            // too, so a reconnect cannot show another identity's messages.
+            if let Some(old_address) = old_address {
+                let _ = std::fs::remove_dir_all(
+                    self.chat_cache_dir.join(sanitize_file_stem(&old_address)),
+                );
+            }
         }
 
         if server.auto_connect {
@@ -788,6 +815,85 @@ impl NetState {
         &self.cache_dir
     }
 
+    /// Directory holding the cached chat list and messages of one server.
+    fn server_cache_dir(&self, server_index: usize) -> Option<PathBuf> {
+        let address = self.configs.lock().unwrap().get(server_index)?.address();
+        Some(self.chat_cache_dir.join(sanitize_file_stem(&address)))
+    }
+
+    /// Restores the chat list and the newest cached messages of every
+    /// configured server. Decode errors and missing files just leave the chat
+    /// empty; `ensure_history` still requests the newest page after connect,
+    /// and the `sent_at` dedupe merges the cache with that page.
+    fn load_chat_cache(&self, servers: &[ServerConfig]) {
+        for (server_index, server) in servers.iter().enumerate() {
+            let dir = self
+                .chat_cache_dir
+                .join(sanitize_file_stem(&server.address()));
+            let Some(chats) = std::fs::read(dir.join("chats.bin"))
+                .ok()
+                .and_then(|bytes| postcard::from_bytes::<Vec<ClientChat>>(&bytes).ok())
+                .filter(|chats| !chats.is_empty())
+            else {
+                continue;
+            };
+
+            for chat in &chats {
+                let messages = std::fs::read(dir.join(format!("{}.bin", chat.uuid)))
+                    .ok()
+                    .and_then(|bytes| postcard::from_bytes::<Vec<ClientMessage>>(&bytes).ok());
+                let Some(mut messages) = messages else {
+                    continue;
+                };
+                messages.sort_by_key(|message| message.sent_at);
+                if let Some(last) = messages.last() {
+                    self.store_preview(server_index, last.clone());
+                }
+                self.chat_messages
+                    .lock()
+                    .unwrap()
+                    .insert((server_index, chat.uuid), Arc::new(messages));
+            }
+
+            self.chats
+                .lock()
+                .unwrap()
+                .insert(server_index, Arc::new(chats));
+        }
+    }
+
+    /// Persists the chat list of one server. Runs on worker threads, so the
+    /// lock is only held long enough to clone the shared list.
+    fn save_chats(&self, server_index: usize) {
+        let chats = self.chats.lock().unwrap().get(&server_index).cloned();
+        let (Some(chats), Some(dir)) = (chats, self.server_cache_dir(server_index)) else {
+            return;
+        };
+        let Ok(bytes) = postcard::to_extend(&*chats, Vec::<u8>::new()) else {
+            return;
+        };
+        write_atomic(&dir.join("chats.bin"), &bytes);
+    }
+
+    /// Persists the newest messages of one chat. Older pages are refetchable,
+    /// so the file stays small.
+    fn save_chat_messages(&self, server_index: usize, chat: Uuid) {
+        let messages = self
+            .chat_messages
+            .lock()
+            .unwrap()
+            .get(&(server_index, chat))
+            .cloned();
+        let (Some(messages), Some(dir)) = (messages, self.server_cache_dir(server_index)) else {
+            return;
+        };
+        let start = messages.len().saturating_sub(CHAT_CACHE_MESSAGES_LIMIT);
+        let Ok(bytes) = postcard::to_extend(&messages[start..], Vec::<u8>::new()) else {
+            return;
+        };
+        write_atomic(&dir.join(format!("{chat}.bin")), &bytes);
+    }
+
     /// Path of a cached file, when the digest is valid and the file exists.
     /// A file uploaded from this client is also available from its original
     /// path, so the sender never sees a download badge for its own file.
@@ -826,6 +932,19 @@ impl NetState {
             .unwrap()
             .insert(sha256.clone(), path.clone());
         path_cache::record(&path, true);
+
+        // Keep the sender's bytes in the shared cache so the attachment is
+        // available immediately after a restart. The copy is detached: a slow
+        // disk must not delay the send and a failure just falls back to a
+        // download from the server.
+        {
+            let cache_dir = self.cache_dir.clone();
+            let source = path.clone();
+            let sha256 = sha256.clone();
+            let _ = std::thread::Builder::new()
+                .name("tamuco-local-copy".to_string())
+                .spawn(move || copy_uploaded_file(&cache_dir, &source, &sha256));
+        }
 
         let key = (server_index, sha256.clone());
         if self.uploaded.lock().unwrap().contains(&key) {
@@ -1563,6 +1682,8 @@ impl NetState {
         state.loading = false;
         state.has_more = has_more;
         state.error = None;
+        drop(states);
+        self.save_chat_messages(server_index, chat);
     }
 
     fn fail_history(&self, server_index: usize, chat: Uuid, reason: String) {
@@ -1605,6 +1726,7 @@ impl NetState {
         for hash in hashes {
             self.queue_download(server_index, &hash);
         }
+        self.save_chats(server_index);
     }
 
     /// Merges a fetched chat list into the local cache.
@@ -1628,6 +1750,7 @@ impl NetState {
         for hash in hashes {
             self.queue_download(server_index, &hash);
         }
+        self.save_chats(server_index);
     }
 
     /// Applies a live member avatar update and fetches the new image.
@@ -1662,6 +1785,7 @@ impl NetState {
         if let Some(hash) = avatar_sha256 {
             self.queue_download(server_index, &hash);
         }
+        self.save_chats(server_index);
     }
 
     /// Applies a live nickname update to the cached chat member.
@@ -1672,24 +1796,27 @@ impl NetState {
         member_uuid: Uuid,
         nickname: String,
     ) {
-        let mut chats = self.chats.lock().unwrap();
-        let Some(list) = chats.get_mut(&server_index) else {
-            return;
-        };
-        let Some(chat) = Arc::make_mut(list)
-            .iter_mut()
-            .find(|chat| chat.uuid == chat_uuid)
-        else {
-            return;
-        };
-        let Some(member) = chat
-            .members
-            .iter_mut()
-            .find(|member| member.uuid == member_uuid)
-        else {
-            return;
-        };
-        member.nickname = Some(nickname);
+        {
+            let mut chats = self.chats.lock().unwrap();
+            let Some(list) = chats.get_mut(&server_index) else {
+                return;
+            };
+            let Some(chat) = Arc::make_mut(list)
+                .iter_mut()
+                .find(|chat| chat.uuid == chat_uuid)
+            else {
+                return;
+            };
+            let Some(member) = chat
+                .members
+                .iter_mut()
+                .find(|member| member.uuid == member_uuid)
+            else {
+                return;
+            };
+            member.nickname = Some(nickname);
+        }
+        self.save_chats(server_index);
     }
 
     /// Applies a live username update to the cached chat member.
@@ -1700,24 +1827,27 @@ impl NetState {
         member_uuid: Uuid,
         username: Option<String>,
     ) {
-        let mut chats = self.chats.lock().unwrap();
-        let Some(list) = chats.get_mut(&server_index) else {
-            return;
-        };
-        let Some(chat) = Arc::make_mut(list)
-            .iter_mut()
-            .find(|chat| chat.uuid == chat_uuid)
-        else {
-            return;
-        };
-        let Some(member) = chat
-            .members
-            .iter_mut()
-            .find(|member| member.uuid == member_uuid)
-        else {
-            return;
-        };
-        member.username = username;
+        {
+            let mut chats = self.chats.lock().unwrap();
+            let Some(list) = chats.get_mut(&server_index) else {
+                return;
+            };
+            let Some(chat) = Arc::make_mut(list)
+                .iter_mut()
+                .find(|chat| chat.uuid == chat_uuid)
+            else {
+                return;
+            };
+            let Some(member) = chat
+                .members
+                .iter_mut()
+                .find(|member| member.uuid == member_uuid)
+            else {
+                return;
+            };
+            member.username = username;
+        }
+        self.save_chats(server_index);
     }
 
     /// Queues a chat creation. Returns `false` when one is already pending for
@@ -1955,12 +2085,11 @@ impl NetState {
     /// so a repeated echo or a reconnect backfill cannot double-insert.
     fn store_message(&self, server_index: usize, message: ClientMessage) {
         self.auto_download_attachments(server_index, &message.attachments);
+        let chat = message.chat_uuid;
         let preview = message.clone();
         {
             let mut messages = self.chat_messages.lock().unwrap();
-            let list = messages
-                .entry((server_index, message.chat_uuid))
-                .or_default();
+            let list = messages.entry((server_index, chat)).or_default();
             let list = Arc::make_mut(list);
 
             if list
@@ -1976,6 +2105,7 @@ impl NetState {
             list.sort_by_key(|message| message.sent_at);
         }
         self.store_preview(server_index, preview);
+        self.save_chat_messages(server_index, chat);
     }
 
     fn store_preview(&self, server_index: usize, message: ClientMessage) {
@@ -2924,6 +3054,73 @@ fn request_file_reply(api: &mut Api, packet: Client) -> Result<Server, String> {
     }
 }
 
+/// Writes `bytes` to `path` through a temporary file, so a crash or a failed
+/// rename never leaves a half-written cache file behind.
+fn write_atomic(path: &Path, bytes: &[u8]) {
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if let Err(err) = std::fs::create_dir_all(parent) {
+        eprintln!(
+            "tamuco: failed to create chat cache directory '{}': {err}",
+            parent.display()
+        );
+        return;
+    }
+
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        eprintln!(
+            "tamuco: failed to write chat cache file '{}': {err}",
+            tmp.display()
+        );
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    // `rename` replaces the destination on Unix but not on Windows.
+    let _ = std::fs::remove_file(path);
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        eprintln!(
+            "tamuco: failed to store chat cache file '{}': {err}",
+            path.display()
+        );
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+/// Copies a just-uploaded file into `cache/<sha256>` on a detached thread, so
+/// the sender still has its attachment after a restart. Any failure is
+/// harmless: the file is downloaded from the server later.
+fn copy_uploaded_file(cache_dir: &Path, source: &Path, sha256: &str) {
+    let final_path = cache_dir.join(sha256);
+    if final_path.exists() {
+        path_cache::record(&final_path, true);
+        return;
+    }
+
+    // Must not look like a digest, so `cached_file` never returns a partial
+    // file while the copy is running.
+    let staging = cache_dir.join(format!("{sha256}.upload-part"));
+    let result = (|| -> std::io::Result<()> {
+        std::fs::create_dir_all(cache_dir)?;
+        std::fs::copy(source, &staging)?;
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&final_path);
+        }
+        std::fs::rename(&staging, &final_path)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => path_cache::record(&final_path, true),
+        Err(_) => {
+            let _ = std::fs::remove_file(&staging);
+        }
+    }
+}
+
 /// Whether an attachment of this size may download without a click.
 ///
 /// `limit == 0` disables automatic downloads. Attachments without a size in
@@ -3016,6 +3213,7 @@ mod tests {
     use crate::protocol::chat::SizedNickname;
 
     fn test_net() -> NetState {
+        let cache_dir = std::env::temp_dir().join(format!("tamuco-test-cache-{}", Uuid::new_v4()));
         NetState {
             runtimes: Mutex::new(Vec::new()),
             configs: Mutex::new(Vec::new()),
@@ -3035,7 +3233,8 @@ mod tests {
             rejected: Mutex::new(Vec::new()),
             registration: Mutex::new(Vec::new()),
             recovery_submissions: Mutex::new(HashMap::new()),
-            cache_dir: PathBuf::from("."),
+            chat_cache_dir: cache_dir.join("chats"),
+            cache_dir,
             uploads: Mutex::new(Vec::new()),
             uploaded: Mutex::new(HashSet::new()),
             local_files: Mutex::new(HashMap::new()),
@@ -3047,6 +3246,7 @@ mod tests {
 
     fn test_net_with_cache(cache_dir: PathBuf) -> NetState {
         NetState {
+            chat_cache_dir: cache_dir.join("chats"),
             cache_dir,
             ..test_net()
         }
@@ -3248,25 +3448,66 @@ mod tests {
 
     #[test]
     fn sender_sees_its_uploaded_file_without_downloading_it_back() {
+        let cache = std::env::temp_dir().join(format!("tamuco-sent-cache-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let net = test_net_with_cache(cache.clone());
         let path = std::env::temp_dir().join(format!("tamuco-sent-{}", Uuid::new_v4()));
-        std::fs::write(&path, b"already local").unwrap();
+        let bytes = b"already local";
+        std::fs::write(&path, bytes).unwrap();
         let sha256 = "9".repeat(SHA256_HEX_LEN);
-        let net = test_net();
 
         assert!(net.queue_upload(0, path.clone(), sha256.clone()));
-        assert_eq!(
-            net.cached_file(&sha256).as_deref(),
-            Some(path.as_path()),
-            "the sender already has the bytes"
-        );
+        let cached = net
+            .cached_file(&sha256)
+            .expect("the sender already has the bytes");
+        assert_eq!(std::fs::read(&cached).unwrap(), bytes);
         assert!(!net.is_uploaded(0, &sha256));
 
-        net.advance_upload(0, &sha256, 13);
+        net.advance_upload(0, &sha256, bytes.len() as u64);
         assert!(net.is_uploaded(0, &sha256));
         assert!(!net.download_pending(0));
-        assert_eq!(net.cached_file(&sha256).as_deref(), Some(path.as_path()));
+        let cached = net
+            .cached_file(&sha256)
+            .expect("the sender still has the bytes");
+        assert_eq!(std::fs::read(&cached).unwrap(), bytes);
 
+        drop(net);
         let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_dir_all(cache);
+    }
+
+    #[test]
+    fn chat_cache_survives_a_restart() {
+        let cache = std::env::temp_dir().join(format!("tamuco-chat-cache-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&cache).unwrap();
+        let server = ServerConfig {
+            name: "test".to_string(),
+            host: "127.0.0.1".to_string(),
+            port: 1234,
+            ..Default::default()
+        };
+
+        let net = test_net_with_cache(cache.clone());
+        net.configs.lock().unwrap().push(server.clone());
+
+        let chat = Uuid::new_v4();
+        net.store_chats(0, vec![chat_row(chat, "Cached")]);
+        net.store_message(0, message(chat, 42));
+
+        drop(net);
+
+        let restored = test_net_with_cache(cache.clone());
+        restored.load_chat_cache(std::slice::from_ref(&server));
+
+        assert_eq!(restored.chats(0).len(), 1);
+        assert_eq!(restored.chats(0)[0].name, "Cached");
+        let messages = restored.messages(0, chat);
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].sent_at, 42);
+        assert_eq!(restored.last_message(0, chat).unwrap().sent_at, 42);
+
+        drop(restored);
+        let _ = std::fs::remove_dir_all(cache);
     }
 
     #[test]
