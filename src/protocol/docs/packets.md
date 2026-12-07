@@ -75,6 +75,8 @@ bytes   payload
 | `SetUserAvatar { avatar_sha256 }` | Set/clear own avatar (digest already uploaded) |
 | `SetUsername { username }` | Set/clear the unique handle |
 | `GetChatPreviews { chats }` | Latest message per chat for the list |
+| `PluginHello { api, plugins }` | Plugin ids loaded by the client; answers `PluginAdverts` when FULL |
+| `Plugin { plugin_id, payload }` | Opaque payload for one server plugin (≤ `MAX_PLUGIN_PAYLOAD`) |
 
 ### Server → Client
 
@@ -92,6 +94,10 @@ bytes   payload
 | `FileNotFound { sha256 }` / `FileError { sha256, reason }` | Download failure |
 | `UserAvatarUpdated`, `UsernameUpdated`, `UsernameRejected` | Own-profile pushes |
 | `ChatPreviews { previews }` | Preview response |
+| `PluginAdverts { api, plugins, required }` | Server plugin list, sent encrypted right after the session is registered; omitted when empty |
+| `PluginRequired { missing }` | A `required` `both` plugin is absent on the client; the session closes after this packet |
+| `Plugin { plugin_id, payload }` | Reply from one server plugin |
+| `PluginError { plugin_id, reason }` | Unknown plugin id or a plugin-side failure; the session stays open |
 
 ## UUID views
 

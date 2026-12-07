@@ -3,6 +3,7 @@ pub mod api;
 pub mod challenge;
 pub mod chat;
 pub mod packets;
+pub mod plugin;
 
 // Protocol consts
 pub const PROTOVER: u8 = 2;

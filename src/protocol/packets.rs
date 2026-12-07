@@ -58,6 +58,7 @@ pub mod packets {
         ChallengeResponse, ConnectionAccess, CreateChatFailedReason, ServerChallenge,
         ServerMetadata,
     };
+    use crate::protocol::plugin::{PluginAdvert, PluginId};
 
     // Client chunk, e.g. "requests"
     #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +154,21 @@ pub mod packets {
         /// to, so the chat list can show previews.
         GetChatPreviews {
             chats: Vec<Uuid>,
+        },
+
+        /// Sent once after `FULL` access: which plugin ids this client loaded.
+        /// The server uses it to enforce `required` `both` plugins.
+        PluginHello {
+            api: u16,
+            plugins: Vec<PluginId>,
+        },
+
+        /// Opaque payload addressed to one server plugin. Only sent when the
+        /// server advertised plugin support.
+        Plugin {
+            plugin_id: PluginId,
+            #[serde(with = "serde_bytes")]
+            payload: Vec<u8>,
         },
     }
 
@@ -253,6 +269,33 @@ pub mod packets {
             chat: Uuid,
             uuid: Uuid,
             username: Option<String>,
+        },
+
+        /// Sent right after `ConnectionAccept`: the server's plugin list. An
+        /// empty list (or `api == 0`) means the server has no plugin support.
+        PluginAdverts {
+            api: u16,
+            plugins: Vec<PluginAdvert>,
+            required: Vec<PluginId>,
+        },
+
+        /// The client's `PluginHello` lacked a `required` plugin. The session
+        /// closes after this packet; the reason is shown to the user.
+        PluginRequired {
+            missing: Vec<PluginId>,
+        },
+
+        /// Opaque payload from one server plugin to its client counterpart.
+        Plugin {
+            plugin_id: PluginId,
+            #[serde(with = "serde_bytes")]
+            payload: Vec<u8>,
+        },
+
+        /// A plugin could not handle its packet. The session stays open.
+        PluginError {
+            plugin_id: PluginId,
+            reason: String,
         },
     }
 }
