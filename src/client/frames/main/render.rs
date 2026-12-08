@@ -18,6 +18,7 @@ use crate::client::frames::settings;
 use crate::client::layout::{Layout, ShellMode};
 use crate::client::net::{NetGlobal, PendingMessage};
 use crate::client::theme::Theme;
+use crate::client::thumbnail;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::topbar;
 
@@ -644,14 +645,26 @@ pub(super) fn hex_bytes(bytes: &[u8]) -> String {
 /// full-frame hitch while a transition is already painting every vsync: those
 /// frames read the net state anyway, so they pick the change up within one
 /// frame. Skip the forced refresh while a tween is running.
+///
+/// Thumbnail decodes are polled through the same tick. A detached worker bumps
+/// a counter when it finishes, so one repaint per completed thumbnail replaces
+/// the old per-paint `request_animation_frame` loop. While a decode is queued
+/// the tick shortens so the swap appears quickly, but repaints still happen only
+/// when a counter moved.
 pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
     let net = cx.global::<NetGlobal>().net.clone();
     cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
         let mut seen = net.revision();
+        let mut seen_thumbnails = thumbnail::chat_image_revision();
         loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
+            let tick = if thumbnail::chat_decode_active() {
+                // A decode is running: look for its completion soon, but do not
+                // repaint on the tick itself.
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(500)
+            };
+            cx.background_executor().timer(tick).await;
             let Ok(animating) = this.read_with(cx, |view, _| view.is_animating(Instant::now()))
             else {
                 // The view is gone; there is nothing left to refresh.
@@ -662,6 +675,7 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
                 // itself, so it picks any change up within one frame. Keep the
                 // poll alive without forcing a second, uncached repaint.
                 seen = net.revision();
+                seen_thumbnails = thumbnail::chat_image_revision();
                 continue;
             }
             // Background workers mutate `NetState` without notifying any view,
@@ -670,8 +684,10 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
             // every 500 ms (which would also defeat the element cache in
             // gpui-pre's `view.rs`).
             let revision = net.revision();
-            if revision != seen {
+            let thumbnails = thumbnail::chat_image_revision();
+            if revision != seen || thumbnails != seen_thumbnails {
                 seen = revision;
+                seen_thumbnails = thumbnails;
                 cx.refresh();
             }
         }

@@ -8,7 +8,10 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::Path,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 
 use gpui::{Image, ImageFormat};
@@ -58,6 +61,26 @@ pub(super) fn chat_decode_limit() -> usize {
                 .clamp(CHAT_IMAGE_DECODE_MIN, CHAT_IMAGE_DECODE_MAX)
         })
     })
+}
+
+/// Bumped whenever a decode finishes, successfully or not. Detached workers
+/// cannot notify a view, so the idle poll compares this counter and repaints
+/// once per completion instead of the tile asking for a frame every paint.
+static CHAT_IMAGE_REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Decodes currently running or queued in the worker pool. While this is
+/// non-zero the idle poll ticks faster so a finished thumbnail appears within
+/// a few frames, without repainting at vsync.
+static CHAT_IMAGE_DECODING: AtomicUsize = AtomicUsize::new(0);
+
+/// Monotonic counter of finished decodes; see [`chat_image_revision`].
+pub fn chat_image_revision() -> u64 {
+    CHAT_IMAGE_REVISION.load(Ordering::Relaxed)
+}
+
+/// True while at least one thumbnail decode is running or queued.
+pub fn chat_decode_active() -> bool {
+    CHAT_IMAGE_DECODING.load(Ordering::Relaxed) > 0
 }
 
 #[derive(Default)]
@@ -190,7 +213,19 @@ fn chat_image_with(sha256: &str, path: &Path, video: bool) -> Option<Arc<Image>>
 
     let path = path.to_path_buf();
     let key: Arc<str> = Arc::from(sha256);
+    CHAT_IMAGE_DECODING.fetch_add(1, Ordering::Relaxed);
     std::thread::spawn(move || {
+        // Bumped when the worker leaves, so a panic cannot leave the pool
+        // looking busy forever.
+        struct Done;
+        impl Drop for Done {
+            fn drop(&mut self) {
+                CHAT_IMAGE_DECODING.fetch_sub(1, Ordering::Relaxed);
+                CHAT_IMAGE_REVISION.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let _done = Done;
+
         let decoded = if video {
             decode_video_chat_image(&path)
         } else {

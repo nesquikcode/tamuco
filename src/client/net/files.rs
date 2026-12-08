@@ -637,49 +637,60 @@ impl NetState {
         more: bool,
         data: &[u8],
     ) -> Result<bool, String> {
-        let mut downloads = self.downloads.lock().unwrap();
-        let Some(position) = downloads
-            .iter()
-            .position(|job| job.server_index == server_index && job.sha256 == sha256)
-        else {
-            return Err("download is not pending".to_string());
+        // Validate and claim the chunk under the lock, then write it outside:
+        // the UI locks the same list to paint download progress, and a flash
+        // write must not stall a frame. Claiming `received` before the write
+        // keeps a duplicate reply from being counted twice.
+        let staging = {
+            let mut downloads = self.downloads.lock().unwrap();
+            let Some(position) = downloads
+                .iter()
+                .position(|job| job.server_index == server_index && job.sha256 == sha256)
+            else {
+                return Err("download is not pending".to_string());
+            };
+
+            let job = &downloads[position];
+            let total = job.total_size;
+            if let Some(expected) = total {
+                if offset % FILE_CHUNK_SIZE as u64 != 0 || offset >= expected {
+                    return Err(format!(
+                        "invalid chunk offset {offset} for {expected} bytes"
+                    ));
+                }
+                let wanted = (expected - offset).min(FILE_CHUNK_SIZE as u64) as usize;
+                if data.len() != wanted {
+                    return Err(format!(
+                        "chunk at {offset} has {} bytes, expected {wanted}",
+                        data.len()
+                    ));
+                }
+            } else if offset != job.next_offset {
+                return Err(format!(
+                    "chunk offset {offset} does not follow {}",
+                    job.next_offset
+                ));
+            }
+
+            // A stale worker can arrive after its reservation was reset. The
+            // bytes are identical, so ignore the duplicate instead of failing
+            // the whole download.
+            if job.received.contains(&offset) {
+                downloads[position].in_flight.remove(&offset);
+                return Ok(false);
+            }
+
+            let staging = job.staging.clone();
+            let job = &mut downloads[position];
+            job.received.insert(offset);
+            job.in_flight.remove(&offset);
+            staging
         };
 
-        let job = &downloads[position];
-        let total = job.total_size;
-        if let Some(expected) = total {
-            if offset % FILE_CHUNK_SIZE as u64 != 0 || offset >= expected {
-                return Err(format!(
-                    "invalid chunk offset {offset} for {expected} bytes"
-                ));
-            }
-            let wanted = (expected - offset).min(FILE_CHUNK_SIZE as u64) as usize;
-            if data.len() != wanted {
-                return Err(format!(
-                    "chunk at {offset} has {} bytes, expected {wanted}",
-                    data.len()
-                ));
-            }
-        } else if offset != job.next_offset {
-            return Err(format!(
-                "chunk offset {offset} does not follow {}",
-                job.next_offset
-            ));
-        }
-
-        // A stale worker can arrive after its reservation was reset. The
-        // bytes are identical, so ignore the duplicate instead of failing the
-        // whole download.
-        if job.received.contains(&offset) {
-            downloads[position].in_flight.remove(&offset);
-            return Ok(false);
-        }
-
         {
-            let job = &downloads[position];
             let mut file = OpenOptions::new()
                 .write(true)
-                .open(&job.staging)
+                .open(&staging)
                 .map_err(|err| format!("open staging file: {err}"))?;
             file.seek(SeekFrom::Start(offset))
                 .map_err(|err| format!("seek staging file: {err}"))?;
@@ -687,10 +698,16 @@ impl NetState {
                 .map_err(|err| format!("write chunk: {err}"))?;
         }
 
+        let mut downloads = self.downloads.lock().unwrap();
+        let Some(position) = downloads
+            .iter()
+            .position(|job| job.server_index == server_index && job.sha256 == sha256)
+        else {
+            // The job was cancelled while this chunk was being written.
+            return Ok(false);
+        };
         let complete = {
             let job = &mut downloads[position];
-            job.in_flight.remove(&offset);
-            job.received.insert(offset);
             job.received_bytes += data.len() as u64;
 
             match job.total_size {

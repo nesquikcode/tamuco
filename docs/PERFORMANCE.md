@@ -863,9 +863,10 @@ thumbnail.
   instead of PNG, keys the LRU cache with the digest itself, moves cache hits to
   the back so scrolling back does not evict visible photos, and scales the decode
   pool with the device cores (2-4) instead of a fixed two. While a decode is
-  pending, the tile asks for one more frame (`chat_image_pending` +
-  `request_animation_frame`) because the worker has no way to wake the view;
-  otherwise a finished thumbnail only appeared on the next unrelated repaint.
+  pending, the tile asked for one more frame (`chat_image_pending` +
+  `request_animation_frame`) because the worker has no way to wake the view.
+  *Superseded by 7.12:* that loop repainted the whole window at vsync for the
+  entire decode wave; the idle poll now repaints once per finished decode.
 - Android CI pays one Gradle configuration/startup instead of three in
   `build.yml`: ABI splits emit the two per-ABI APKs and the universal APK from a
   single `assembleRelease`, and the `cargo-ndk` binary is cached by version.
@@ -959,6 +960,49 @@ stalled frames for a distribution, and each two-second summary prints the latest
 sample. A malformed or zero period falls back to 30 rather than probing every
 frame. With this, `probe_gpu` and the `qcr`/`qcb`/`qcg` split can be compared
 across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
+
+### 7.12 Round ten: wake image swaps from the poll, not from paint
+
+Three separate per-frame costs showed up once the chat was full of downloaded
+photos. Decoding, the atlas and the texture upload were already correct: a cached
+thumbnail is a hash-map hit, a repaint at a new tile size reuses the uploaded
+tile, and only the first appearance uploads. The costs were on the client side.
+
+- **The pending-thumbnail loop repainted at vsync.** `media_tile` called
+  `window.request_animation_frame()` on every paint while `chat_image_pending`
+  was true. The predicate also covers decodes still waiting for a pool slot, so a
+  burst of album photos kept the whole window dirty for the entire decode wave,
+  rebuilding every visible row each frame. The worker now bumps
+  `thumbnail::chat_image_revision()` (and tracks `chat_decode_active()`) when it
+  finishes; `refresh_statuses` compares that counter in the same tick as the net
+  revision and repaints once per completion. The tick shortens from 500 ms to
+  100 ms while a decode is queued, so the swap still lands quickly, but the
+  repaint happens on completion rather than every vsync. A `Drop` guard bumps the
+  counters even if a worker panics.
+- **The embedded preview was resolved before the thumbnail lookup.** Every
+  repaint formatted a preview cache key and took its global mutex for each
+  visible photo, even when the 512 px thumbnail was ready and the preview would
+  never be drawn. `MediaTile` now carries an unresolved `PreviewSource`; the
+  preview lookup runs only when the chat thumbnail is missing.
+- **Download chunks were written while holding the UI-visible lock.** The
+  transport thread kept `downloads` locked through `open`, `seek` and
+  `write_all`; a paint that called `is_downloading`/`download_progress` could
+  wait for a flash write. `receive_download_chunk` now validates and claims the
+  chunk (`received`/`in_flight`) under the lock, writes the bytes without it, and
+  re-locks only to book the byte count and finish the job.
+- **Each visible media tile looked the digest up twice per repaint.**
+  `media_tile` resolved `cached_file` for the thumbnail and `attachment_view`
+  resolved it again for the failure label; the lookup touches the path cache
+  and, on a miss, the sender's local-file map. `attachment_view` now resolves it
+  once and hands the path to the tile, and `download_progress` is only queried
+  while `is_downloading` is true instead of scanning the job list for every tile
+  on every frame.
+
+Remaining known non-frame costs (documented, not addressed here): the app-level
+image asset cache retains every decoded thumbnail until `remove_asset`, so atlas
+tiles and the atlas texture count grow monotonically for the session even when
+the 64-entry `ChatImages` LRU evicts; and the first paint of a new thumbnail still
+pays one `queue.write_texture` (plus an atlas allocation) on the next frame.
 
 ---
 

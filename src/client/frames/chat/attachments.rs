@@ -1,6 +1,7 @@
 //! Attachment tiles of the message list: photo and video thumbnails, generic
 //! file rows, the audio player and their download and size overlays.
 
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -48,7 +49,6 @@ pub(super) fn attachments_container(
     attachments: &[Attachments],
     server_index: Option<usize>,
     max_width: f32,
-    window: &Window,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     time_label: Option<&str>,
@@ -79,7 +79,6 @@ pub(super) fn attachments_container(
                 &attachments[index],
                 server_index,
                 max_width,
-                window,
                 audio_state,
                 slider_bounds,
                 (overlay_index == Some(index))
@@ -120,7 +119,6 @@ pub(super) fn attachments_container(
                     attachment,
                     server_index,
                     max_width,
-                    window,
                     audio_state,
                     slider_bounds,
                     overlay(0),
@@ -144,7 +142,6 @@ pub(super) fn attachments_container(
                     attachment,
                     server_index,
                     max_width,
-                    window,
                     audio_state,
                     slider_bounds,
                     overlay(offset),
@@ -229,7 +226,6 @@ fn attachment_view(
     attachment: &Attachments,
     server_index: Option<usize>,
     max_width: f32,
-    window: &Window,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     // Message timestamp painted over a media tile. `None` for every tile but
@@ -242,6 +238,13 @@ fn attachment_view(
     // `size` field of the file attachments, which is the byte length.
     tile_size: Option<(f32, f32)>,
 ) -> gpui::AnyElement {
+    // Resolved once per attachment: the tile needs the downloaded path for its
+    // thumbnail lookup and the failure label needs to know the file is absent.
+    // `cached_file` consults the path cache and, on a miss, the local-file map,
+    // so calling it twice per repaint is avoidable work.
+    let cached_path = server_index
+        .and_then(|_| attachment.file_sha256())
+        .and_then(|sha256| net.cached_file(sha256));
     let element = match attachment {
         Attachments::Photo {
             photo_sha256,
@@ -257,20 +260,20 @@ fn attachment_view(
                 name: "Фотография",
                 width: *width,
                 height: *height,
-                image: thumbnail::raw_preview(
-                    photo_sha256,
-                    &preview[..],
-                    *preview_width,
-                    *preview_height,
-                ),
+                preview: PreviewSource::Raw {
+                    sha256: photo_sha256,
+                    bytes: &preview[..],
+                    width: *preview_width,
+                    height: *preview_height,
+                },
                 video: false,
                 duration_ms: 0,
             },
             max_width,
             server_index,
+            cached_path.as_deref(),
             net,
             view,
-            window,
             time_label,
             tile_size,
         ),
@@ -288,15 +291,18 @@ fn attachment_view(
                 name,
                 width: *width,
                 height: *height,
-                image: thumbnail::jpeg_preview(file_sha256, preview),
+                preview: PreviewSource::Jpeg {
+                    sha256: file_sha256,
+                    bytes: preview,
+                },
                 video: false,
                 duration_ms: 0,
             },
             max_width,
             server_index,
+            cached_path.as_deref(),
             net,
             view,
-            window,
             time_label,
             tile_size,
         ),
@@ -315,19 +321,18 @@ fn attachment_view(
                 name,
                 width: *width,
                 height: *height,
-                image: if preview.is_empty() {
-                    None
-                } else {
-                    thumbnail::jpeg_preview(file_sha256, preview)
+                preview: PreviewSource::Jpeg {
+                    sha256: file_sha256,
+                    bytes: preview,
                 },
                 video: true,
                 duration_ms: *duration_ms,
             },
             max_width,
             server_index,
+            cached_path.as_deref(),
             net,
             view,
-            window,
             time_label,
             tile_size,
         ),
@@ -372,7 +377,7 @@ fn attachment_view(
         .file_sha256()
         .zip(server_index)
         .and_then(|(sha256, server)| {
-            if net.cached_file(sha256).is_some() {
+            if cached_path.is_some() {
                 None
             } else {
                 net.download_error(server, sha256)
@@ -409,12 +414,43 @@ fn attachment_label_chip(theme: &Theme, label: &str) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// Preview image embedded in the message, drawn only until the downscaled
+/// thumbnail is ready. Resolving it takes a global cache lock, so the lookup is
+/// deferred until the chat thumbnail is actually missing: a cached thumbnail
+/// then costs no preview work at all on repaint.
+enum PreviewSource<'a> {
+    Raw {
+        sha256: &'a str,
+        bytes: &'a [u8],
+        width: u16,
+        height: u16,
+    },
+    Jpeg {
+        sha256: &'a str,
+        bytes: &'a [u8],
+    },
+}
+
+impl PreviewSource<'_> {
+    fn resolve(&self) -> Option<Arc<Image>> {
+        match self {
+            Self::Raw {
+                sha256,
+                bytes,
+                width,
+                height,
+            } => thumbnail::raw_preview(sha256, bytes, *width, *height),
+            Self::Jpeg { sha256, bytes } => thumbnail::jpeg_preview(sha256, bytes),
+        }
+    }
+}
+
 struct MediaTile<'a> {
     sha256: &'a str,
     name: &'a str,
     width: u16,
     height: u16,
-    image: Option<Arc<Image>>,
+    preview: PreviewSource<'a>,
     video: bool,
     duration_ms: u64,
 }
@@ -424,16 +460,21 @@ fn media_tile(
     media: MediaTile<'_>,
     max_width: f32,
     server_index: Option<usize>,
+    cached_path: Option<&Path>,
     net: &NetState,
     view: &WeakEntity<MainView>,
-    window: &Window,
     time_label: Option<&str>,
     tile_size: Option<(f32, f32)>,
 ) -> gpui::AnyElement {
-    let cached_path = server_index.and_then(|_| net.cached_file(media.sha256));
     let cached = cached_path.is_some();
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
-    let progress = server_index.and_then(|server| net.download_progress(server, media.sha256));
+    // Only a running transfer has a fraction to report; querying it while idle
+    // scans the same list for nothing.
+    let progress = if downloading {
+        server_index.and_then(|server| net.download_progress(server, media.sha256))
+    } else {
+        None
+    };
 
     let (width, height) =
         tile_size.unwrap_or_else(|| media_dimensions(media.width, media.height, max_width));
@@ -451,22 +492,18 @@ fn media_tile(
     // into a texture costs several milliseconds per frame once a message is on
     // screen. Use the cached 512 px thumbnail instead and keep the embedded
     // preview until the worker thread has produced it.
-    let chat_image = cached_path.as_deref().and_then(|path| {
+    let chat_image = cached_path.and_then(|path| {
         if media.video {
             thumbnail::video_chat_image(media.sha256, path)
         } else {
             thumbnail::chat_image(media.sha256, path)
         }
     });
-    // The decode finishes on a worker thread that cannot wake the view, so ask
-    // for one more frame while the thumbnail is pending. Without this the photo
-    // only swaps in on the next unrelated repaint, which makes a burst of four
-    // photos feel far slower than the decode itself.
-    if chat_image.is_none() && cached_path.is_some() && thumbnail::chat_image_pending(media.sha256)
-    {
-        window.request_animation_frame();
-    }
-    let image = chat_image.or_else(|| media.image.clone());
+    // The decode finishes on a worker thread that cannot wake the view; the
+    // idle poll repaints once per completed thumbnail (see
+    // `main::refresh_statuses`). Asking for a frame here would repaint the whole
+    // window at vsync for the entire decode wave.
+    let image = chat_image.or_else(|| media.preview.resolve());
     // A drawn photo covers the whole tile, so the placeholder background under
     // it would just be another blended layer of the same size. Paint it only
     // while there is no image to show.

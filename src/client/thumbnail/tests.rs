@@ -181,12 +181,17 @@ fn chat_thumbnail_is_downscaled_and_reused() {
         .save(&path)
         .unwrap();
     crate::client::path_cache::record(&path, true);
+    let revision = chat_image_revision();
 
     assert!(
         chat_image(&sha256, &path).is_none(),
         "first call schedules a decode"
     );
     let image = wait_for_chat_image(&sha256, &path).expect("thumbnail should be generated");
+    assert!(
+        chat_image_revision() > revision,
+        "a finished decode notifies the poll through the revision counter"
+    );
     assert!(
         image.bytes.starts_with(&[0xff, 0xd8, 0xff]),
         "downscaled thumbnails are JPEG encoded"
