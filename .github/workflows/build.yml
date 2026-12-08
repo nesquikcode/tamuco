@@ -105,7 +105,7 @@ jobs:
           # stores them encrypted. Set this repository secret to the output of
           # `openssl rand -base64 16`; when it is absent (fork PRs cannot read
           # secrets) the build runs normally and only the config cache is
-          # skipped.
+          # skipped. `release.yml` reads the same secret for its Android job.
           cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
 
       - name: Set up Rust (android targets)

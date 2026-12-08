@@ -122,6 +122,20 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # Caches the Gradle distribution, dependency metadata, build cache and
+      # the configuration cache between runs. Kept at v4 to stay on the
+      # actions/cache backed provider (the repo targets the v4 action family).
+      # `-PversionCode` changes every run, so the configuration cache will
+      # rarely hit here; the wrapper and dependency caches still do.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          # Configuration-cache entries may encode secrets, so the action only
+          # stores them encrypted. Set this repository secret to the output of
+          # `openssl rand -base64 16`; when it is absent the build runs normally
+          # and only the config cache is skipped. Same secret as `build.yml`.
+          cache-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+
       - name: Set up Rust (android targets)
         uses: dtolnay/rust-toolchain@stable
         with:

@@ -860,10 +860,14 @@ thumbnail.
   pending, the tile asks for one more frame (`chat_image_pending` +
   `request_animation_frame`) because the worker has no way to wake the view;
   otherwise a finished thumbnail only appeared on the next unrelated repaint.
-- Android CI pays one Gradle configuration/startup instead of three: ABI splits
-  emit the two per-ABI APKs and the universal APK from a single
-  `assembleRelease`, `gradle/actions/setup-gradle` persists the Gradle caches,
-  and the `cargo-ndk` binary is cached by version.
+- Android CI pays one Gradle configuration/startup instead of three in
+  `build.yml`: ABI splits emit the two per-ABI APKs and the universal APK from a
+  single `assembleRelease`, and the `cargo-ndk` binary is cached by version.
+  `gradle/actions/setup-gradle` persists the Gradle User Home (wrapper,
+  dependency metadata, build cache) in both `build.yml` and `release.yml`; the
+  encrypted configuration cache needs the repository secret
+  `GRADLE_ENCRYPTION_KEY` (`openssl rand -base64 16`), and in `release.yml` it
+  rarely hits because `-PversionCode` changes on every run.
 
 ### 7.9 Round seven: fullscreen media viewer
 
