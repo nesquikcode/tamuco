@@ -4,9 +4,13 @@
 use std::sync::Arc;
 
 use super::attachments::{MEDIA_THUMBNAIL_SIZE, media_dimensions};
-use super::messages::{MESSAGE_GROUP_WINDOW_MS, message_time_label, starts_message_group};
+use super::messages::{
+    MESSAGE_GROUP_WINDOW_MS, WRAPPED_WIDTH_CACHE_CAPACITY, WrappedWidthCache, WrappedWidthKey,
+    message_time_label, starts_message_group,
+};
 use super::*;
 use crate::protocol::chat::{Attachments, ClientMessage, SizedContent, SizedNickname};
+use gpui::{FontId, SharedString};
 use uuid::Uuid;
 
 #[test]
@@ -166,4 +170,68 @@ fn message_time_label_formats_hh_mm() {
 #[test]
 fn message_time_label_hides_out_of_range_timestamp() {
     assert_eq!(message_time_label(u64::MAX), "");
+}
+
+#[test]
+fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
+    let mut cache = WrappedWidthCache::default();
+    let key = WrappedWidthKey::new(
+        SharedString::from("hello".to_string()),
+        14.0,
+        240.0,
+        FontId(7),
+    );
+    assert_eq!(cache.get(&key), None, "empty cache returned a width");
+    cache.insert(key.clone(), 123.0);
+    assert_eq!(cache.get(&key), Some(123.0));
+
+    // Rebuilding the same inputs hits the entry, and each input is part of the
+    // identity: a different size, wrap width or font must miss.
+    let same = WrappedWidthKey::new(
+        SharedString::from("hello".to_string()),
+        14.0,
+        240.0,
+        FontId(7),
+    );
+    assert_eq!(cache.get(&same), Some(123.0));
+    let other_size = WrappedWidthKey::new(
+        SharedString::from("hello".to_string()),
+        15.0,
+        240.0,
+        FontId(7),
+    );
+    assert_eq!(cache.get(&other_size), None);
+    let other_width = WrappedWidthKey::new(
+        SharedString::from("hello".to_string()),
+        14.0,
+        200.0,
+        FontId(7),
+    );
+    assert_eq!(cache.get(&other_width), None);
+    let other_font = WrappedWidthKey::new(
+        SharedString::from("hello".to_string()),
+        14.0,
+        240.0,
+        FontId(8),
+    );
+    assert_eq!(cache.get(&other_font), None);
+
+    // A long scroll can add more distinct rows than the cache holds; the
+    // oldest entries are dropped instead of growing without a bound.
+    for index in 0..(WRAPPED_WIDTH_CACHE_CAPACITY + 64) {
+        cache.insert(
+            WrappedWidthKey::new(
+                SharedString::from(format!("message {index}")),
+                14.0,
+                240.0,
+                FontId(7),
+            ),
+            index as f32,
+        );
+    }
+    assert!(
+        cache.len() <= WRAPPED_WIDTH_CACHE_CAPACITY,
+        "cache kept {} entries",
+        cache.len()
+    );
 }

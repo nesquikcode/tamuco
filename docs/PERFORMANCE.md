@@ -1068,9 +1068,13 @@ aspect ratio inside the available pane.
   settings panel border and rounded button borders stop rasterizing their
   interiors. Upstream `gpui-pre` already splits border-only quads into strips
   at paint time (`window.rs:4886-4923, 4966-4987`), so both layers are exact.
-- Next (client CPU): message row re-shaping — `wrapped_text_width` calls
-  `shape_text` up to 4× per row per frame (`frames/chat/messages.rs:206-257`);
-  cache the converged width per `(text, font_size, max_width)`.
+- **Done (client CPU):** message row re-shaping — `wrapped_text_width` used to
+  call `shape_text` up to 4× per visible row per frame; converged widths are
+  now memoized in a bounded thread-local cache keyed by
+  `(text, font size, wrap width, resolved font)` (`frames/chat/messages.rs`).
+  The text system's own layout cache is per frame and only survives for
+  reused subtrees, so the same strings were re-shaped on every frame of
+  scrolling, typing or animation.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
 

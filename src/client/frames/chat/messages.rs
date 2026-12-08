@@ -1,11 +1,13 @@
 //! Chat message list: the virtualized row builder, author grouping, message
 //! rows with avatars and timestamps, outbox rows and the history control.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Bounds, Div, ElementId, ListState, PathBuilder, Pixels, Rgba,
+    Animation, AnimationExt, Bounds, Div, ElementId, FontId, ListState, PathBuilder, Pixels, Rgba,
     SharedString, WeakEntity, Window, canvas, div, ease_in_out, list, point, prelude::*, px,
 };
 use uuid::Uuid;
@@ -185,6 +187,65 @@ fn fade_in_row(row: Div, id: String) -> impl IntoElement {
     )
 }
 
+/// Identity of one `wrapped_text_width` result: shaping depends on the text,
+/// the pixel size, the wrap width and the resolved font, and on nothing else.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct WrappedWidthKey {
+    text: SharedString,
+    font_size_bits: u32,
+    max_width_bits: u32,
+    font_id: FontId,
+}
+
+impl WrappedWidthKey {
+    pub(super) fn new(text: SharedString, font_size: f32, max_width: f32, font_id: FontId) -> Self {
+        Self {
+            text,
+            font_size_bits: font_size.to_bits(),
+            max_width_bits: max_width.to_bits(),
+            font_id,
+        }
+    }
+}
+
+/// Upper bound on the memoized widths. The visible list is a few dozen rows
+/// at most; the extra room absorbs scrolling and a couple of layout widths,
+/// and a full clear is cheap when it does happen.
+pub(super) const WRAPPED_WIDTH_CACHE_CAPACITY: usize = 512;
+
+/// Memoizes converged wrapped widths across frames. `shape_text` shapes the
+/// whole paragraph on every call (the text system's own layout cache does not
+/// survive a frame for an element that is rebuilt), and every visible row is
+/// measured once or twice, so without this the same strings were shaped again
+/// on each frame of scrolling, typing or animation.
+#[derive(Default)]
+pub(super) struct WrappedWidthCache {
+    widths: HashMap<WrappedWidthKey, f32>,
+}
+
+impl WrappedWidthCache {
+    pub(super) fn get(&self, key: &WrappedWidthKey) -> Option<f32> {
+        self.widths.get(key).copied()
+    }
+
+    pub(super) fn insert(&mut self, key: WrappedWidthKey, width: f32) {
+        if self.widths.len() >= WRAPPED_WIDTH_CACHE_CAPACITY {
+            self.widths.clear();
+        }
+        self.widths.insert(key, width);
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.widths.len()
+    }
+}
+
+thread_local! {
+    static WRAPPED_WIDTHS: RefCell<WrappedWidthCache> =
+        RefCell::new(WrappedWidthCache::default());
+}
+
 /// Width of the widest visual row of `text` when wrapped to `max_width`.
 ///
 /// `WrappedLineLayout` reports the wrap width for a wrapped paragraph, which
@@ -199,6 +260,30 @@ fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f3
     let font_size = px(font_size.max(1.0));
     let style = window.text_style();
     let run = style.to_run(text.len());
+    let font_id = window.text_system().resolve_font(&run.font);
+    let key = WrappedWidthKey::new(
+        SharedString::from(text.to_string()),
+        f32::from(font_size),
+        max_width,
+        font_id,
+    );
+    if let Some(width) = WRAPPED_WIDTHS.with(|cache| cache.borrow().get(&key)) {
+        return width;
+    }
+
+    let width = measure_wrapped_text_width(window, text, &run, font_size, max_width);
+
+    WRAPPED_WIDTHS.with(|cache| cache.borrow_mut().insert(key, width));
+    width
+}
+
+fn measure_wrapped_text_width(
+    window: &Window,
+    text: &str,
+    run: &gpui::TextRun,
+    font_size: Pixels,
+    max_width: f32,
+) -> f32 {
     let mut width = max_width;
 
     // Re-shaping at the measured width can break a row differently, so shrink
@@ -207,7 +292,7 @@ fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f3
         let Ok(lines) = window.text_system().shape_text(
             SharedString::from(text.to_string()),
             font_size,
-            std::slice::from_ref(&run),
+            std::slice::from_ref(run),
             Some(px(width)),
             None,
         ) else {
