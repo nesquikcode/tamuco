@@ -21,6 +21,11 @@ impl MainView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         refresh_statuses(cx);
 
+        // Reopen the server that was active when the client last ran; the
+        // fallback in `active_server_index` keeps the first entry for a config
+        // without a remembered address.
+        let selected_server = cx.global::<ClientConfig>().last_server_index();
+
         // Messages keep the newest rows at the tail. The scroll handler only
         // records that the viewport reached the history control; the next
         // render turns that into a history request, so layout never mutates
@@ -54,7 +59,7 @@ impl MainView {
             recovery_error: None,
             recovery_focused: false,
             recovery_pending: false,
-            selected_server: None,
+            selected_server,
             chat_dialog: None,
             selected_chat: None,
             chat_slide: Tween::new(0.0),
@@ -397,10 +402,9 @@ impl MainView {
                         // Only switch to a chat the selected server still knows.
                         let exists = {
                             let config = cx.global::<ClientConfig>();
-                            self.active_server_index(config)
-                                .is_some_and(|index| {
-                                    net.chats(index).iter().any(|known| known.uuid == chat)
-                                })
+                            self.active_server_index(config).is_some_and(|index| {
+                                net.chats(index).iter().any(|known| known.uuid == chat)
+                            })
                         };
                         if exists {
                             self.select_chat(chat, window, cx);

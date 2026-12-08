@@ -147,6 +147,35 @@ fn old_configs_without_memory_and_updates_get_defaults() {
 }
 
 #[test]
+fn last_server_roundtrips_and_resolves_by_address() {
+    let mut config = ClientConfig::default();
+    config.servers.push(ServerConfig {
+        host: "one.example".to_string(),
+        port: 8080,
+        ..ServerConfig::default()
+    });
+    config.servers.push(ServerConfig {
+        host: "two.example".to_string(),
+        port: 9000,
+        ..ServerConfig::default()
+    });
+
+    assert_eq!(config.last_server_index(), None);
+    config.last_server = Some("two.example:9000".to_string());
+    assert_eq!(config.last_server_index(), Some(1));
+
+    let encoded = serde_json::to_string(&config).unwrap();
+    let decoded: ClientConfig = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded.last_server.as_deref(), Some("two.example:9000"));
+    assert_eq!(decoded.last_server_index(), Some(1));
+
+    // A server that is gone (or whose host changed) falls back to the first.
+    let mut removed = decoded;
+    removed.servers.truncate(1);
+    assert_eq!(removed.last_server_index(), None);
+}
+
+#[test]
 fn update_channel_roundtrips_through_json() {
     let mut config = ClientConfig::default();
     config.updates.channel = UpdateChannel::Dev;

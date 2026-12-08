@@ -76,6 +76,17 @@ impl ClientConfig {
             .unwrap_or(Path::new(DEFAULT_CONFIG_PATH))
     }
 
+    /// Index of the server selected on the previous run, if it is still
+    /// configured. Matching by address keeps the choice when the list is
+    /// reordered or a server is renamed; a host/port edit or a removed server
+    /// simply falls back to the first entry.
+    pub fn last_server_index(&self) -> Option<usize> {
+        let address = self.last_server.as_deref()?;
+        self.servers
+            .iter()
+            .position(|server| server.address() == address)
+    }
+
     /// Profile used by one server: its override fields fall back to the shared
     /// profile.
     pub fn profile_for(&self, server_index: usize) -> EffectiveProfile {

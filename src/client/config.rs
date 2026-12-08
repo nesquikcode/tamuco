@@ -46,6 +46,11 @@ pub struct ClientConfig {
     pub profile: ProfileConfig,
     pub servers: Vec<ServerConfig>,
 
+    /// Address (`host:port`) of the server selected on the previous run. It is
+    /// resolved back to an index on startup, so a reordered list still opens
+    /// the same server and a removed one falls back to the first entry.
+    pub last_server: Option<String>,
+
     /// Pre-profile configs stored the nickname and avatar as top-level fields.
     /// They are migrated into `profile` on load and never serialized again.
     #[serde(default, rename = "nickname", skip_serializing_if = "Option::is_none")]
@@ -70,6 +75,7 @@ impl Default for ClientConfig {
             updates: UpdatesConfig::default(),
             profile: ProfileConfig::default(),
             servers: Vec::new(),
+            last_server: None,
             legacy_nickname: None,
             legacy_avatar: None,
             path: None,

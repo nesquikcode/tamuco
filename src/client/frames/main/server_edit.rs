@@ -360,6 +360,7 @@ impl MainView {
         net.add_server(config_index, server);
 
         self.selected_server = Some(config_index);
+        self.remember_server(cx);
         self.close_server_overlay();
         crate::client::keyboard::hide_keyboard();
         window.refresh();
@@ -446,6 +447,7 @@ impl MainView {
         }
 
         self.selected_server = Some(index);
+        self.remember_server(cx);
         self.close_server_overlay();
         crate::client::keyboard::hide_keyboard();
         window.refresh();

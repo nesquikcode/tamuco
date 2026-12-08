@@ -14,9 +14,29 @@ impl MainView {
     /// Marks a server as selected and returns to the chat list.
     pub fn select_server(&mut self, index: usize, cx: &mut Context<Self>) {
         self.selected_server = Some(index);
+        self.remember_server(cx);
         self.media_viewer = None;
         self.begin_server_settings_close();
         cx.notify();
+    }
+
+    /// Persists the active server's address so the next launch reopens it
+    /// instead of the first entry. Selection changes are rare, so the config is
+    /// written right away rather than relying on the quit hook (Android can kill
+    /// the process without one).
+    pub(super) fn remember_server(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.selected_server else {
+            return;
+        };
+        let config = cx.global_mut::<ClientConfig>();
+        let address = config.servers.get(index).map(|server| server.address());
+        if config.last_server == address {
+            return;
+        }
+        config.last_server = address;
+        if let Err(err) = config.save() {
+            eprintln!("tamuco: failed to save config: {err}");
+        }
     }
 
     /// The server whose chats should be shown: the selected one, or the first
