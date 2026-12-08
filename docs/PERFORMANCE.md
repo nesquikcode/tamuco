@@ -616,7 +616,13 @@ panel-sized quad for a 2.5-device-pixel line. The measured layers:
   their ring** by `prepare_quads` (border-only quads, §7.4 renderer) and the
   drawer edge is a 1 px child line (§7.3);
 - drawer scrim and settings scrim dimmed the whole screen including the area an
-  opaque panel then covers; **both are now strips outside the panel** (§7.3);
+  opaque panel then covers; **both are now strips outside the panel** (§7.3).
+  The dialog strips were later reverted to a full-window scrim: the strip is
+  computed from the panel width, so a panel that is taller than the window or
+  that animates in left the margins and the area above/below it undimmed, which
+  read as a bright band on the left. One blended quad per open modal is exact;
+  the scrim is an absolute child painted under the opaque panel, so the covered
+  part is overdrawn but never visible (§8 regression note);
 - on mobile, both panes stay mounted for the 200 ms slide, adding a whole chat
   screen (`main.rs:3277,3355-3366`); **still open** (P3).
 
@@ -1091,6 +1097,13 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   `settings/page.rs`, `servers.rs`, `account_dialog.rs`, `server_dialog/render.rs`,
   `recovery_dialog.rs`, `chat_dialog.rs`. The body is still mounted under the
   overlay; only the full-screen blend is gone.
+  **Reverted to a full-window scrim:** the strip was computed from
+  `(window_width - panel_width) / 2`, but the panel height is content-driven and
+  the panel animates in, so above/below the panel and the left margin were never
+  dimmed (the user saw a bright 1 px-ish band and bright top/bottom margins).
+  Layout now paints one `size_full()` scrim child under the opaque panel in all
+  six files; the overdraw is one quad per open modal and it is correct. The
+  `eefcfe9` micro-optimisation is the regression this replaced.
 - Next: both mobile panes during the 200 ms slide — a flat placeholder instead
   of the list once the chat pane covers it.
   **Next (exact):** unmount the covered chat list once the chat pane's offset
@@ -1115,10 +1128,26 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
 - The author nick now sits inside the bubble above the text in the same small
   face as the timestamp, painted only on the first message of a run
   (`frames/chat/messages.rs`). Timestamps are `HH:MM` (were `HH:MM:SS`) and
-  use the full `text_secondary` tone on own bubbles so they stay readable on
-  the blue `message_own` background. Own messages draw no avatar and no `Вы`
-  nick; pending (outbox) rows follow the same rule. Author grouping was
-  already by author UUID (`starts_message_group`, 5-minute window).
+  use `text_secondary` for other users (was `text_muted`, unreadable at the
+  small size) and `text_primary` on the blue `message_own` background. Own
+  messages draw no avatar and no nick; pending (outbox) rows follow the same
+  rule. Author grouping was already by author UUID (`starts_message_group`,
+  5-minute window).
+- Every author UUID bakes a bright pastel once (`avatar::user_colors`, an
+  FNV-1a over the 16 bytes), reused for the avatar plate and the in-bubble nick
+  colour. It is a pure function of the UUID, so the same user has the same
+  colour on every device and across restarts; it is cached in a 256-entry map
+  and is never asked for own messages.
+- The bubble is tighter: nick/text/time paddings are `small_spacing - 3/4`
+  instead of `small_spacing`, the bubble and its content column use a 1 px gap
+  (was 2), and rows sit half a `small_spacing` apart (was a full one).
+- Album rows: a run of consecutive photos/videos is split into rows of at most
+  two tiles. Each row shares one height computed from
+  `(row_width - gaps) / Σaspect`, so portraits and landscapes both keep their
+  exact aspect ratio and together fill the bubble width with no right gap and
+  no crop (`attachments::album_row_layout`). A lone tile also spans the bubble
+  width (`album_single_layout`); for a single-attachment message that width is
+  its own natural `media_dimensions` width, so the old size is preserved.
 
 **P4 — list virtualization and history cap (large).**
 - Windowed chat list and message list. **Done:** both use `ListState`, keep
@@ -1138,6 +1167,11 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   relying on system glyphs for UI icons.
 - **Done:** chat photos and videos draw a cached 512 px thumbnail instead of
   the original file (§7.6); the embedded preview covers the decode window.
+- **Done:** the media tile no longer paints its `input`-coloured background
+  under a photo/video that covers the whole tile. That was one extra
+  tile-sized blended quad per image (fill rate, not decode). The background is
+  only drawn while there is nothing to show, and the tile now resolves the
+  cached path once per frame instead of twice.
 - **Done:** the multi-line message field wraps through the text system, so soft
   wraps, hard breaks, the caret and selection share one layout (§7.6).
 
