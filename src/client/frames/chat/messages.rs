@@ -12,7 +12,7 @@ use gpui::{
 };
 use uuid::Uuid;
 
-use super::attachments::{attachment_content_width, attachments_container};
+use super::attachments::{attachment_content_width, attachments_container, media_only};
 use super::*;
 use crate::client::avatar;
 use crate::client::display;
@@ -351,7 +351,7 @@ fn pending_row(
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        .gap(px(0.0))
         .max_w(px(bubble_max_width))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.message_own.rgba());
@@ -396,6 +396,7 @@ fn pending_row(
             window,
             audio_state,
             slider_bounds,
+            None,
             net,
             view,
         ));
@@ -608,7 +609,10 @@ fn message_row(
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px(1.0))
+        // Nick, text and timestamp must read as one block. Any flex gap here
+        // stacks on top of the per-line padding and reintroduces the blank
+        // line the previous spacing pass removed.
+        .gap(px(0.0))
         .max_w(px(bubble_max_width))
         .rounded(px(theme.metrics.corner_radius))
         .bg(if own {
@@ -636,11 +640,17 @@ fn message_row(
             (bubble_max_width - text_padding * 2.0).max(32.0),
         )
     };
-    let time_font_size = (theme.metrics.small_font_size * 0.92).max(9.0);
+    let time_font_size = (theme.metrics.small_font_size * 0.85).max(9.0);
     let time_label = message_time_label(message.sent_at);
+    // A message that carries nothing but photos/videos has no text line, so the
+    // timestamp is painted over its last tile instead of taking a row under the
+    // media. Any other message keeps the usual timestamp row.
+    let overlay_time =
+        (media_only(&message.attachments) && !time_label.is_empty()).then_some(time_label.as_str());
     // Reserve room for the timestamp even when the message itself is short,
-    // so it never wraps or gets clipped at the bubble edge.
-    let time_width = if time_label.is_empty() {
+    // so it never wraps or gets clipped at the bubble edge. An overlaid
+    // timestamp does not widen the bubble.
+    let time_width = if time_label.is_empty() || overlay_time.is_some() {
         0.0
     } else {
         wrapped_text_width(
@@ -664,7 +674,7 @@ fn message_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .pt(px((theme.metrics.small_spacing - 3.0).max(2.0)))
+                .pt(px(1.0))
                 .pb(px(0.0))
                 .text_size(px(time_font_size))
                 .text_color(avatar::user_colors(message.uuid).nick)
@@ -676,7 +686,10 @@ fn message_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .py(px((theme.metrics.small_spacing - 4.0).max(2.0)))
+                // One pixel above and below keeps the nick, the text and the
+                // timestamp glued together; the old 2 px floor read as a gap
+                // between every line.
+                .py(px(1.0))
                 .min_w(px(0.0))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
@@ -684,6 +697,9 @@ fn message_row(
         );
     }
 
+    // A message that carries nothing but photos/videos has no text line, so the
+    // timestamp is painted over its last tile instead of taking a row under the
+    // media. Any other message keeps the usual timestamp row.
     if !message.attachments.is_empty() {
         bubble = bubble.child(attachments_container(
             theme,
@@ -693,12 +709,13 @@ fn message_row(
             window,
             audio_state,
             slider_bounds,
+            overlay_time,
             net,
             view,
         ));
     }
 
-    if !time_label.is_empty() {
+    if !time_label.is_empty() && overlay_time.is_none() {
         bubble = bubble.child(
             div()
                 .flex()

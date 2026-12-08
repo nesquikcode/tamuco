@@ -1138,9 +1138,11 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   colour. It is a pure function of the UUID, so the same user has the same
   colour on every device and across restarts; it is cached in a 256-entry map
   and is never asked for own messages.
-- The bubble is tighter: nick/text/time paddings are `small_spacing - 3/4`
-  instead of `small_spacing`, the bubble and its content column use a 1 px gap
-  (was 2), and rows sit half a `small_spacing` apart (was a full one).
+- The bubble is tighter still: the flex gap between nick, text and timestamp
+  has been removed entirely, the text row uses a 1 px vertical padding, and the
+  nick uses a 1 px top padding. Nick and timestamp share one face at
+  `0.85 × small_font_size` (min 9 px), so the three labels read as one block.
+  Rows sit half a `small_spacing` apart.
 - Album rows: a run of consecutive photos/videos is split into rows of at most
   two tiles. Each row shares one height computed from
   `(row_width - gaps) / Σaspect`, so portraits and landscapes both keep their
@@ -1148,6 +1150,12 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   no crop (`attachments::album_row_layout`). A lone tile also spans the bubble
   width (`album_single_layout`); for a single-attachment message that width is
   its own natural `media_dimensions` width, so the old size is preserved.
+- A message whose attachments are all photos/videos (`attachments::media_only`)
+  paints its `HH:MM` once, over the last tile, in the corner opposite the video
+  duration badge: a dark 55% black pill. It no longer takes a row under the
+  media and does not widen the bubble. Per-file byte sizes are gone from
+  thumbnails; the `size_chip` helper still serves the composer and the video
+  duration badge.
 
 **P4 — list virtualization and history cap (large).**
 - Windowed chat list and message list. **Done:** both use `ListState`, keep

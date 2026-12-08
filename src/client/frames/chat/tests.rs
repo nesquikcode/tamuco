@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use super::attachments::{
     ATTACHMENT_GAP, MEDIA_THUMBNAIL_SIZE, album_row_layout, album_single_layout, media_dimensions,
+    media_only,
 };
 use super::messages::{
     MESSAGE_GROUP_WINDOW_MS, WRAPPED_WIDTH_CACHE_CAPACITY, WrappedWidthCache, WrappedWidthKey,
@@ -153,6 +154,54 @@ fn album_remainder_fills_the_bubble_width() {
     let (_, height) = album_single_layout(320.0, 0.01);
     assert!(height <= MEDIA_THUMBNAIL_SIZE * 2.0);
     assert!(height >= 1.0);
+}
+
+#[test]
+fn only_photos_and_videos_count_as_media_only() {
+    let photo = Attachments::Photo {
+        photo_sha256: "a".repeat(64),
+        width: 4,
+        height: 3,
+        preview: [0; 4096],
+        preview_width: 4,
+        preview_height: 3,
+    };
+    let video = Attachments::Video {
+        file_sha256: "b".repeat(64),
+        name: "clip.mp4".to_string(),
+        size: 10,
+        width: 16,
+        height: 9,
+        duration_ms: 1_000,
+        preview: Vec::new(),
+        preview_width: 0,
+        preview_height: 0,
+    };
+
+    // Thumbnail-only messages paint the timestamp over the last tile; a file
+    // or audio attachment keeps it on its own row under the bubble.
+    assert!(media_only(&[photo.clone(), video.clone()]));
+    assert!(!media_only(&[]));
+    assert!(!media_only(&[Attachments::File {
+        file_sha256: "c".repeat(64),
+        name: "notes.txt".to_string(),
+        size: 10,
+    }]));
+    assert!(!media_only(&[Attachments::Audio {
+        file_sha256: "d".repeat(64),
+        name: "voice.ogg".to_string(),
+        size: 10,
+        duration_ms: 1_000,
+    }]));
+    assert!(!media_only(&[
+        photo,
+        Attachments::PhotoUrl {
+            url: "https://example.com/photo".to_string(),
+            preview: [0; 4096],
+            preview_width: 0,
+            preview_height: 0,
+        }
+    ]));
 }
 
 fn test_message(uuid: Uuid, sent_at: u64) -> ClientMessage {

@@ -36,6 +36,13 @@ const AUDIO_TILE_WIDTH: f32 = 360.0;
 /// match the distance to the bubble edge.
 pub(super) const ATTACHMENT_GAP: f32 = 2.0;
 
+/// True when every attachment of a message is a photo or a video. Such a
+/// message shows no text row, so its timestamp is painted over the last tile
+/// instead of taking a line of its own under the media.
+pub(super) fn media_only(attachments: &[Attachments]) -> bool {
+    !attachments.is_empty() && attachments.iter().all(|item| media_aspect(item).is_some())
+}
+
 pub(super) fn attachments_container(
     theme: &Theme,
     attachments: &[Attachments],
@@ -44,6 +51,7 @@ pub(super) fn attachments_container(
     window: &Window,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
+    time_label: Option<&str>,
     net: &NetState,
     view: &WeakEntity<MainView>,
 ) -> Div {
@@ -53,6 +61,10 @@ pub(super) fn attachments_container(
         .items_start()
         .p(px(ATTACHMENT_GAP))
         .gap(px(ATTACHMENT_GAP));
+
+    // The message timestamp is painted once, on the last tile of the message,
+    // in the corner opposite the video duration badge.
+    let overlay_index = time_label.map(|_| attachments.len().saturating_sub(1));
 
     // The bubble is as wide as the widest attachment; album rows use that same
     // width so a portrait next to a landscape can never leave a gap on the
@@ -70,6 +82,9 @@ pub(super) fn attachments_container(
                 window,
                 audio_state,
                 slider_bounds,
+                (overlay_index == Some(index))
+                    .then_some(time_label)
+                    .flatten(),
                 net,
                 view,
                 None,
@@ -85,7 +100,14 @@ pub(super) fn attachments_container(
         while index < attachments.len() && media_aspect(&attachments[index]).is_some() {
             index += 1;
         }
-        for chunk in attachments[start..index].chunks(2) {
+        for chunk_start in (start..index).step_by(2) {
+            let chunk_end = (chunk_start + 2).min(index);
+            let chunk = &attachments[chunk_start..chunk_end];
+            let overlay = |offset: usize| {
+                (overlay_index == Some(chunk_start + offset))
+                    .then_some(time_label)
+                    .flatten()
+            };
             if let [attachment] = chunk {
                 // A lone tile fills the bubble width. For a single-attachment
                 // message that width is its own natural width, so this keeps
@@ -101,6 +123,7 @@ pub(super) fn attachments_container(
                     window,
                     audio_state,
                     slider_bounds,
+                    overlay(0),
                     net,
                     view,
                     size,
@@ -115,7 +138,7 @@ pub(super) fn attachments_container(
                 .flex_shrink_0()
                 .gap(px(ATTACHMENT_GAP))
                 .w(px(block_width));
-            for (attachment, size) in chunk.iter().zip(sizes) {
+            for (offset, (attachment, size)) in chunk.iter().zip(sizes).enumerate() {
                 row = row.child(attachment_view(
                     theme,
                     attachment,
@@ -124,6 +147,7 @@ pub(super) fn attachments_container(
                     window,
                     audio_state,
                     slider_bounds,
+                    overlay(offset),
                     net,
                     view,
                     Some(size),
@@ -208,6 +232,9 @@ fn attachment_view(
     window: &Window,
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
+    // Message timestamp painted over a media tile. `None` for every tile but
+    // the last of a thumbnail-only message.
+    time_label: Option<&str>,
     net: &NetState,
     view: &WeakEntity<MainView>,
     // Album rows hand every tile a size from `album_row_layout`; `None` keeps
@@ -228,7 +255,6 @@ fn attachment_view(
             MediaTile {
                 sha256: photo_sha256,
                 name: "Фотография",
-                size: None,
                 width: *width,
                 height: *height,
                 image: thumbnail::raw_preview(
@@ -245,12 +271,12 @@ fn attachment_view(
             net,
             view,
             window,
+            time_label,
             tile_size,
         ),
         Attachments::PhotoFile {
             file_sha256,
             name,
-            size,
             width,
             height,
             preview,
@@ -260,7 +286,6 @@ fn attachment_view(
             MediaTile {
                 sha256: file_sha256,
                 name,
-                size: Some(*size),
                 width: *width,
                 height: *height,
                 image: thumbnail::jpeg_preview(file_sha256, preview),
@@ -272,12 +297,12 @@ fn attachment_view(
             net,
             view,
             window,
+            time_label,
             tile_size,
         ),
         Attachments::Video {
             file_sha256,
             name,
-            size,
             width,
             height,
             duration_ms,
@@ -288,7 +313,6 @@ fn attachment_view(
             MediaTile {
                 sha256: file_sha256,
                 name,
-                size: Some(*size),
                 width: *width,
                 height: *height,
                 image: if preview.is_empty() {
@@ -304,6 +328,7 @@ fn attachment_view(
             net,
             view,
             window,
+            time_label,
             tile_size,
         ),
         Attachments::Audio {
@@ -387,7 +412,6 @@ fn attachment_label_chip(theme: &Theme, label: &str) -> gpui::AnyElement {
 struct MediaTile<'a> {
     sha256: &'a str,
     name: &'a str,
-    size: Option<u64>,
     width: u16,
     height: u16,
     image: Option<Arc<Image>>,
@@ -403,6 +427,7 @@ fn media_tile(
     net: &NetState,
     view: &WeakEntity<MainView>,
     window: &Window,
+    time_label: Option<&str>,
     tile_size: Option<(f32, f32)>,
 ) -> gpui::AnyElement {
     let cached_path = server_index.and_then(|_| net.cached_file(media.sha256));
@@ -477,9 +502,12 @@ fn media_tile(
         }
     }
 
-    if let Some(size) = media.size {
+    // Per-file byte sizes are not painted on thumbnails: the only badge in the
+    // free corner belongs to the message timestamp. Video duration keeps the
+    // opposite corner.
+    if let Some(label) = time_label {
         tile = tile.child(
-            size_chip(theme, format_size(size))
+            size_chip(theme, label.to_string())
                 .absolute()
                 .left(px(6.0))
                 .bottom(px(6.0)),
