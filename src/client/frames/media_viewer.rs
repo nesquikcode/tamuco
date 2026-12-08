@@ -13,21 +13,39 @@
 mod collect;
 mod controls;
 mod render;
+mod transform;
 mod video_backend;
 
 pub use collect::{MediaItem, collect_media};
 pub use render::render;
+pub use transform::{PinchAction, pinch_action, scroll_steps};
 
 use std::cell::Cell;
-use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Image, Rgba};
+use gpui::{Image, Pixels, Point, Rgba};
 
 use crate::client::animation::{AnimationSpec, Easing, Tween};
-use crate::client::net::NetState;
+use crate::client::net::stream::{self, PROBE_BYTES};
+use crate::client::net::{NetState, StreamSession};
+
+/// Bytes that have to be downloaded before the player is started. A
+/// faststart MP4 keeps its index at the front, so this covers `ftyp` + `moov`
+/// and `prepare()` returns without a visible stall.
+const STREAM_START_BYTES: u64 = 256 * 1024;
+
+/// Re-probe the head only after this many more bytes arrived; a truncated
+/// `moov` needs more data and the viewer must not re-read the file every frame.
+const PROBE_RETRY_BYTES: u64 = 64 * 1024;
+
+/// Header probe result for the current video item.
+struct StreamProbe {
+    sha256: String,
+    prefix: u64,
+    streamable: Option<bool>,
+}
 
 /// State of the fullscreen viewer while it is mounted.
 pub struct MediaViewer {
@@ -37,12 +55,30 @@ pub struct MediaViewer {
     spec: AnimationSpec,
     closing: bool,
     video: Option<MediaVideo>,
+    /// Zoom relative to the fitted picture; `1.0` fits it to the pane.
+    zoom: f32,
+    /// Pan offset in logical px, clamped to the picture overhang by
+    /// [`Self::pan_by`].
+    pan: (f32, f32),
+    /// Clockwise quarter turns applied to photos.
+    turns: u8,
+    /// Photo image re-encoded at the current quarter turns.
+    rotated: Option<(u8, Arc<Image>)>,
+    /// Picture rectangle drawn last frame `(x, y, width, height)`, used to
+    /// clamp panning and to place the Android platform view.
+    media_rect: Rc<Cell<(f32, f32, f32, f32)>>,
+    /// Picture size drawn last frame, used to clamp panning.
+    media_size: Rc<Cell<(f32, f32)>>,
+    /// Pointer position of an active pan drag, in window coordinates.
+    pan_anchor: Option<(f32, f32)>,
+    /// Result of the container probe for the selected video.
+    stream_probe: Option<StreamProbe>,
+    /// Loopback server feeding the player while the video downloads.
+    stream: Option<StreamSession>,
+    /// Wheel delta accumulated towards one page step.
+    scroll: f32,
     /// Timeline geometry captured during paint and read by its click handler.
     timeline_bounds: Rc<Cell<(f32, f32)>>,
-    /// Bounds of the video rectangle, written during paint and used by the
-    /// Android platform view on the following frame.
-    #[cfg(target_os = "android")]
-    video_bounds: Rc<Cell<(f32, f32, f32, f32)>>,
 }
 
 impl MediaViewer {
@@ -57,9 +93,17 @@ impl MediaViewer {
             spec,
             closing: false,
             video: None,
+            zoom: transform::MIN_ZOOM,
+            pan: (0.0, 0.0),
+            turns: 0,
+            rotated: None,
+            media_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
+            media_size: Rc::new(Cell::new((0.0, 0.0))),
+            pan_anchor: None,
+            stream_probe: None,
+            stream: None,
+            scroll: 0.0,
             timeline_bounds: Rc::new(Cell::new((0.0, 0.0))),
-            #[cfg(target_os = "android")]
-            video_bounds: Rc::new(Cell::new((-10000.0, -10000.0, 1.0, 1.0))),
         }
     }
 
@@ -73,6 +117,121 @@ impl MediaViewer {
 
     pub fn index(&self) -> usize {
         self.index
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn pan(&self) -> (f32, f32) {
+        self.pan
+    }
+
+    pub fn turns(&self) -> u8 {
+        self.turns
+    }
+
+    /// Multiplies the zoom by `factor` and keeps the pan inside the new
+    /// picture overhang. Zooming back to 1 cancels every offset.
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(transform::MIN_ZOOM, transform::MAX_ZOOM);
+        if self.zoom <= transform::MIN_ZOOM {
+            self.pan = (0.0, 0.0);
+        } else {
+            self.clamp_pan();
+        }
+    }
+
+    /// Turns the picture by whole clockwise quarter turns.
+    pub fn rotate_by(&mut self, delta: isize) {
+        self.turns = (isize::from(self.turns) + delta).rem_euclid(4) as u8;
+        self.rotated = None;
+        self.pan = (0.0, 0.0);
+    }
+
+    /// Moves a zoomed picture inside its frame. The clamp keeps a picture edge
+    /// on the frame edge instead of dragging the backdrop into view.
+    pub fn pan_by(&mut self, dx: f32, dy: f32) {
+        if self.zoom <= transform::MIN_ZOOM {
+            return;
+        }
+        self.pan.0 += dx;
+        self.pan.1 += dy;
+        self.clamp_pan();
+    }
+
+    /// Starts a drag if the picture is zoomed in. Returns `true` when the
+    /// gesture is now ours; a fitted picture has nothing to drag.
+    pub fn begin_pan(&mut self, position: Point<Pixels>) -> bool {
+        if self.zoom <= transform::MIN_ZOOM {
+            return false;
+        }
+        self.pan_anchor = Some((f32::from(position.x), f32::from(position.y)));
+        true
+    }
+
+    /// Continues an active drag. Each sample moves the picture by the delta
+    /// since the previous one, so the content follows the finger.
+    pub fn pan_to(&mut self, position: Point<Pixels>) {
+        let Some((last_x, last_y)) = self.pan_anchor else {
+            return;
+        };
+        let x = f32::from(position.x);
+        let y = f32::from(position.y);
+        self.pan_anchor = Some((x, y));
+        self.pan_by(x - last_x, y - last_y);
+    }
+
+    pub fn end_pan(&mut self) {
+        self.pan_anchor = None;
+    }
+
+    /// True while a drag owns the pointer.
+    pub fn is_panning(&self) -> bool {
+        self.pan_anchor.is_some()
+    }
+
+    fn clamp_pan(&mut self) {
+        let (width, height) = self.media_size.get();
+        self.pan = transform::clamp_pan(self.pan, width, height, self.zoom);
+    }
+
+    /// Stores the picture rectangle painted this frame.
+    pub fn set_media_rect(&self, left: f32, top: f32, width: f32, height: f32) {
+        self.media_rect.set((left, top, width, height));
+        self.media_size.set((width, height));
+    }
+
+    /// The photo rotated to the current quarter turns, when rotation is on.
+    pub fn rotated_image(&self) -> Option<Arc<Image>> {
+        self.rotated.as_ref().map(|(_, image)| Arc::clone(image))
+    }
+
+    /// Header probe of the selected video: `Some(true)` when the container can
+    /// play while downloading, `Some(false)` when it has to wait, `None`
+    /// before enough bytes exist.
+    pub fn streamable(&self) -> Option<bool> {
+        let item = self.items.get(self.index)?;
+        self.stream_probe
+            .as_ref()
+            .filter(|probe| probe.sha256 == item.sha256)
+            .and_then(|probe| probe.streamable)
+    }
+
+    /// Adds wheel notches to the page accumulator. Returns the signed page
+    /// step once a whole notch is due. A negative delta scrolls down, so the
+    /// wheel follows the usual reading order: down is the next item.
+    pub fn consume_scroll(&mut self, steps: f32) -> Option<isize> {
+        if steps.abs() < 0.001 {
+            return None;
+        }
+        self.scroll += steps;
+        if self.scroll.abs() < 1.0 {
+            return None;
+        }
+        let direction = if self.scroll < 0.0 { 1 } else { -1 };
+        self.scroll = 0.0;
+        Some(direction)
     }
 
     pub fn anim_value(&self, now: Instant) -> f32 {
@@ -105,6 +264,13 @@ impl MediaViewer {
         }
         self.index = next;
         self.stop_video();
+        self.stream = None;
+        self.stream_probe = None;
+        self.zoom = transform::MIN_ZOOM;
+        self.pan = (0.0, 0.0);
+        self.turns = 0;
+        self.rotated = None;
+        self.scroll = 0.0;
         true
     }
 
@@ -114,6 +280,7 @@ impl MediaViewer {
         }
         self.closing = true;
         self.stop_video();
+        self.stream = None;
         self.anim.animate_to_with(0.0, now, self.spec);
     }
 
@@ -133,41 +300,183 @@ impl MediaViewer {
         self.video.as_mut()
     }
 
-    /// Creates or refreshes the video backend for the selected item and
+    /// Starts or refreshes the video backend for the selected item and
     /// advances its playback clock. Called once per frame before painting.
     pub fn sync(&mut self, net: &NetState, now: Instant) {
         if self.closing {
             self.stop_video();
             return;
         }
-        let Some(item) = self.items.get(self.index) else {
+        let Some(item) = self.items.get(self.index).cloned() else {
             self.stop_video();
             return;
         };
         if !item.video {
             self.stop_video();
+            self.refresh_rotated(net);
             return;
         }
 
-        let Some(path) = net.cached_file(&item.sha256) else {
-            // The embedded preview stays visible until the download finishes.
+        self.refresh_stream_probe(net);
+        let cached = net.cached_file(&item.sha256);
+        let stream_url = if cached.is_none() && self.streamable() == Some(true) {
+            self.stream
+                .as_ref()
+                .filter(|stream| stream.sha256() == item.sha256)
+                .filter(|_| stream_prefix_ready(net, &item))
+                .map(|stream| stream.url().to_string())
+        } else {
+            None
+        };
+
+        let source = match (cached.as_deref(), stream_url.as_deref()) {
+            (Some(path), _) => Some(video_backend::Source::File(path)),
+            (None, Some(url)) => Some(video_backend::Source::Url(url)),
+            // The embedded preview stays visible until the stream can start
+            // or the download completes.
+            (None, None) => None,
+        };
+        let Some(source) = source else {
             self.stop_video();
             return;
         };
 
-        let replace = self
-            .video
-            .as_ref()
-            .is_none_or(|video| video.sha256 != item.sha256);
+        let replace = self.video.as_ref().is_none_or(|video| {
+            // A streamed player is replaced by the cached file so seeking no
+            // longer depends on the loopback server.
+            video.sha256 != item.sha256 || (video.streamed && cached.is_some())
+        });
         if replace {
-            self.video = Some(MediaVideo::new(item, &path));
+            // Keep the clock when the download completes under a playing
+            // stream; restarting from zero would look like a glitch.
+            let carry = self
+                .video
+                .as_ref()
+                .filter(|video| video.streamed && cached.is_some())
+                .map(|video| (video.position, video.playing, video.muted));
+            self.stop_video();
+            let mut video = MediaVideo::new(&item, source);
+            if let Some((position, playing, muted)) = carry {
+                video.position = position;
+                video.muted = muted;
+                if muted {
+                    video.backend.set_muted(true, position, false);
+                }
+                if playing {
+                    video.play(now);
+                }
+            }
+            self.video = Some(video);
         }
         if let Some(video) = self.video.as_mut() {
             video.sync(now);
             #[cfg(target_os = "android")]
-            video.ensure_surface(self.video_bounds.get());
+            video.ensure_surface(self.media_rect.get());
         }
     }
+
+    /// Ensures a loopback stream exists for a video that is still
+    /// downloading. Called when the viewer opens and after every page step;
+    /// the download itself keeps running.
+    pub fn ensure_stream(&mut self, net: &Arc<NetState>) {
+        let Some(item) = self.current().cloned() else {
+            return;
+        };
+        if !item.video || net.cached_file(&item.sha256).is_some() {
+            self.stream = None;
+            return;
+        }
+        if self
+            .stream
+            .as_ref()
+            .is_some_and(|stream| stream.sha256() == item.sha256)
+        {
+            return;
+        }
+        self.stream = None;
+        let Some(total) = item.size else {
+            return;
+        };
+        self.stream = StreamSession::open(
+            net.clone(),
+            item.server_index,
+            &item.sha256,
+            total,
+            &item.name,
+        );
+    }
+
+    /// Probes the container head once enough bytes arrived. `Some(false)`
+    /// tells the user the video cannot play until it is fully downloaded.
+    fn refresh_stream_probe(&mut self, net: &NetState) {
+        let Some(item) = self.items.get(self.index) else {
+            return;
+        };
+        if net.cached_file(&item.sha256).is_some() {
+            self.stream_probe = None;
+            return;
+        }
+        let Some(status) = net.stream_status(item.server_index, &item.sha256) else {
+            return;
+        };
+        if let Some(probe) = self.stream_probe.as_ref()
+            && probe.sha256 == item.sha256
+            && (probe.streamable.is_some() || status.prefix < probe.prefix + PROBE_RETRY_BYTES)
+        {
+            return;
+        }
+        if status.prefix < 8 {
+            return;
+        }
+        let limit = status.prefix.min(PROBE_BYTES);
+        let Some(head) = stream::read_head(&status.path, limit) else {
+            return;
+        };
+        // The probe never reads past `PROBE_BYTES`. If the index is still not
+        // found there, it sits behind the media data or is unusually large;
+        // either way the file cannot start until it is complete.
+        let streamable = match stream::streamable_head(&head) {
+            Some(value) => Some(value),
+            None if status.prefix >= PROBE_BYTES => Some(false),
+            None => None,
+        };
+        self.stream_probe = Some(StreamProbe {
+            sha256: item.sha256.clone(),
+            prefix: status.prefix,
+            streamable,
+        });
+    }
+
+    /// Re-encodes the current photo when the quarter turn changed.
+    fn refresh_rotated(&mut self, net: &NetState) {
+        if self.turns == 0 {
+            self.rotated = None;
+            return;
+        }
+        if self
+            .rotated
+            .as_ref()
+            .is_some_and(|(turns, _)| *turns == self.turns)
+        {
+            return;
+        }
+        let Some(item) = self.items.get(self.index) else {
+            return;
+        };
+        self.rotated = transform::photo_image(net, item).and_then(|image| {
+            transform::rotate_image(&image, self.turns).map(|image| (self.turns, image))
+        });
+    }
+}
+
+/// True once enough of the file exists to start the player without a long
+/// block inside `prepare()`.
+fn stream_prefix_ready(net: &NetState, item: &MediaItem) -> bool {
+    let Some(total) = item.size else {
+        return false;
+    };
+    net.stream_status(item.server_index, &item.sha256)
+        .is_some_and(|status| status.prefix >= total.min(STREAM_START_BYTES))
 }
 
 impl Drop for MediaViewer {
@@ -188,13 +497,16 @@ pub struct MediaVideo {
     muted: bool,
     last_tick: Option<Instant>,
     error: Option<String>,
+    /// The backend reads the loopback stream rather than a finished file.
+    streamed: bool,
     backend: video_backend::Backend,
 }
 
 impl MediaVideo {
-    fn new(item: &MediaItem, path: &Path) -> Self {
+    fn new(item: &MediaItem, source: video_backend::Source) -> Self {
         let (backend, backend_duration) =
-            video_backend::Backend::open(path, item.width, item.height);
+            video_backend::Backend::open(source, item.width, item.height);
+        let streamed = matches!(source, video_backend::Source::Url(_));
         let duration = if item.duration_ms > 0 {
             Duration::from_millis(item.duration_ms)
         } else {
@@ -208,6 +520,7 @@ impl MediaVideo {
             muted: false,
             last_tick: None,
             error: backend.error(),
+            streamed,
             backend,
         }
     }
@@ -336,4 +649,57 @@ impl MediaVideo {
 fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
     color.a = alpha;
     color
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn viewer() -> MediaViewer {
+        MediaViewer::new(Vec::new(), 0, Duration::from_millis(160))
+    }
+
+    #[test]
+    fn wheel_down_advances_to_the_next_item() {
+        let mut viewer = viewer();
+        assert_eq!(viewer.consume_scroll(-1.0), Some(1));
+        assert_eq!(viewer.consume_scroll(1.0), Some(-1));
+    }
+
+    #[test]
+    fn partial_notches_accumulate() {
+        let mut viewer = viewer();
+        assert_eq!(viewer.consume_scroll(-0.4), None);
+        assert_eq!(viewer.consume_scroll(-0.3), None);
+        assert_eq!(viewer.consume_scroll(-0.4), Some(1));
+        assert_eq!(viewer.consume_scroll(0.0), None);
+    }
+
+    #[test]
+    fn rotating_wraps_and_resets_the_pan() {
+        let mut viewer = viewer();
+        viewer.rotate_by(1);
+        assert_eq!(viewer.turns(), 1);
+        viewer.rotate_by(-2);
+        assert_eq!(viewer.turns(), 3);
+        viewer.rotate_by(1);
+        assert_eq!(viewer.turns(), 0);
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn zoom_is_bounded_and_fitted_pictures_cannot_move() {
+        let mut viewer = viewer();
+        // No picture has been painted yet, so the overhang is zero.
+        viewer.zoom_by(10.0);
+        assert_eq!(viewer.zoom(), transform::MAX_ZOOM);
+        viewer.set_media_rect(0.0, 0.0, 200.0, 100.0);
+        viewer.pan_by(1000.0, 1000.0);
+        let (x, y) = viewer.pan();
+        assert!((x - 300.0).abs() < 0.01, "x was {x}");
+        assert!((y - 150.0).abs() < 0.01, "y was {y}");
+        viewer.zoom_by(0.001);
+        assert_eq!(viewer.zoom(), transform::MIN_ZOOM);
+        assert_eq!(viewer.pan(), (0.0, 0.0));
+    }
 }

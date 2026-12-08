@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Progressive video playback feeds MediaPlayer from a loopback HTTP server
+    (see `src/client/net/stream.rs`). Android 9+ blocks cleartext HTTP by
+    default, so allow it only for the local stream and nothing else. Every
+    other destination keeps the platform default (cleartext refused).
+-->
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

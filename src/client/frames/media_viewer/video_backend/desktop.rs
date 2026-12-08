@@ -1,7 +1,8 @@
 //! Desktop video backend: decoded frames from `ffmpeg`, audio from `ffplay`.
 
+use std::ffi::OsStr;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,8 +11,27 @@ use std::time::Duration;
 
 use gpui::{Image, ImageFormat};
 
+use super::Source;
+
+/// `ffmpeg`/`ffplay` input: a cache file or the loopback stream of a file
+/// that is still downloading.
+#[derive(Clone, Debug)]
+enum Target {
+    File(PathBuf),
+    Url(String),
+}
+
+impl Target {
+    fn as_os_str(&self) -> &OsStr {
+        match self {
+            Target::File(path) => path.as_os_str(),
+            Target::Url(url) => OsStr::new(url),
+        }
+    }
+}
+
 pub struct Backend {
-    path: PathBuf,
+    target: Target,
     width: u32,
     height: u32,
     frame: Arc<Mutex<Option<Arc<Image>>>>,
@@ -25,11 +45,15 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn open(path: &Path, width: u16, height: u16) -> (Self, Option<Duration>) {
+    pub fn open(source: Source, width: u16, height: u16) -> (Self, Option<Duration>) {
         let (width, height) = target_size(width, height);
+        let target = match source {
+            Source::File(path) => Target::File(path.to_path_buf()),
+            Source::Url(url) => Target::Url(url.to_string()),
+        };
         (
             Self {
-                path: path.to_path_buf(),
+                target,
                 width,
                 height,
                 frame: Arc::new(Mutex::new(None)),
@@ -109,7 +133,7 @@ impl Backend {
             .arg("-ss")
             .arg(format!("{:.3}", position.as_secs_f64()))
             .arg("-i")
-            .arg(&self.path)
+            .arg(self.target.as_os_str())
             .arg("-an")
             .arg("-sn")
             .arg("-vf")
@@ -203,7 +227,7 @@ impl Backend {
             .arg("-volume")
             .arg(volume)
             .arg("-i")
-            .arg(&self.path)
+            .arg(self.target.as_os_str())
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());

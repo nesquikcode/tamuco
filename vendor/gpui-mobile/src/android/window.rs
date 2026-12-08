@@ -1559,6 +1559,10 @@ impl PlatformWindow for AndroidPlatformWindow {
             };
             let mut active_touches = HashMap::new();
             let mut fling_guard = crate::fling_guard::FlingGuard::new();
+            // GPUI's own recognizer only follows one contact, so a pair of
+            // fingers never becomes a pinch on its own. Watch the raw samples
+            // here and synthesize the missing gesture events.
+            let mut pinch_tracker = crate::pinch::PinchTracker::default();
             self.window.on_touch(move |touch| {
                 let phase = match touch.action {
                     0 => gpui::TouchPhase::Started,
@@ -1582,10 +1586,12 @@ impl PlatformWindow for AndroidPlatformWindow {
                     return;
                 };
                 let scale = window.scale_factor();
+                let x = touch.x / scale;
+                let y = touch.y / scale;
                 let event = gpui::TouchEvent {
                     id,
                     phase,
-                    position: gpui::point(gpui::px(touch.x / scale), gpui::px(touch.y / scale)),
+                    position: gpui::point(gpui::px(x), gpui::px(y)),
                     predicted_position: None,
                     force: None,
                 };
@@ -1593,6 +1599,29 @@ impl PlatformWindow for AndroidPlatformWindow {
                 fling_guard.relay(event, &mut next_touch_id, |event| {
                     cb(gpui::PlatformInput::Touch(event));
                 });
+                for update in pinch_tracker.touch(touch.id, touch.action, x, y) {
+                    let (position, delta, modifiers) = match update {
+                        crate::pinch::PinchUpdate::Zoom { x, y, delta } => (
+                            gpui::point(gpui::px(x), gpui::px(y)),
+                            delta,
+                            gpui::Modifiers::default(),
+                        ),
+                        crate::pinch::PinchUpdate::Rotate { x, y, turns } => (
+                            gpui::point(gpui::px(x), gpui::px(y)),
+                            turns,
+                            gpui::Modifiers {
+                                shift: true,
+                                ..Default::default()
+                            },
+                        ),
+                    };
+                    let _ = cb(gpui::PlatformInput::Pinch(gpui::PinchEvent {
+                        position,
+                        delta,
+                        modifiers,
+                        phase: gpui::TouchPhase::Moved,
+                    }));
+                }
                 if matches!(phase, gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled) {
                     active_touches.remove(&touch.id);
                 }

@@ -1191,6 +1191,41 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   decoder and the `ffplay` audio child. Closing the viewer mid-playback no
   longer leaves sound running.
 
+**P3.7 — zoom, rotation, panning and progressive video (product change, landed).**
+- Photos in the viewer support pinch zoom (`on_pinch`, factor `1 + delta`,
+  clamped to 1-4x), a drag that pans the zoomed picture, and 90° rotation in
+  either direction. Panning is clamped to the picture overhang
+  (`(size * zoom - size) / 2` per axis), so no backdrop can appear beside a
+  zoomed photo. Desktop adds ctrl+wheel zoom, plain-wheel paging between
+  items, and two hand-drawn rotate buttons (also shown on mobile). Wheel steps
+  accumulate toward one notch; trackpad pixels are divided by 60.
+- Rotation is applied to the pixels, not the layout: this gpui snapshot has no
+  raster transform, so `transform::rotate_image` decodes the 512 px thumbnail,
+  rotates it and re-encodes JPEG, cached by quarter turn and invalidated on an
+  item change. A rotated photo swaps its fitted width/height.
+- Android's portable recognizer follows one contact and never produced pinch
+  events. The vendored `gpui-mobile` now tracks the raw pair of contacts
+  (`src/pinch.rs`) and synthesizes `PinchEvent`s; a twist is encoded as a
+  pinch with `Modifiers::shift` and whole quarter turns in `delta`, decoded in
+  `transform::pinch_action`. See `vendor/gpui-mobile/TAMUCO_PATCHES.md`.
+- A video that is still downloading now plays progressively through a
+  loopback HTTP server (`client/net/stream.rs`). It serves the staging `.part`
+  file with `Range`/`206` responses, blocks each read until the contiguous
+  chunk prefix covers the requested offset, and switches to the final cache
+  file after the rename. The container is probed from the head: EBML/WebM and
+  faststart/fragmented MP4 stream; `mdat`-first MP4 and unknown containers show
+  "Видео не поддерживает потоковое воспроизведение" and wait for the complete
+  file. The player starts only after `min(total, 256 KiB)` arrived. When the
+  download completes the player is swapped to the file in place, keeping its
+  clock, mute and play state.
+- Android declares a network security config that permits cleartext only for
+  `127.0.0.1`/`localhost`, because MediaPlayer refuses plain HTTP otherwise.
+- Bubble typography follow-up: the default text line box is 1.618 em, which
+  left almost a whole line between wrapped lines and between the text, the
+  nick and the timestamp. Message text now uses a 1.2 em line box, and the
+  nick/timestamp use their own font size as the line height with 1 px padding,
+  so each vertical gap stays at or below a fifth of a line.
+
 **P4 — list virtualization and history cap (large).**
 - Windowed chat list and message list. **Done:** both use `ListState`, keep
   tail-following for new messages, and splice prepended history pages without
@@ -1231,6 +1266,8 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
 | `src/client/animation.rs` | render-driven tween clock |
 | `src/client/net.rs` | per-frame locks, `Arc` snapshots, history growth |
 | `src/client/avatar.rs`, `path_cache.rs` | avatar/file TTL caching |
+| `src/client/net/stream.rs` | loopback Range server for progressive video |
+| `src/client/frames/media_viewer/transform.rs` | zoom/pan/rotation math and rotated thumbnails |
 | `src/client/app.rs`, `mobile.rs` | Android startup, window options |
 | `android/app/src/main/java/dev/gpui/mobile/GpuiActivity.java` | install intent, video frame/duration JNI helpers |
 | `android/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java` | IME inset measurement, input proxy |

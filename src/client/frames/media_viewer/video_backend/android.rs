@@ -1,12 +1,13 @@
 //! Android video backend: playback through the `MediaPlayer` platform view.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::Image;
 use gpui_mobile::packages::video_player::VideoPlayer;
 use gpui_mobile::platform_view::PlatformViewHandle;
+
+use super::Source;
 
 pub struct Backend {
     player: Option<VideoPlayer>,
@@ -20,7 +21,7 @@ pub struct Backend {
 }
 
 impl Backend {
-    pub fn open(path: &Path, _width: u16, _height: u16) -> (Self, Option<Duration>) {
+    pub fn open(source: Source, _width: u16, _height: u16) -> (Self, Option<Duration>) {
         let mut backend = Self {
             player: None,
             surface: None,
@@ -29,15 +30,23 @@ impl Backend {
         };
         let mut duration = None;
         match VideoPlayer::new() {
-            Ok(player) => match player.set_file_path(&path.to_string_lossy()) {
-                Ok(info) => {
-                    if info.duration_ms > 0 {
-                        duration = Some(Duration::from_millis(info.duration_ms));
+            Ok(player) => {
+                let opened = match source {
+                    Source::File(path) => player.set_file_path(&path.to_string_lossy()),
+                    // A loopback URL while the file downloads; MediaPlayer
+                    // blocks on the socket until the requested bytes exist.
+                    Source::Url(url) => player.set_url(url),
+                };
+                match opened {
+                    Ok(info) => {
+                        if info.duration_ms > 0 {
+                            duration = Some(Duration::from_millis(info.duration_ms));
+                        }
+                        backend.player = Some(player);
                     }
-                    backend.player = Some(player);
+                    Err(err) => backend.error = Some(err),
                 }
-                Err(err) => backend.error = Some(err),
-            },
+            }
             Err(err) => backend.error = Some(err),
         }
         (backend, duration)
@@ -112,9 +121,9 @@ impl Backend {
             return;
         };
         let (x, y, width, height) = bounds;
-        // The viewer starts with an off-screen sentinel rectangle that is
-        // replaced during the first paint. Creating the platform view there
-        // would place it off-screen for a frame, so wait for real bounds.
+        // The viewer knows the rectangle only after its first paint, so the
+        // bounds are empty until then. Creating the platform view would place
+        // it in the corner for a frame, so wait for real bounds.
         let visible = width > 1.0 && height > 1.0;
         let moved = self.applied.is_none_or(|(ax, ay, aw, ah)| {
             (ax - x).abs() > 0.5

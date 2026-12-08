@@ -67,6 +67,40 @@ pub(super) fn close_button(
         .into_any_element()
 }
 
+/// Quarter-turn buttons for a photo, in the bottom corner opposite the video
+/// timeline. Their icons are hand-drawn arcs with an arrow head.
+pub(super) fn rotate_controls(
+    theme: &Theme,
+    margin: f32,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
+    let counter_clockwise =
+        icon_button(theme, "media-rotate-ccw", true, |bounds, color, window| {
+            paint_rotate(bounds, false, color, window);
+        })
+        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            view.media_rotate(-1, cx);
+        }));
+    let clockwise = icon_button(theme, "media-rotate-cw", true, |bounds, color, window| {
+        paint_rotate(bounds, true, color, window);
+    })
+    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+        cx.stop_propagation();
+        view.media_rotate(1, cx);
+    }));
+    div()
+        .id("media-rotate-controls")
+        .absolute()
+        .bottom(px(margin))
+        .right(px(margin))
+        .flex()
+        .gap(px(theme.metrics.small_spacing))
+        .child(counter_clockwise)
+        .child(clockwise)
+        .into_any_element()
+}
+
 pub(super) fn video_controls(
     theme: &Theme,
     viewer: &MediaViewer,
@@ -420,6 +454,56 @@ fn paint_speaker(bounds: Bounds<Pixels>, muted: bool, color: Rgba, window: &mut 
         if let Ok(path) = wave.build() {
             window.paint_path(path, color);
         }
+    }
+}
+
+/// Circular arrow: three quarters of a circle plus an arrow head at the open
+/// end, pointing the way the picture will turn.
+fn paint_rotate(bounds: Bounds<Pixels>, clockwise: bool, color: Rgba, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let center_x = left + width * 0.5;
+    let center_y = top + height * 0.5;
+    let radius = width * 0.30;
+    let thickness = px((width * 0.10).max(1.4));
+    let at = |degrees: f32| {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        point(px(center_x + radius * cos), px(center_y + radius * sin))
+    };
+
+    let (start, end) = if clockwise {
+        (135.0, 45.0)
+    } else {
+        (45.0, 135.0)
+    };
+    let mut arc = PathBuilder::stroke(thickness);
+    arc.move_to(at(start));
+    arc.arc_to(
+        point(px(radius), px(radius)),
+        px(0.0),
+        true,
+        clockwise,
+        at(end),
+    );
+    if let Ok(path) = arc.build() {
+        window.paint_path(path, color);
+    }
+
+    // Tangent of the arc at its open end, pointing in the rotation direction.
+    let (sin, cos) = end.to_radians().sin_cos();
+    let (dir_x, dir_y) = if clockwise { (-sin, cos) } else { (sin, -cos) };
+    let tip = (center_x + radius * cos, center_y + radius * sin);
+    let length = width * 0.16;
+    let back = (tip.0 - dir_x * length, tip.1 - dir_y * length);
+    let half = width * 0.09;
+    let mut head = PathBuilder::stroke(thickness);
+    head.move_to(point(px(back.0 - dir_y * half), px(back.1 + dir_x * half)));
+    head.line_to(point(px(tip.0), px(tip.1)));
+    head.line_to(point(px(back.0 + dir_y * half), px(back.1 - dir_x * half)));
+    if let Ok(path) = head.build() {
+        window.paint_path(path, color);
     }
 }
 

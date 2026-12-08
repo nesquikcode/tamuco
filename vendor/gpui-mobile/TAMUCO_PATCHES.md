@@ -15,9 +15,9 @@ patch applies to the same git source on desktop and Android.
 The upstream `example/` app (demos, sample Android/iOS projects) and build
 artifacts are not vendored: nothing in the library references them.
 
-Upstream is unchanged except for the frame pacing and Back/IME work below.
-Everything else still tracks the git branch, so re-applying these edits when
-the crate is updated is a small, well-contained diff.
+Upstream is unchanged except for the frame pacing, Back/IME and two-finger
+gesture work below. Everything else still tracks the git branch, so re-applying
+these edits when the crate is updated is a small, well-contained diff.
 
 ## Why: animations ran at 28 fps on a 60 Hz phone
 
@@ -149,14 +149,49 @@ IME already hidden, Back keeps its old Escape/fall-through behaviour.
   a predictive-back round-trip. It also preserves the legacy `onBackPressed`
   used by the picker/permission helper activities.
 
+## Why: two-finger pinch and twist never reached GPUI
+
+`gpui-pre`'s portable touch recognizer follows a single contact and states
+"Pinch recognition is not implemented yet", so `PinchEvent` listeners in the
+viewer never fired on Android. Android does deliver every pointer sample to
+`AndroidWindow::on_input`, though, so the vendor layer now synthesizes the
+missing gesture from the raw pair of contacts.
+
+## Changes: pinch and twist
+
+### `src/pinch.rs` (new)
+
+- `PinchTracker` follows up to two contacts. Distance changes become
+  `PinchUpdate::Zoom` steps; accumulated angular change becomes
+  `PinchUpdate::Rotate` steps of ±90°. Dead zones keep a pure twist from
+  zooming and hand jitter from rotating.
+- `PinchEvent` has no rotation field, so a rotation step is encoded as a pinch
+  with `Modifiers::shift` set and `delta` holding whole quarter turns (+1
+  clockwise, −1 counter-clockwise). The client decodes this in
+  `media_viewer::transform::pinch_action`; both sides must change together.
+- Tests cover spreading, a wobble that must not zoom, a quarter turn in each
+  direction, a third finger cancelling the pair, and lifting one finger.
+
+### `src/android/window.rs`
+
+- The touch callback owns a `PinchTracker` and feeds it the same scaled
+  coordinates it sends as `TouchEvent`s. Each completed step is dispatched as
+  `PlatformInput::Pinch` with the pinch centre as its position. Ordinary
+  `TouchEvent` delivery is unchanged, so taps, long presses, drags and the
+  fling guard behave exactly as before.
+
 ## What is not verifiable here
 
 No device, emulator, adb or GUI is used. The pacing numbers above come from
 the existing on-device telemetry; the patch's effect (28 fps -> 60 fps and the
 `acquire` wait disappearing) still has to be measured on the realme 8i. Unit
-tests cover the pacer state machine and the Back/IME decision function; the
-IME visibility signal itself (`WindowInsets.Type.ime()`, and the API 26-29
-visible-frame fallback) only proves itself on a device. Watch
+tests cover the pacer state machine, the Back/IME decision function and the
+pinch tracker (`rustc --test src/pinch.rs` keeps those six tests runnable
+without an Android toolchain); the IME visibility signal itself
+(`WindowInsets.Type.ime()`, and the API 26-29 visible-frame fallback), the
+synthesized pinch on a real pair of fingers (including that a pure twist does
+not also zoom) and the hit-testing of the synthesized event against the photo
+rectangle only prove themselves on a device. Watch
 `adb logcat -s gpui-android` and check for `back ime_visible=true -> hide ime`
 on the first Back press with the keyboard open and
 `back ime_visible=false -> forward` on the next one.

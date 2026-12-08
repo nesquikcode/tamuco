@@ -3,7 +3,11 @@
 
 use super::*;
 
-use gpui::{ClickEvent, Context, ObjectFit, Rgba, StyledImage, div, img, prelude::*, px};
+use gpui::{
+    ClickEvent, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
+    PinchEvent, Rgba, ScrollEvent, StyledImage, TouchDragEvent, WeakEntity, Window, canvas, div,
+    img, prelude::*, px,
+};
 
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
@@ -14,7 +18,7 @@ use crate::client::thumbnail;
 #[cfg(target_os = "android")]
 use gpui_mobile::components::platform_view_element::platform_view_element;
 
-use super::controls::{close_button, counter_chip, video_controls};
+use super::controls::{close_button, counter_chip, rotate_controls, video_controls};
 
 /// Paints the fullscreen viewer over the whole application root.
 pub fn render(
@@ -43,22 +47,28 @@ pub fn render(
     let available_width = (width - margin * 2.0).max(80.0);
     let available_height = (height - top_reserved - bottom_reserved).max(80.0);
 
+    // A quarter turn swaps the picture's own width and height, so the fitted
+    // rectangle has to swap with it or a rotated photo would be letterboxed
+    // the wrong way.
+    let turns = viewer.turns();
     let aspect_width = f32::from(item.width.max(1));
     let aspect_height = f32::from(item.height.max(1));
+    let (aspect_width, aspect_height) = if turns % 2 == 0 {
+        (aspect_width, aspect_height)
+    } else {
+        (aspect_height, aspect_width)
+    };
     let scale = (available_width / aspect_width).min(available_height / aspect_height);
     let media_width = (aspect_width * scale).max(1.0);
     let media_height = (aspect_height * scale).max(1.0);
     let media_left = (width - media_width) * 0.5;
     let media_top = top_reserved + (available_height - media_height) * 0.5;
 
-    #[cfg(target_os = "android")]
-    viewer
-        .video_bounds
-        .set((media_left, media_top, media_width, media_height));
+    viewer.set_media_rect(media_left, media_top, media_width, media_height);
 
     let cached = net.cached_file(&item.sha256);
     let video = viewer.video();
-    let video_ready = item.video && cached.is_some() && video.is_some();
+    let video_ready = item.video && video.is_some();
     let video_error = video.and_then(|video| video.error());
     let controls_enabled = video_ready && video_error.is_none();
 
@@ -75,7 +85,9 @@ pub fn render(
     let surface_owned = false;
 
     // Only the thumbnail cache or the embedded preview: never the original.
-    // Videos decode their first frame, photos are decoded as stills.
+    // Videos decode their first frame, photos are decoded as stills. A rotated
+    // photo comes from the turn cache so the quarter turn is not re-applied on
+    // every frame.
     let image = if surface_owned {
         None
     } else if item.video {
@@ -88,11 +100,22 @@ pub fn render(
             })
             .or_else(|| item.preview.clone())
     } else {
-        cached
-            .as_deref()
-            .and_then(|path| thumbnail::chat_image(&item.sha256, path))
-            .or_else(|| item.preview.clone())
+        viewer.rotated_image().or_else(|| {
+            cached
+                .as_deref()
+                .and_then(|path| thumbnail::chat_image(&item.sha256, path))
+                .or_else(|| item.preview.clone())
+        })
     };
+
+    // Zoom is photo-only: video keeps its fitted rectangle so the timeline and
+    // the native surface stay where the player expects them.
+    let zoom = if item.video { 1.0 } else { viewer.zoom() };
+    let pan = if item.video { (0.0, 0.0) } else { viewer.pan() };
+    let draw_width = media_width * zoom;
+    let draw_height = media_height * zoom;
+    let draw_left = pan.0 - (draw_width - media_width) * 0.5;
+    let draw_top = pan.1 - (draw_height - media_height) * 0.5;
 
     let mut media = div()
         .id("media-viewer-media")
@@ -107,10 +130,21 @@ pub fn render(
         .rounded(px(theme.metrics.corner_radius))
         .overflow_hidden()
         .bg(gpui::black())
-        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()));
+        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+        .on_pinch(cx.listener(|view, event: &PinchEvent, _, cx| {
+            view.media_pinch(event, cx);
+        }));
 
     if let Some(image) = image {
-        media = media.child(img(image).object_fit(ObjectFit::Contain).size_full());
+        media = media.child(
+            div()
+                .absolute()
+                .left(px(draw_left))
+                .top(px(draw_top))
+                .w(px(draw_width))
+                .h(px(draw_height))
+                .child(img(image).object_fit(ObjectFit::Contain).size_full()),
+        );
     } else if !surface_owned {
         media = media
             .text_size(px(theme.metrics.title_font_size))
@@ -118,25 +152,65 @@ pub fn render(
             .child(thumbnail::extension_label(&item.name));
     }
 
+    if !item.video {
+        // Dragging a zoomed picture. The listeners live on the window so the
+        // pan keeps following the pointer after it leaves the media rect.
+        let pan_view = cx.weak_entity();
+        let pan_rect = (media_left, media_top, media_width, media_height);
+        media = media
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|view, event: &MouseDownEvent, _, cx| {
+                    let started = view
+                        .media_viewer_mut()
+                        .is_some_and(|viewer| viewer.begin_pan(event.position));
+                    if started {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        register_pan_gestures(window, &pan_view, pan_rect);
+                    },
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            );
+    }
+
     #[cfg(target_os = "android")]
     if let Some(handle) = native_surface {
         media = media.child(platform_view_element(handle).size_full());
     }
 
-    // The overlay disappears as soon as the file is cached and the backend has
-    // a video for it (on Android the native surface is created by then too).
-    let download_label = if item.video && !video_ready {
-        let progress = net
-            .download_progress(item.server_index, &item.sha256)
-            .unwrap_or(0.0)
-            .clamp(0.0, 1.0);
-        Some(if progress > 0.0 {
-            format!("Загрузка видео… {}%", (progress * 100.0).round() as u32)
+    // Progress while the file downloads. A container whose index sits at the
+    // end cannot play progressively; say so instead of spinning forever.
+    let download_label = if item.video {
+        if let Some(error) = video_error.clone() {
+            Some(format!("Видео недоступно: {error}"))
+        } else if !video_ready {
+            let progress = net
+                .download_progress(item.server_index, &item.sha256)
+                .unwrap_or(0.0)
+                .clamp(0.0, 1.0);
+            let percent = (progress * 100.0).round() as u32;
+            if viewer.streamable() == Some(false) {
+                Some(format!(
+                    "Видео не поддерживает потоковое воспроизведение · {percent}%"
+                ))
+            } else if progress > 0.0 {
+                Some(format!("Загрузка видео… {percent}%"))
+            } else {
+                Some("Загрузка видео…".to_string())
+            }
         } else {
-            "Загрузка видео…".to_string()
-        })
-    } else if let Some(error) = video_error.clone() {
-        Some(format!("Видео недоступно: {error}"))
+            None
+        }
     } else {
         None
     };
@@ -210,6 +284,9 @@ pub fn render(
         .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
             view.close_media_viewer(window, cx);
         }))
+        .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
+            view.media_scroll(event, cx);
+        }))
         .child(media);
 
     backdrop = backdrop.child(counter_chip(theme, viewer.index() + 1, viewer.len()));
@@ -228,7 +305,88 @@ pub fn render(
             controls_width,
             cx,
         ));
+    } else {
+        backdrop = backdrop.child(rotate_controls(theme, margin, cx));
     }
 
     backdrop.into_any_element()
+}
+
+/// Registers the window listeners that keep a zoomed photo under the pointer.
+/// A plain `on_mouse_move` on the element stops firing once the pointer leaves
+/// it, and touch drags are only delivered through these listeners at all.
+fn register_pan_gestures(
+    window: &mut Window,
+    view: &WeakEntity<MainView>,
+    rect: (f32, f32, f32, f32),
+) {
+    let view_mouse = view.clone();
+    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        if phase != gpui::DispatchPhase::Bubble || event.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let _ = view_mouse.update(cx, |view, cx| {
+            let Some(viewer) = view.media_viewer_mut() else {
+                return;
+            };
+            if viewer.is_panning() {
+                viewer.pan_to(event.position);
+                cx.notify();
+            }
+        });
+    });
+
+    let view_mouse_up = view.clone();
+    window.on_mouse_event(move |_: &MouseUpEvent, _, _, cx| {
+        let _ = view_mouse_up.update(cx, |view, _| {
+            if let Some(viewer) = view.media_viewer_mut() {
+                viewer.end_pan();
+            }
+        });
+    });
+
+    let view_touch = view.clone();
+    window.on_mouse_event(move |event: &TouchDragEvent, phase, window, cx| {
+        if phase != gpui::DispatchPhase::Bubble {
+            return;
+        }
+        match event.phase {
+            gpui::TouchPhase::Started => {
+                let (left, top, width, height) = rect;
+                let x = f32::from(event.start_position.x);
+                let y = f32::from(event.start_position.y);
+                if x < left || x > left + width || y < top || y > top + height {
+                    return;
+                }
+                let started = view_touch
+                    .update(cx, |view, _| {
+                        view.media_viewer_mut()
+                            .is_some_and(|viewer| viewer.begin_pan(event.start_position))
+                    })
+                    .unwrap_or(false);
+                if started {
+                    // Claim the drag so it does not turn into a pane scroll.
+                    window.prevent_default();
+                }
+            }
+            gpui::TouchPhase::Moved => {
+                let _ = view_touch.update(cx, |view, cx| {
+                    let Some(viewer) = view.media_viewer_mut() else {
+                        return;
+                    };
+                    if viewer.is_panning() {
+                        viewer.pan_to(event.position);
+                        cx.notify();
+                    }
+                });
+            }
+            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {
+                let _ = view_touch.update(cx, |view, _| {
+                    if let Some(viewer) = view.media_viewer_mut() {
+                        viewer.end_pan();
+                    }
+                });
+            }
+        }
+    });
 }

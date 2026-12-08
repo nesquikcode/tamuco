@@ -1,5 +1,5 @@
 //! Fullscreen media viewer and inline audio player actions.
-use gpui::{Context, KeyDownEvent, Window};
+use gpui::{Context, KeyDownEvent, PinchEvent, ScrollEvent, Window};
 use std::time::{Duration, Instant};
 
 use crate::client::audio::AudioPlayer;
@@ -147,6 +147,82 @@ impl MainView {
             && !net.is_downloading(item.server_index, &item.sha256)
         {
             net.queue_download_sized(item.server_index, &item.sha256, item.size);
+        }
+        // A video that is still downloading is served over a loopback socket
+        // so the player can start on the bytes that already exist.
+        if let Some(viewer) = self.media_viewer.as_mut() {
+            viewer.ensure_stream(&net);
+        }
+    }
+
+    /// Mutable access to the viewer for the paint pass and its gestures.
+    pub(crate) fn media_viewer_mut(&mut self) -> Option<&mut media_viewer::MediaViewer> {
+        self.media_viewer.as_mut()
+    }
+
+    /// Rotates the current photo by whole clockwise quarter turns.
+    pub fn media_rotate(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let rotated = self.media_viewer.as_mut().is_some_and(|viewer| {
+            if viewer.current().is_some_and(|item| item.video) {
+                return false;
+            }
+            viewer.rotate_by(delta);
+            true
+        });
+        if rotated {
+            cx.notify();
+        }
+    }
+
+    /// Wheel over the viewer: ctrl zooms a photo, a plain wheel steps pages.
+    pub fn media_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let steps = media_viewer::scroll_steps(&event.delta);
+        if event.modifiers.control || event.modifiers.platform {
+            let zoomed = self.media_viewer.as_mut().is_some_and(|viewer| {
+                if viewer.current().is_some_and(|item| item.video) {
+                    return false;
+                }
+                viewer.zoom_by((steps * 0.15).exp());
+                true
+            });
+            if zoomed {
+                cx.stop_propagation();
+                cx.notify();
+            }
+            return;
+        }
+        let page = self
+            .media_viewer
+            .as_mut()
+            .and_then(|viewer| viewer.consume_scroll(steps));
+        if let Some(page) = page {
+            cx.stop_propagation();
+            self.step_media(page, cx);
+        }
+    }
+
+    /// Two-finger gesture over a photo: pinching zooms, twisting rotates.
+    pub fn media_pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
+        let action = media_viewer::pinch_action(event);
+        let changed = self.media_viewer.as_mut().is_some_and(|viewer| {
+            if viewer.current().is_some_and(|item| item.video) {
+                return false;
+            }
+            match action {
+                media_viewer::PinchAction::Zoom(delta) if delta != 0.0 => {
+                    viewer.zoom_by((1.0 + delta).clamp(0.1, 4.0));
+                    true
+                }
+                media_viewer::PinchAction::Rotate(turns) => {
+                    viewer.rotate_by(turns);
+                    true
+                }
+                _ => false,
+            }
+        });
+        if changed {
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 

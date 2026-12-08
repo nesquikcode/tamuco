@@ -33,7 +33,10 @@ mod chats;
 mod files;
 mod servers;
 mod state;
+pub(crate) mod stream;
 mod transport;
+
+pub use stream::StreamSession;
 #[cfg(test)]
 mod tests;
 
