@@ -611,14 +611,18 @@ fn message_row(
     // The avatar column is reserved on every row of a run, so bubbles stay
     // aligned whether or not the avatar is painted on this particular row.
     let bubble_max_width = (max_message_width - avatar_size - avatar_gap).max(96.0);
+    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
+    // Nick, text and timestamp read as one block, but the rows need a visible
+    // gap: the line boxes alone left only their own leading (one or two
+    // pixels), which looked tighter than the text's inset from the bubble
+    // edge. Most of the horizontal inset, with the line leading on top of it,
+    // lands on the same optical distance.
+    let block_gap = (text_padding * 0.75).max(4.0);
 
     let mut bubble = div()
         .flex()
         .flex_col()
-        // Nick, text and timestamp must read as one block. Any flex gap here
-        // stacks on top of the per-line padding and reintroduces the blank
-        // line the previous spacing pass removed.
-        .gap(px(0.0))
+        .gap(px(block_gap))
         .max_w(px(bubble_max_width))
         .rounded(px(theme.metrics.corner_radius))
         .bg(if own {
@@ -634,7 +638,6 @@ fn message_row(
     // tile is sized independently by its own aspect ratio.
     let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
     let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
-    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
     let text = message.content.text.trim();
     let text_width = if text.is_empty() {
         0.0

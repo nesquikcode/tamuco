@@ -109,6 +109,24 @@ fn key_falls_through_to_activity(key_code: i32, is_down: bool, consumed_by_gpui:
     }
 }
 
+/// Whether a key belongs to the system rather than to the app.
+///
+/// The volume rocker is owned by the platform mixer: the policy adjusts the
+/// stream and shows the system volume panel, and only then offers the press to
+/// the focused window. `NativeActivity` takes the window's input queue, so the
+/// Activity's `dispatchKeyEvent` never runs; the only way to give the key back
+/// to the system is to report it as unhandled from the native queue. Reporting
+/// it handled (which is what the generic key path below would do) leaves the
+/// rocker dead: GPUI has no binding for it and the mixer never sees it.
+fn key_belongs_to_system(key_code: i32) -> bool {
+    matches!(
+        key_code,
+        super::keyboard::AKEYCODE_VOLUME_UP
+            | super::keyboard::AKEYCODE_VOLUME_DOWN
+            | super::keyboard::AKEYCODE_VOLUME_MUTE
+    )
+}
+
 /// Whether the soft keyboard (IME) is on screen, as last reported by the
 /// Activity's layout pass.
 ///
@@ -625,6 +643,14 @@ fn process_input_events(app: &AndroidApp) {
                             let key_code: u32 = key_event.key_code().into();
                             let meta_state: u32 = key_event.meta_state().0;
                             let is_down = action == 0;
+
+                            // Volume keys go back to the system mixer. This
+                            // must happen before GPUI sees the event: nothing
+                            // in the app binds them, and `Handled` would keep
+                            // the platform from changing the volume at all.
+                            if key_belongs_to_system(key_code as i32) {
+                                return android_activity::InputStatus::Unhandled;
+                            }
 
                             // Back with the IME showing belongs to the IME: hide
                             // it and stop, exactly like the IME dismiss button in
@@ -1759,6 +1785,20 @@ mod tests {
         // Any other key never hides the IME.
         assert!(!back_press_hides_ime(66, true, true, &flag));
         assert!(!back_press_hides_ime(66, false, true, &flag));
+    }
+
+    #[test]
+    fn volume_keys_are_handed_back_to_the_system() {
+        let keyboard = super::super::keyboard;
+        assert!(key_belongs_to_system(keyboard::AKEYCODE_VOLUME_UP));
+        assert!(key_belongs_to_system(keyboard::AKEYCODE_VOLUME_DOWN));
+        assert!(key_belongs_to_system(keyboard::AKEYCODE_VOLUME_MUTE));
+
+        // Everything else still goes to GPUI, including other hardware keys
+        // that have their own activity-level handling.
+        assert!(!key_belongs_to_system(keyboard::AKEYCODE_BACK));
+        assert!(!key_belongs_to_system(keyboard::AKEYCODE_ENTER));
+        assert!(!key_belongs_to_system(keyboard::AKEYCODE_MENU));
     }
 
     #[test]

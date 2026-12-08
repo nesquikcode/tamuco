@@ -8,10 +8,8 @@ import android.graphics.Bitmap;
 import android.media.AudioManager;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
-import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
-import android.view.KeyEvent;
 
 import androidx.core.content.FileProvider;
 import androidx.core.splashscreen.SplashScreen;
@@ -74,7 +72,10 @@ public class GpuiActivity extends GpuiInputActivity {
         splash.setKeepOnScreenCondition(() -> !isNativeReady());
 
         // Route volume keys to the MUSIC stream so they control media volume
-        // rather than the ringer/notification volume.
+        // rather than the ringer/notification volume. The keys themselves are
+        // handed back to the platform by the native input loop (see
+        // `vendor/gpui-mobile/src/android/jni.rs`); this Activity never sees
+        // them because NativeActivity owns the window input queue.
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
 
         super.onCreate(savedInstanceState);
@@ -93,82 +94,6 @@ public class GpuiActivity extends GpuiInputActivity {
             return nativeIsInitialized();
         } catch (UnsatisfiedLinkError e) {
             return false;
-        }
-    }
-
-    /**
-     * Intercept key events to handle volume and media buttons.
-     *
-     * NativeActivity normally forwards ALL key events to the native side,
-     * which means volume keys would be consumed by the Rust event loop
-     * without actually adjusting the system volume. We intercept them here
-     * and let the system handle them instead.
-     */
-    @Override
-    public boolean dispatchKeyEvent(KeyEvent event) {
-        int keyCode = event.getKeyCode();
-        switch (keyCode) {
-            case KeyEvent.KEYCODE_VOLUME_UP:
-            case KeyEvent.KEYCODE_VOLUME_DOWN:
-            case KeyEvent.KEYCODE_VOLUME_MUTE:
-                // NativeActivity sends every key straight to the Rust input
-                // queue, so the hardware volume rocker never reached the
-                // system mixer. Adjust the music stream here and swallow the
-                // event on both down and up: the native side must not see it.
-                handleVolumeKey(event);
-                return true;
-
-            case KeyEvent.KEYCODE_MEDIA_PLAY:
-            case KeyEvent.KEYCODE_MEDIA_PAUSE:
-            case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
-            case KeyEvent.KEYCODE_MEDIA_NEXT:
-            case KeyEvent.KEYCODE_MEDIA_PREVIOUS:
-            case KeyEvent.KEYCODE_MEDIA_STOP:
-            case KeyEvent.KEYCODE_HEADSETHOOK:
-                // Route media buttons through the MediaSession.
-                // MediaButtonReceiver will dispatch to our session callback.
-                return super.dispatchKeyEvent(event);
-
-            default:
-                return super.dispatchKeyEvent(event);
-        }
-    }
-
-    /**
-     * Applies one hardware volume step to the music stream. Called for every
-     * key-down, including auto-repeat, so holding the rocker ramps the volume
-     * the way the system UI does.
-     */
-    private void handleVolumeKey(KeyEvent event) {
-        if (event.getAction() != KeyEvent.ACTION_DOWN) {
-            return;
-        }
-        AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
-        if (audio == null) {
-            return;
-        }
-
-        int direction;
-        switch (event.getKeyCode()) {
-            case KeyEvent.KEYCODE_VOLUME_UP:
-                direction = AudioManager.ADJUST_RAISE;
-                break;
-            case KeyEvent.KEYCODE_VOLUME_DOWN:
-                direction = AudioManager.ADJUST_LOWER;
-                break;
-            default:
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
-                    return;
-                }
-                direction = AudioManager.ADJUST_TOGGLE_MUTE;
-                break;
-        }
-
-        try {
-            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction,
-                    AudioManager.FLAG_SHOW_UI);
-        } catch (SecurityException | IllegalArgumentException e) {
-            Log.w("GpuiActivity", "volume adjustment rejected", e);
         }
     }
 

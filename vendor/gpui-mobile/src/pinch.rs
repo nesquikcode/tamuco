@@ -114,12 +114,14 @@ impl PinchTracker {
         let mut updates = Vec::new();
 
         let mut zoom = 0.0;
-        if let Some(last) = self.last_distance
-            && last > f32::EPSILON
-        {
-            let delta = distance / last - 1.0;
-            if delta.abs() >= ZOOM_DEAD_ZONE {
-                zoom = delta;
+        if let Some(last) = self.last_distance {
+            // A zero baseline would turn the first distance into an infinite
+            // ratio; a real pair is never coincident, but the guard is cheap.
+            if last > f32::EPSILON {
+                let delta = distance / last - 1.0;
+                if delta.abs() >= ZOOM_DEAD_ZONE {
+                    zoom = delta;
+                }
             }
         }
         // Always move the baseline forward: a slow pinch is a series of small

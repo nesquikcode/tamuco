@@ -15,9 +15,10 @@ patch applies to the same git source on desktop and Android.
 The upstream `example/` app (demos, sample Android/iOS projects) and build
 artifacts are not vendored: nothing in the library references them.
 
-Upstream is unchanged except for the frame pacing, Back/IME and two-finger
-gesture work below. Everything else still tracks the git branch, so re-applying
-these edits when the crate is updated is a small, well-contained diff.
+Upstream is unchanged except for the frame pacing, Back/IME, volume
+pass-through and two-finger gesture work below. Everything else still tracks
+the git branch, so re-applying these edits when the crate is updated is a
+small, well-contained diff.
 
 ## Why: animations ran at 28 fps on a 60 Hz phone
 
@@ -180,6 +181,32 @@ missing gesture from the raw pair of contacts.
   `TouchEvent` delivery is unchanged, so taps, long presses, drags and the
   fling guard behave exactly as before.
 
+## Why: the volume rocker did nothing
+
+`NativeActivity` takes the window input queue (`Window.takeInputQueue`), so
+`ViewRootImpl` and the Activity's `dispatchKeyEvent` never see key events:
+everything arrives in `process_input_events` and, unless reported as
+`InputStatus::Unhandled`, is consumed by the app. The generic key path
+reported `Handled` for every key it did not recognise, volume included, so
+the platform policy never got the chance to adjust the stream — the rocker
+was dead in both directions.
+
+## Changes: volume pass-through
+
+- `key_belongs_to_system` covers `KEYCODE_VOLUME_UP`, `KEYCODE_VOLUME_DOWN`
+  and `KEYCODE_VOLUME_MUTE`. The key-event branch checks it before GPUI
+  dispatch and returns `android_activity::InputStatus::Unhandled`, which
+  calls `AInputQueue_finishEvent(handled = false)`; the input dispatcher then
+  falls back to the policy, which adjusts the music stream and shows the
+  system volume panel. Repeats while the rocker is held take the same path.
+- `GpuiActivity.dispatchKeyEvent` and its manual `adjustStreamVolume` call
+  were removed: they were dead code on the NativeActivity path and would have
+  double-adjusted the volume on a host that did dispatch keys through Java.
+  `setVolumeControlStream(STREAM_MUSIC)` stays so a platform adjustment moves
+  the media stream rather than the ringer.
+- Test: `volume_keys_are_handed_back_to_the_system` pins the three volume
+  codes and checks that Back and ordinary keys still go to GPUI.
+
 ## What is not verifiable here
 
 No device, emulator, adb or GUI is used. The pacing numbers above come from
@@ -191,7 +218,10 @@ without an Android toolchain); the IME visibility signal itself
 (`WindowInsets.Type.ime()`, and the API 26-29 visible-frame fallback), the
 synthesized pinch on a real pair of fingers (including that a pure twist does
 not also zoom) and the hit-testing of the synthesized event against the photo
-rectangle only prove themselves on a device. Watch
-`adb logcat -s gpui-android` and check for `back ime_visible=true -> hide ime`
+rectangle only prove themselves on a device. The volume pass-through needs the
+same manual check: with the app in front, the rocker must move the media
+stream and show the system volume panel without the app swallowing the press.
+Watch `adb logcat -s gpui-android` and check for
+`back ime_visible=true -> hide ime`
 on the first Back press with the keyboard open and
 `back ime_visible=false -> forward` on the next one.
