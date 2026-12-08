@@ -74,14 +74,26 @@ drained, `probe_gpu` is one frame of GPU work; without the drain a deep queue
 makes a 2 ms frame look like 140 ms of shader time. `probe_gpu=-1.00` means the
 window did not get a probe sample.
 
+The probe stalls one frame (it drains the queue and waits for the submission),
+which is why the default is one sample per window. `GPUI_FRAME_PROBE=repeat`
+probes every 30 frames instead, and `repeat:N` every `N` frames, trading a few
+stalled frames for a distribution. Each summary prints the latest sample, so a
+run shows the spread of `probe_gpu` (and the `probe_scene` of the same frame)
+without a trace. A malformed or zero period falls back to 30 frames rather than
+probing every frame.
+
 `probe_scene` describes the same probed frame as `kind<count>/<M>M` pairs
 (`q` quads, `s` shadows grown by `3 × blur_radius`, `p` paths plus their vertex
 count, `m`/`u`/`c` monochrome/subpixel/polychrome sprites), where `M` is million
 device pixels and a 1080x2292 screen is 2.5M. Areas are what the GPU actually
 rasters: quad and sprite bounds are clipped to their `content_mask` first, so a
-scrolled-out row adds nothing. Behind the summary the renderer also logs the six
-largest quads of the probed frame as `probe quad <w>x<h>@<x>,<y> alpha=…`, which
-names the layers that make up the pixels instead of leaving a sum.
+scrolled-out row adds nothing. Quads are split into `qo` (plain opaque), `qb`
+(plain translucent) and `qc` (general shader), and `qc` is itself split into
+`qcr` (rounded solid), `qcb` (bordered) and `qcg` (gradient or pattern), so the
+deferred `fs_quad` specialization can be judged by the branch that actually
+covers pixels. Behind the summary the renderer also logs the six largest quads
+of the probed frame as `probe quad <w>x<h>@<x>,<y> alpha=…`, which names the
+layers that make up the pixels instead of leaving a sum.
 
 Measured on a realme 8i: an almost empty chat list reports `q9/5.0M` and costs
 `probe_gpu=13.9ms`; the theme editor reports `q100-204/20-25M` and costs
@@ -418,6 +430,40 @@ unit tests prove the partition and that the hole drops nothing that paints.
 
 Cost: two `subtract` calls per border-only quad (a few bounds ops), far below
 the pixels saved.
+
+## Probe: splitting `qc` and repeatable GPU samples
+
+### `src/wgpu_renderer.rs`
+
+- `QuadClass` gained `Rounded` and `Bordered` next to `Plain`, `Translucent` and
+  `Gradient`. `quad_class` decides in this order: non-solid background →
+  `Gradient`; any non-zero border width → `Bordered`; any non-zero corner radius
+  → `Rounded`; otherwise opaque → `Plain`, translucent → `Translucent`.
+  `is_complex()` is exactly the three branches the general shader serves, so
+  `prepare_quads` still routes the same quads to `QuadKind::General` and the
+  plain pipelines are unchanged.
+- `SceneSummary` keeps `plain_quads`, `translucent_quads` and `complex_quads`
+  plus `rounded_quads`, `bordered_quads`, `gradient_quads`. The three sub-areas
+  add up to `complex_quads.1`, so the printed `qc` is still a total and
+  `qcr`/`qcb`/`qcg` name its components. This is bookkeeping only; nothing in
+  the draw path changes.
+- `FrameStats::wants_probe` reads `GPUI_FRAME_PROBE` once (a `OnceLock`) through
+  `probe_period_from`: absent → one sample per window (unchanged), `repeat` →
+  every 30 frames, `repeat:N` → every `N` frames, with malformed/zero values
+  falling back to 30. `frames_since_probe` counts probes in repeat mode; the
+  sample fields are overwritten by each probe, so the 2 s summary shows the
+  latest one and the log carries the run's spread.
+- Tests: `quad_classes_name_the_fragment_branch` (each shape maps to its branch,
+  border wins over radius, and `is_complex()` matches the general-shader set) and
+  `probe_period_parses_repeat_modes` (defaults, `repeat`, `repeat:N`, malformed
+  and zero values). Crate tests are 50.
+
+Use: `GPUI_FRAME_PROBE=repeat` on a release build, read the `qc`/`qcr`/`qcb`/
+`qcg` areas and the `probe_gpu` samples, then run `GPUI_SKIP=quads` for the same
+screen. The difference between the two `probe_gpu` distributions is the quad
+pass' cost; the `qcr`/`qcb` split says which branch would shrink if `fs_quad`
+forwarded its shape as varyings or split into `RoundedSolid`/`BorderSolid`
+pipelines.
 
 ## Test-suite build fixes (not a behaviour change)
 

@@ -718,7 +718,9 @@ a 1 px border with four skinny rectangles would visibly harden those edges.
 translucent) and `qc` (complex, i.e. rounded, bordered, gradient or patterned),
 so a slow frame names the scrim (`qb`) or the borders (`qc`) instead of leaving
 them inside one number. The next measurement on the theme page should be read as
-`q…,qo…,qb…,qc…` plus the six `probe quad` lines and `probe_gpu`.
+`q…,qo…,qb…,qc…` plus the six `probe quad` lines and `probe_gpu`. `qc` is
+further split into `qcr`/`qcb`/`qcg` in §7.11, which also adds a repeatable probe
+mode.
 
 ### 7.5 Round three: masks as scissors
 
@@ -923,6 +925,31 @@ aspect ratio inside the available pane.
   when the rectangle actually moves by more than 0.5 px. Calling `show_surface`
   every frame made the surface chase the GL layer and flicker.
 
+### 7.11 Round nine: quad attribution and repeatable GPU samples
+
+The deferred `fs_quad` specialization needs to know *which* complex branch
+covers the pixels, not just how many there are, and one `probe_gpu` sample per
+window cannot tell a 34 ms frame from a 34 ms median. Both are instrumentation
+only; nothing in the draw path changed.
+
+`QuadClass` now separates `Rounded` (solid, no border) and `Bordered` from the
+old lumped `Complex`, with `Gradient` for non-solid fills. `quad_class` decides
+in that order, and `is_complex()` still returns exactly `Rounded | Bordered |
+Gradient`, so `prepare_quads` routes the same quads to `QuadKind::General` and
+the plain pipelines are untouched. `probe_scene` prints the new sub-areas as
+`qcr`, `qcb`, `qcg`; they add up to `qc`, which keeps its old meaning. A theme
+page whose cost is mostly `qcb` would justify a `BorderSolid` pipeline; one
+dominated by `qcr` would justify `RoundedSolid`; a large `qcg` means the gradient
+branch is not worth splitting.
+
+`GPUI_FRAME_PROBE=repeat` probes every 30 frames instead of once per window, and
+`repeat:N` every `N` frames. The probe drains the queue and waits for the
+submission, so it stalls the frame it measures; repeating it trades a few
+stalled frames for a distribution, and each two-second summary prints the latest
+sample. A malformed or zero period falls back to 30 rather than probing every
+frame. With this, `probe_gpu` and the `qcr`/`qcb`/`qcg` split can be compared
+across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -976,10 +1003,12 @@ aspect ratio inside the available pane.
   160-byte instance per covered pixel and runs the border/dash branches. Forward
   `bounds`/radii/border widths/style/background tag as flat varyings and split
   the pipeline by what the fragment stage must do (`RoundedSolid`,
-  `BorderSolid`); expected 3-6 ms on the theme page, ~0 on the empty list. Also
-  a `GPUI_FRAME_PROBE=repeat` mode and a per-run `qc_border`/`qc_round`/
-  `qc_gradient` split to attribute the remaining ~7.5 ms fixed part. **Deferred:
-  `[measure]` — needs on-device `probe_gpu` A/B to justify the shader change.**
+  `BorderSolid`); expected 3-6 ms on the theme page, ~0 on the empty list.
+  **Instrumented:** `GPUI_FRAME_PROBE=repeat` (every 30 frames, or `repeat:N`)
+  gives `probe_gpu` a distribution instead of one sample per window, and
+  `probe_scene` now splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers
+  the pixels is visible (§7.11). **Deferred: `[measure]` — needs on-device
+  `probe_gpu` A/B to justify the shader change.**
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**
 - **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded

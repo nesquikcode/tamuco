@@ -276,13 +276,19 @@ struct SceneSummary {
     /// the mask discards, which `set_scissor_rect` can now stop shading.
     raster_quads: f64,
     /// `quads` split by what the fragment stage has to do for them: plain
-    /// opaque, plain translucent (blended), and everything else (rounded,
-    /// bordered, gradient or patterned). The areas add up to `quads.1`, so a
-    /// large `b` next to a large `probe_gpu` names the scrim instead of leaving
-    /// it as an unexplained share of the total.
+    /// opaque, plain translucent (blended), and everything else. The areas add
+    /// up to `quads.1`, so a large `b` next to a large `probe_gpu` names the
+    /// scrim instead of leaving it as an unexplained share of the total.
     plain_quads: (u32, f64),
     translucent_quads: (u32, f64),
     complex_quads: (u32, f64),
+    /// `complex_quads` split by the branch that makes them complex: rounded
+    /// solids, bordered quads and gradient/pattern fills. Each area adds up to
+    /// `complex_quads.1`, so the deferred `fs_quad` specialization can be
+    /// judged by which branch actually covers pixels.
+    rounded_quads: (u32, f64),
+    bordered_quads: (u32, f64),
+    gradient_quads: (u32, f64),
     shadows: (u32, f64),
     /// Count, covered pixels, vertex count of every path together.
     paths: (u32, f64, u32),
@@ -325,12 +331,19 @@ impl SceneSummary {
             let area = visible(&quad.bounds, &quad.content_mask.bounds);
             summary.quads = (summary.quads.0 + 1, summary.quads.1 + area);
             summary.raster_quads += on_target(&quad.bounds);
-            let class = match quad_class(quad) {
+            let class = quad_class(quad);
+            let counter = match class {
                 QuadClass::Plain => &mut summary.plain_quads,
                 QuadClass::Translucent => &mut summary.translucent_quads,
-                QuadClass::Complex => &mut summary.complex_quads,
+                QuadClass::Rounded => &mut summary.rounded_quads,
+                QuadClass::Bordered => &mut summary.bordered_quads,
+                QuadClass::Gradient => &mut summary.gradient_quads,
             };
-            *class = (class.0 + 1, class.1 + area);
+            *counter = (counter.0 + 1, counter.1 + area);
+            if class.is_complex() {
+                summary.complex_quads.0 += 1;
+                summary.complex_quads.1 += area;
+            }
             summary.largest_quads.push(QuadSummary {
                 width: quad.bounds.size.width.0,
                 height: quad.bounds.size.height.0,
@@ -388,7 +401,7 @@ impl std::fmt::Display for SceneSummary {
 
         write!(
             f,
-            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
+            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,qcr{}/{:.1}M,qcb{}/{:.1}M,qcg{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
             self.quads.0,
             mpx(self.quads.1),
             mpx(self.raster_quads),
@@ -398,6 +411,12 @@ impl std::fmt::Display for SceneSummary {
             mpx(self.translucent_quads.1),
             self.complex_quads.0,
             mpx(self.complex_quads.1),
+            self.rounded_quads.0,
+            mpx(self.rounded_quads.1),
+            self.bordered_quads.0,
+            mpx(self.bordered_quads.1),
+            self.gradient_quads.0,
+            mpx(self.gradient_quads.1),
             self.shadows.0,
             mpx(self.shadows.1),
             self.paths.0,
@@ -445,12 +464,53 @@ struct FrameStats {
     probe_present: Option<Duration>,
     /// Composition of the same probed frame, so `probe_gpu` has a cause.
     probe_scene: Option<SceneSummary>,
+    /// Frames since the last probe in `GPUI_FRAME_PROBE=repeat` mode.
+    frames_since_probe: u32,
     /// Frames of this window whose `acquire` exceeded 8 ms, and whose
     /// `present` exceeded 2 ms. A mean of 20 ms can come from every frame
     /// waiting or from one frame waiting a very long time; these counters
     /// tell the two apart.
     slow_acquire: u32,
     slow_present: u32,
+}
+
+/// Frames between probes in `GPUI_FRAME_PROBE=repeat` mode. The probe waits
+/// for the GPU, so a probe every frame would measure its own wait.
+const PROBE_REPEAT_FRAMES: u32 = 30;
+
+/// Parses a `GPUI_FRAME_PROBE` value into a probe period in frames.
+///
+/// `0` is the default: one probe per window, when the first summary is due.
+/// `repeat` probes every [`PROBE_REPEAT_FRAMES`] frames and `repeat:N` every
+/// `N` frames, so a run collects a distribution of `probe_gpu` samples instead
+/// of a single frame per launch.
+fn probe_period_from(value: Option<&str>) -> u32 {
+    let Some(value) = value else {
+        return 0;
+    };
+    let Some(rest) = value.trim().strip_prefix("repeat") else {
+        return 0;
+    };
+    if rest.is_empty() {
+        return PROBE_REPEAT_FRAMES;
+    }
+    let Some(frames) = rest
+        .strip_prefix(':')
+        .and_then(|value| value.trim().parse::<u32>().ok())
+    else {
+        return PROBE_REPEAT_FRAMES;
+    };
+    if frames == 0 {
+        PROBE_REPEAT_FRAMES
+    } else {
+        frames
+    }
+}
+
+/// The probe period read once from the environment.
+fn probe_period() -> u32 {
+    static PERIOD: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PERIOD.get_or_init(|| probe_period_from(std::env::var("GPUI_FRAME_PROBE").ok().as_deref()))
 }
 
 impl FrameStats {
@@ -463,13 +523,28 @@ impl FrameStats {
     }
 
     /// Whether this frame should wait for the GPU before presenting, so the
-    /// summary can report the real GPU cost of the scene. The wait changes
-    /// the timing of that one frame, which is why it happens once per window.
-    fn wants_probe(&self) -> bool {
-        self.probe_gpu.is_none()
-            && self
-                .window_start
-                .is_some_and(|start| start.elapsed() >= Duration::from_secs(2))
+    /// summary can report the real GPU cost of the scene. The wait changes the
+    /// timing of that one frame, which is why the default is once per window;
+    /// `GPUI_FRAME_PROBE=repeat` trades that for a sample every `N` frames.
+    fn wants_probe(&mut self) -> bool {
+        if !self
+            .window_start
+            .is_some_and(|start| start.elapsed() >= Duration::from_secs(2))
+        {
+            return false;
+        }
+
+        let period = probe_period();
+        if period == 0 {
+            return self.probe_gpu.is_none();
+        }
+
+        self.frames_since_probe += 1;
+        if self.frames_since_probe < period {
+            return false;
+        }
+        self.frames_since_probe = 0;
+        true
     }
 
     fn record(
@@ -3227,21 +3302,34 @@ enum QuadKind {
 }
 
 /// What the fragment stage has to do for a quad, decided from its shape alone.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum QuadClass {
     /// Flat opaque colour, no border, no corner radius.
     Plain,
     /// Flat colour with alpha < 1, no border, no corner radius.
     Translucent,
-    /// Anything whose colour can vary inside the quad, or whose edges are
-    /// rounded or drawn as a border.
-    Complex,
+    /// Flat solid colour with rounded corners and no border.
+    Rounded,
+    /// At least one non-zero border width.
+    Bordered,
+    /// Gradient or pattern fill: the colour varies inside the quad.
+    Gradient,
+}
+
+impl QuadClass {
+    /// Whether the quad may only be drawn by the general shader.
+    fn is_complex(self) -> bool {
+        matches!(
+            self,
+            QuadClass::Rounded | QuadClass::Bordered | QuadClass::Gradient
+        )
+    }
 }
 
 /// `as_solid` is `None` for a gradient or a pattern.
 fn quad_class(quad: &Quad) -> QuadClass {
     let Some(solid) = quad.background.as_solid() else {
-        return QuadClass::Complex;
+        return QuadClass::Gradient;
     };
     let unrounded = quad.corner_radii.top_left.0 == 0.0
         && quad.corner_radii.top_right.0 == 0.0
@@ -3251,8 +3339,11 @@ fn quad_class(quad: &Quad) -> QuadClass {
         && quad.border_widths.right.0 == 0.0
         && quad.border_widths.bottom.0 == 0.0
         && quad.border_widths.left.0 == 0.0;
-    if !(unrounded && borderless) {
-        return QuadClass::Complex;
+    if !borderless {
+        return QuadClass::Bordered;
+    }
+    if !unrounded {
+        return QuadClass::Rounded;
     }
     if solid.a >= 1.0 {
         QuadClass::Plain
@@ -3484,7 +3575,7 @@ fn prepare_quads(scene: &Scene) -> PreparedQuads {
     let mut kinds = Vec::with_capacity(scene.quads.len());
     for quad in &scene.quads {
         let class = quad_class(quad);
-        if class == QuadClass::Complex {
+        if class.is_complex() {
             quads.push(*quad);
             kinds.push(QuadKind::General);
             continue;
@@ -3504,7 +3595,8 @@ fn prepare_quads(scene: &Scene) -> PreparedQuads {
         quads.push(clipped);
         kinds.push(match class {
             QuadClass::Plain => QuadKind::Solid,
-            _ => QuadKind::SolidBlended,
+            QuadClass::Translucent => QuadKind::SolidBlended,
+            _ => unreachable!("complex quads are handled above"),
         });
     }
 
@@ -4610,5 +4702,104 @@ mod tests {
             left: 50.0.into(),
         };
         assert!(border_hole(&quad).is_none());
+    }
+
+    fn quad_with(radius: f32, border: f32, background: gpui::Background) -> Quad {
+        let bounds = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 100.0.into(),
+                height: 100.0.into(),
+            },
+        };
+        Quad {
+            order: 0,
+            border_style: BorderStyle::Solid,
+            bounds,
+            content_mask: ContentMask { bounds },
+            background,
+            border_color: gpui::red(),
+            corner_radii: Corners {
+                top_left: radius.into(),
+                top_right: radius.into(),
+                bottom_right: radius.into(),
+                bottom_left: radius.into(),
+            },
+            border_widths: Edges {
+                top: border.into(),
+                right: border.into(),
+                bottom: border.into(),
+                left: border.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn quad_classes_name_the_fragment_branch() {
+        let solid = gpui::red().into();
+        let translucent = gpui::Hsla {
+            a: 0.5,
+            ..gpui::red()
+        }
+        .into();
+        let gradient = linear_gradient(
+            0.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        );
+
+        assert_eq!(quad_class(&quad_with(0.0, 0.0, solid)), QuadClass::Plain);
+        assert_eq!(
+            quad_class(&quad_with(0.0, 0.0, translucent)),
+            QuadClass::Translucent
+        );
+        assert_eq!(
+            quad_class(&quad_with(8.0, 0.0, solid)),
+            QuadClass::Rounded
+        );
+        // A border decides the branch even when the quad is also rounded.
+        assert_eq!(
+            quad_class(&quad_with(8.0, 1.0, solid)),
+            QuadClass::Bordered
+        );
+        assert_eq!(
+            quad_class(&quad_with(0.0, 0.0, gradient)),
+            QuadClass::Gradient
+        );
+
+        // The three complex branches are exactly the sub-counters of `qc`.
+        for (radius, border, background, complex) in [
+            (8.0, 0.0, solid, true),
+            (8.0, 1.0, solid, true),
+            (0.0, 0.0, gradient, true),
+            (0.0, 0.0, solid, false),
+            (0.0, 0.0, translucent, false),
+        ] {
+            assert_eq!(
+                quad_class(&quad_with(radius, border, background)).is_complex(),
+                complex
+            );
+        }
+    }
+
+    #[test]
+    fn probe_period_parses_repeat_modes() {
+        // The default: one probe per window.
+        assert_eq!(probe_period_from(None), 0);
+        assert_eq!(probe_period_from(Some("")), 0);
+        assert_eq!(probe_period_from(Some("skip")), 0);
+
+        assert_eq!(probe_period_from(Some("repeat")), PROBE_REPEAT_FRAMES);
+        assert_eq!(probe_period_from(Some(" repeat ")), PROBE_REPEAT_FRAMES);
+        assert_eq!(probe_period_from(Some("repeat:1")), 1);
+        assert_eq!(probe_period_from(Some("repeat: 120 ")), 120);
+        // A malformed or zero period falls back to the default repeat rate
+        // instead of probing every frame.
+        assert_eq!(probe_period_from(Some("repeat:0")), PROBE_REPEAT_FRAMES);
+        assert_eq!(probe_period_from(Some("repeat:x")), PROBE_REPEAT_FRAMES);
+        assert_eq!(probe_period_from(Some("repeat:")), PROBE_REPEAT_FRAMES);
     }
 }
