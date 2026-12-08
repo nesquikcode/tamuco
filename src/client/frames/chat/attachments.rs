@@ -803,10 +803,11 @@ fn audio_tile(
         .gap(px(4.0))
         // The player follows the pane, but never grows past a comfortable
         // mini-player width on desktop.
+        // Follows the bubble: no background of its own, so the player reads as
+        // part of the message instead of a tile inside it.
         .w(px(max_width.min(AUDIO_TILE_WIDTH).max(1.0)))
         .p(px(8.0))
         .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.input.rgba())
         .cursor_pointer()
         .child(header)
         .child(slider)

@@ -195,7 +195,18 @@ fn fade_in_row(row: Div, id: String) -> impl IntoElement {
     )
 }
 
-/// Identity of one `wrapped_text_width` result: shaping depends on the text,
+/// Measured geometry of a wrapped paragraph.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct WrappedText {
+    /// Width of the widest visual row.
+    pub widest: f32,
+    /// Number of visual rows at that width.
+    pub rows: usize,
+    /// Width of the final visual row, which the timestamp may share.
+    pub last_row: f32,
+}
+
+/// Identity of one `wrapped_text_metrics` result: shaping depends on the text,
 /// the pixel size, the wrap width and the resolved font, and on nothing else.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct WrappedWidthKey {
@@ -228,19 +239,19 @@ pub(super) const WRAPPED_WIDTH_CACHE_CAPACITY: usize = 512;
 /// on each frame of scrolling, typing or animation.
 #[derive(Default)]
 pub(super) struct WrappedWidthCache {
-    widths: HashMap<WrappedWidthKey, f32>,
+    widths: HashMap<WrappedWidthKey, WrappedText>,
 }
 
 impl WrappedWidthCache {
-    pub(super) fn get(&self, key: &WrappedWidthKey) -> Option<f32> {
+    pub(super) fn get(&self, key: &WrappedWidthKey) -> Option<WrappedText> {
         self.widths.get(key).copied()
     }
 
-    pub(super) fn insert(&mut self, key: WrappedWidthKey, width: f32) {
+    pub(super) fn insert(&mut self, key: WrappedWidthKey, text: WrappedText) {
         if self.widths.len() >= WRAPPED_WIDTH_CACHE_CAPACITY {
             self.widths.clear();
         }
-        self.widths.insert(key, width);
+        self.widths.insert(key, text);
     }
 
     #[cfg(test)]
@@ -254,15 +265,21 @@ thread_local! {
         RefCell::new(WrappedWidthCache::default());
 }
 
-/// Width of the widest visual row of `text` when wrapped to `max_width`.
+/// Geometry of `text` when wrapped to `max_width`.
 ///
 /// `WrappedLineLayout` reports the wrap width for a wrapped paragraph, which
 /// makes the bubble as wide as the available space even when every row is
 /// short. The row ends are the glyph positions recorded at each wrap boundary,
-/// the same values gpui uses for painting and hit testing.
-fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f32) -> f32 {
+/// the same values gpui uses for painting and hit testing. The row count and
+/// the last row's width let the message timestamp share that row when it fits.
+fn wrapped_text_metrics(
+    window: &Window,
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+) -> WrappedText {
     if text.is_empty() || max_width <= 0.0 {
-        return 0.0;
+        return WrappedText::default();
     }
 
     let font_size = px(font_size.max(1.0));
@@ -275,24 +292,29 @@ fn wrapped_text_width(window: &Window, text: &str, font_size: f32, max_width: f3
         max_width,
         font_id,
     );
-    if let Some(width) = WRAPPED_WIDTHS.with(|cache| cache.borrow().get(&key)) {
-        return width;
+    if let Some(metrics) = WRAPPED_WIDTHS.with(|cache| cache.borrow().get(&key)) {
+        return metrics;
     }
 
-    let width = measure_wrapped_text_width(window, text, &run, font_size, max_width);
+    let metrics = measure_wrapped_text(window, text, &run, font_size, max_width);
 
-    WRAPPED_WIDTHS.with(|cache| cache.borrow_mut().insert(key, width));
-    width
+    WRAPPED_WIDTHS.with(|cache| cache.borrow_mut().insert(key, metrics));
+    metrics
 }
 
-fn measure_wrapped_text_width(
+fn measure_wrapped_text(
     window: &Window,
     text: &str,
     run: &gpui::TextRun,
     font_size: Pixels,
     max_width: f32,
-) -> f32 {
+) -> WrappedText {
     let mut width = max_width;
+    let mut metrics = WrappedText {
+        widest: width,
+        rows: 1,
+        last_row: width,
+    };
 
     // Re-shaping at the measured width can break a row differently, so shrink
     // until the widest row stops moving. Widths never grow, so this converges.
@@ -304,10 +326,12 @@ fn measure_wrapped_text_width(
             Some(px(width)),
             None,
         ) else {
-            return width;
+            return metrics;
         };
 
         let mut widest = 0.0_f32;
+        let mut rows = 0_usize;
+        let mut last_row = 0.0_f32;
         for line in &lines {
             let runs = line.runs();
             let mut row_start = 0.0_f32;
@@ -321,20 +345,29 @@ fn measure_wrapped_text_width(
                 let row_end = f32::from(glyph.position.x);
                 widest = widest.max(row_end - row_start);
                 row_start = row_end;
+                rows += 1;
             }
-            widest = widest.max(f32::from(line.unwrapped_layout.width) - row_start);
+            last_row = f32::from(line.unwrapped_layout.width) - row_start;
+            widest = widest.max(last_row);
+            rows += 1;
         }
 
         if widest <= 0.0 {
-            return width;
+            return metrics;
         }
+        metrics = WrappedText {
+            widest,
+            rows,
+            last_row,
+        };
         if widest >= width - 0.5 {
-            return width;
+            metrics.widest = width;
+            return metrics;
         }
         width = widest;
     }
 
-    width
+    metrics
 }
 
 fn pending_row(
@@ -353,29 +386,41 @@ fn pending_row(
     let avatar_size = message_avatar_size(theme);
     let avatar_gap = theme.metrics.small_spacing;
     let bubble_max_width = (max_message_width - avatar_size - avatar_gap).max(96.0);
-    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
+    // Half a line box, matching the message rows below: the inset from every
+    // bubble edge and the gap between the text and the status line.
+    let edge = (message_font_size * MESSAGE_LINE_HEIGHT * 0.5).max(4.0);
+    let bubble_radius = theme.metrics.corner_radius + 4.0;
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px((text_padding * 0.75).max(4.0)))
+        .gap(px(edge))
         .max_w(px(bubble_max_width))
-        .rounded(px(theme.metrics.corner_radius))
+        .rounded(px(bubble_radius))
         .bg(theme.colors.message_own.rgba());
 
     let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
     let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
     let text = message.content.text.trim();
-    let text_width = if text.is_empty() {
-        0.0
-    } else {
-        wrapped_text_width(
-            window,
-            text,
-            message_font_size,
-            (bubble_max_width - text_padding * 2.0).max(32.0),
-        )
-    };
-    let bubble_width = (text_width + text_padding * 2.0).max(attachment_width + 4.0);
+    let text_width = wrapped_text_metrics(
+        window,
+        text,
+        message_font_size,
+        (bubble_max_width - edge * 2.0).max(32.0),
+    )
+    .widest;
+    // The status row (spinner, gap and label) sits under the text and must not
+    // paint outside the bubble when the message itself is only a word long.
+    let status_width = wrapped_text_metrics(
+        window,
+        "Отправка…",
+        theme.metrics.small_font_size,
+        bubble_max_width,
+    )
+    .widest
+        + 18.0;
+    let bubble_width = (text_width + edge * 2.0)
+        .max(attachment_width + 4.0)
+        .max(status_width + edge * 2.0);
     if bubble_width > 1.0 {
         bubble = bubble.w(px((bubble_width + 1.0).ceil()));
     }
@@ -383,8 +428,8 @@ fn pending_row(
     if !text.is_empty() {
         bubble = bubble.child(
             div()
-                .px(px(text_padding))
-                .pt(px(text_padding))
+                .px(px(edge))
+                .pt(px(edge))
                 .pb(px(0.0))
                 .min_w(px(0.0))
                 .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
@@ -410,15 +455,15 @@ fn pending_row(
     }
 
     let status_top_padding = if text.is_empty() && message.attachments.is_empty() {
-        text_padding
+        edge
     } else {
         0.0
     };
     bubble = bubble.child(
         div()
-            .px(px(text_padding))
+            .px(px(edge))
             .pt(px(status_top_padding))
-            .pb(px(text_padding))
+            .pb(px(edge))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -596,6 +641,62 @@ fn system_time_zone() -> &'static jiff::tz::TimeZone {
     ZONE.get_or_init(jiff::tz::TimeZone::system)
 }
 
+/// Where the timestamp of a text bubble goes relative to its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TimePlacement {
+    /// No timestamp row: the label is missing or painted over the media.
+    None,
+    /// On the only text row, right of the text.
+    Inline,
+    /// On the free tail of the last wrapped row.
+    LastRow,
+    /// On its own row under the last text row.
+    Below,
+}
+
+/// Picks the timestamp placement for a message with `metrics`-measured text.
+///
+/// A short message keeps the label on its only row when the row plus the
+/// one-and-a-half-character gap and the label still fit the bubble. A wrapped
+/// paragraph tries the tail of its last row the same way, and falls back to a
+/// timestamp row under the text when every row is full. Attachments and
+/// media-only messages keep their own timestamp row or overlay.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn time_placement(
+    has_time_row: bool,
+    has_attachments: bool,
+    text_empty: bool,
+    metrics: WrappedText,
+    text_column_width: f32,
+    inner_max_width: f32,
+    time_gap: f32,
+    time_width: f32,
+) -> TimePlacement {
+    if !has_time_row {
+        return TimePlacement::None;
+    }
+    if has_attachments || text_empty {
+        return TimePlacement::Below;
+    }
+    if metrics.rows == 1 && metrics.widest + time_gap + time_width <= inner_max_width {
+        return TimePlacement::Inline;
+    }
+    if metrics.rows > 1 && metrics.last_row + time_gap + time_width <= text_column_width {
+        return TimePlacement::LastRow;
+    }
+    TimePlacement::Below
+}
+
+/// Timestamp label of one message, styled for the bubble it sits in.
+fn message_time_label_div(color: Rgba, font_size: f32, line_height: f32, label: String) -> Div {
+    div()
+        .flex_shrink_0()
+        .line_height(px(line_height))
+        .text_size(px(font_size))
+        .text_color(color)
+        .child(label)
+}
+
 fn message_row(
     theme: &Theme,
     message: &ClientMessage,
@@ -619,20 +720,18 @@ fn message_row(
     // The avatar column is reserved on every row of a run, so bubbles stay
     // aligned whether or not the avatar is painted on this particular row.
     let bubble_max_width = (max_message_width - avatar_size - avatar_gap).max(96.0);
-    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
-    // Nick, text and timestamp read as one block, but the rows need a visible
-    // gap: the line boxes alone left only their own leading (one or two
-    // pixels), which looked tighter than the text's inset from the bubble
-    // edge. Most of the horizontal inset, with the line leading on top of it,
-    // lands on the same optical distance.
-    let block_gap = (text_padding * 0.75).max(4.0);
+    // Half a line box: the inset from the bubble edge to the nick, text and
+    // timestamp, and the gap between the nick and the text.
+    let edge = (message_font_size * MESSAGE_LINE_HEIGHT * 0.5).max(4.0);
+    let line_height = message_font_size * MESSAGE_LINE_HEIGHT;
+    let bubble_radius = theme.metrics.corner_radius + 4.0;
+    let inner_max_width = (bubble_max_width - edge * 2.0).max(32.0);
 
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px(block_gap))
         .max_w(px(bubble_max_width))
-        .rounded(px(theme.metrics.corner_radius))
+        .rounded(px(bubble_radius))
         .bg(if own {
             theme.colors.message_own.rgba()
         } else {
@@ -647,95 +746,194 @@ fn message_row(
     let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
     let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
     let text = message.content.text.trim();
-    let text_width = if text.is_empty() {
-        0.0
-    } else {
-        wrapped_text_width(
-            window,
-            text,
-            message_font_size,
-            (bubble_max_width - text_padding * 2.0).max(32.0),
-        )
-    };
     let time_font_size = (theme.metrics.small_font_size * 0.85).max(9.0);
+    let time_line_height = time_font_size;
     let time_label = message_time_label(message.sent_at);
     // A message that carries nothing but photos/videos has no text line, so the
     // timestamp is painted over its last tile instead of taking a row under the
     // media. Any other message keeps the usual timestamp row.
     let overlay_time =
         (media_only(&message.attachments) && !time_label.is_empty()).then_some(time_label.as_str());
-    // Everything but an overlay keeps a separate timestamp row under the text,
-    // pushed to the bottom-right corner of the bubble.
     let has_time_row = !time_label.is_empty() && overlay_time.is_none();
-    // Reserve room for the timestamp even when the message itself is short,
-    // so it never wraps or gets clipped at the bubble edge. An overlaid
-    // timestamp does not widen the bubble.
-    let time_width = if time_label.is_empty() || overlay_time.is_some() {
-        0.0
+    let time_width = if has_time_row {
+        wrapped_text_metrics(window, "00:00", time_font_size, bubble_max_width).widest
     } else {
-        wrapped_text_width(
-            window,
-            "00:00",
-            time_font_size,
-            (bubble_max_width - text_padding * 2.0).max(32.0),
-        )
+        0.0
     };
-    let bubble_width = (text_width + text_padding * 2.0)
-        .max(attachment_width + 4.0)
-        .max(time_width + text_padding * 2.0);
+    // Telegram-style timestamp: right after the last text row when it fits
+    // there, flush under the rows when every row is full. One and a half
+    // characters separate it from the text.
+    let time_gap = (wrapped_text_metrics(window, "0", message_font_size, bubble_max_width).widest
+        * 1.5)
+        .max(2.0);
+    let has_attachments = !message.attachments.is_empty();
+    let nick_width = if starts_group && !own {
+        wrapped_text_metrics(window, &author, time_font_size, inner_max_width).widest
+    } else {
+        0.0
+    };
+    // A nick wider than the text widens the bubble, which re-wraps the text;
+    // re-shape at that width so the row geometry matches the final layout.
+    let mut metrics = wrapped_text_metrics(window, text, message_font_size, inner_max_width);
+    let mut text_column_width = metrics.widest.max(nick_width);
+    if !text.is_empty() && !has_attachments && text_column_width > metrics.widest + 0.5 {
+        metrics = wrapped_text_metrics(window, text, message_font_size, text_column_width);
+        text_column_width = metrics.widest.max(nick_width);
+    }
+    let placement = time_placement(
+        has_time_row,
+        has_attachments,
+        text.is_empty(),
+        metrics,
+        text_column_width,
+        inner_max_width,
+        time_gap,
+        time_width,
+    );
+    let time_inline = placement == TimePlacement::Inline;
+    let time_on_last_row = placement == TimePlacement::LastRow;
+    let time_below = placement == TimePlacement::Below;
+    let inline_width = metrics.widest + time_gap + time_width;
+
+    let bubble_width = if has_attachments {
+        // Attachment tiles carry their own 2 px inset, so they set the bubble
+        // width themselves instead of the text padding. A caption may still be
+        // wider than the media, so it keeps its own column width.
+        (attachment_width + 4.0)
+            .max(nick_width + edge * 2.0)
+            .max(if text.is_empty() {
+                0.0
+            } else {
+                text_column_width + edge * 2.0
+            })
+            .max(if time_below {
+                time_width + edge * 2.0
+            } else {
+                0.0
+            })
+    } else {
+        let content_width = if text.is_empty() {
+            time_width.max(nick_width)
+        } else if time_inline {
+            inline_width.max(text_column_width)
+        } else if time_on_last_row || !has_time_row {
+            text_column_width
+        } else {
+            text_column_width.max(time_width)
+        };
+        content_width + edge * 2.0
+    };
     if bubble_width > 1.0 {
         bubble = bubble.w(px((bubble_width + 1.0).ceil()));
     }
 
     // The author's nickname sits inside the bubble, above the text, in the
     // same small face as the timestamp. Only the first message of a run
-    // carries it, and own messages never do. Its top inset matches the
-    // horizontal one, so the nick does not hug the rounded corner.
+    // carries it, and own messages never do.
     if starts_group && !own {
         bubble = bubble.child(
             div()
-                .px(px(text_padding))
-                .pt(px(text_padding))
+                .px(px(edge))
+                .pt(px(edge))
                 .pb(px(0.0))
-                .line_height(px(time_font_size))
+                .line_height(px(time_line_height))
                 .text_size(px(time_font_size))
                 .text_color(avatar::user_colors(message.uuid).nick)
                 .child(author),
         );
     }
 
-    if !text.is_empty() {
-        // With a nick above it the text starts right under the nick; the line
-        // box already supplies half of the visual leading. Without a nick the
-        // text keeps the same inset from the top edge as from the sides. The
-        // bottom edge only pads when no timestamp row follows.
-        let top_padding = if starts_group && !own {
+    let text_color = theme.colors.text_primary.rgba();
+    let time_color = if own {
+        // Own bubbles sit on the accent colour; white keeps the timestamp
+        // readable there.
+        theme.colors.text_primary.rgba()
+    } else {
+        // Lighter than `text_muted`: at the small timestamp size the muted
+        // tone disappeared on the dark bubbles.
+        theme.colors.text_secondary.rgba()
+    };
+
+    if !text.is_empty() && time_inline {
+        // A short message keeps the timestamp on its only row.
+        bubble = bubble.child(
+            div()
+                .flex()
+                .items_end()
+                .gap(px(time_gap))
+                .px(px(edge))
+                .pt(px(edge))
+                .pb(px(edge))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .line_height(px(line_height))
+                        .text_size(px(message_font_size))
+                        .text_color(text_color)
+                        .child(text.to_string()),
+                )
+                .child(message_time_label_div(
+                    time_color,
+                    time_font_size,
+                    time_line_height,
+                    time_label.clone(),
+                )),
+        );
+    } else if !text.is_empty() && time_on_last_row {
+        // The last wrapped row is short enough: paint the timestamp at its end,
+        // aligned to the row's bottom.
+        let time_top = edge
+            + metrics.rows.saturating_sub(1) as f32 * line_height
+            + (line_height - time_line_height);
+        let time_left = edge + metrics.last_row + time_gap;
+        bubble = bubble.child(
+            div()
+                .relative()
+                .px(px(edge))
+                .pt(px(edge))
+                .pb(px(edge))
+                .child(
+                    div()
+                        .min_w(px(0.0))
+                        .line_height(px(line_height))
+                        .text_size(px(message_font_size))
+                        .text_color(text_color)
+                        .child(text.to_string()),
+                )
+                .child(
+                    message_time_label_div(
+                        time_color,
+                        time_font_size,
+                        time_line_height,
+                        time_label.clone(),
+                    )
+                    .absolute()
+                    .left(px(time_left))
+                    .top(px(time_top)),
+                ),
+        );
+    } else if !text.is_empty() {
+        // The timestamp takes its own row below (or an attachment follows), so
+        // the text itself keeps no bottom inset.
+        let bottom_padding = if has_time_row || has_attachments {
             0.0
         } else {
-            text_padding
-        };
-        let bottom_padding = if has_time_row || !message.attachments.is_empty() {
-            0.0
-        } else {
-            text_padding
+            edge
         };
         bubble = bubble.child(
             div()
-                .px(px(text_padding))
-                .pt(px(top_padding))
+                .px(px(edge))
+                .pt(px(edge))
                 .pb(px(bottom_padding))
                 .min_w(px(0.0))
-                .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
+                .line_height(px(line_height))
                 .text_size(px(message_font_size))
-                .text_color(theme.colors.text_primary.rgba())
+                .text_color(text_color)
                 .child(text.to_string()),
         );
     }
 
-    // A message that carries nothing but photos/videos has no text line, so the
-    // timestamp is painted over its last tile instead of taking a row under the
-    // media. Any other message keeps the usual timestamp row.
-    if !message.attachments.is_empty() {
+    if has_attachments {
         bubble = bubble.child(attachments_container(
             theme,
             &message.attachments,
@@ -750,34 +948,21 @@ fn message_row(
         ));
     }
 
-    if has_time_row {
-        // A timestamp alone in the bubble still keeps the same inset on top;
-        // under a nick/text/media the row gap already supplies it.
-        let top_padding =
-            if !text.is_empty() || !message.attachments.is_empty() || (starts_group && !own) {
-                0.0
-            } else {
-                text_padding
-            };
+    if time_below {
+        // Every text row is full: the timestamp goes under them, flush right.
         bubble = bubble.child(
             div()
                 .flex()
                 .justify_end()
-                .px(px(text_padding))
-                .pt(px(top_padding))
-                .pb(px(text_padding))
-                .line_height(px(time_font_size))
-                .text_size(px(time_font_size))
-                .text_color(if own {
-                    // Own bubbles sit on the accent colour; white keeps the
-                    // timestamp readable there.
-                    theme.colors.text_primary.rgba()
-                } else {
-                    // Lighter than `text_muted`: at the small timestamp size
-                    // the muted tone disappeared on the dark bubbles.
-                    theme.colors.text_secondary.rgba()
-                })
-                .child(time_label),
+                .px(px(edge))
+                .pt(px(edge))
+                .pb(px(edge))
+                .child(message_time_label_div(
+                    time_color,
+                    time_font_size,
+                    time_line_height,
+                    time_label.clone(),
+                )),
         );
     }
 

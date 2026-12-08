@@ -8,8 +8,8 @@ use super::attachments::{
     media_only,
 };
 use super::messages::{
-    MESSAGE_GROUP_WINDOW_MS, WRAPPED_WIDTH_CACHE_CAPACITY, WrappedWidthCache, WrappedWidthKey,
-    message_time_label, starts_message_group,
+    MESSAGE_GROUP_WINDOW_MS, TimePlacement, WRAPPED_WIDTH_CACHE_CAPACITY, WrappedText,
+    WrappedWidthCache, WrappedWidthKey, message_time_label, starts_message_group, time_placement,
 };
 use super::*;
 use crate::protocol::chat::{Attachments, ClientMessage, SizedContent, SizedNickname};
@@ -280,9 +280,14 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
         240.0,
         FontId(7),
     );
+    let sample = WrappedText {
+        widest: 123.0,
+        rows: 2,
+        last_row: 40.0,
+    };
     assert_eq!(cache.get(&key), None, "empty cache returned a width");
-    cache.insert(key.clone(), 123.0);
-    assert_eq!(cache.get(&key), Some(123.0));
+    cache.insert(key.clone(), sample);
+    assert_eq!(cache.get(&key), Some(sample));
 
     // Rebuilding the same inputs hits the entry, and each input is part of the
     // identity: a different size, wrap width or font must miss.
@@ -292,7 +297,7 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
         240.0,
         FontId(7),
     );
-    assert_eq!(cache.get(&same), Some(123.0));
+    assert_eq!(cache.get(&same), Some(sample));
     let other_size = WrappedWidthKey::new(
         SharedString::from("hello".to_string()),
         15.0,
@@ -325,12 +330,67 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
                 240.0,
                 FontId(7),
             ),
-            index as f32,
+            WrappedText {
+                widest: index as f32,
+                rows: 1,
+                last_row: index as f32,
+            },
         );
     }
     assert!(
         cache.len() <= WRAPPED_WIDTH_CACHE_CAPACITY,
         "cache kept {} entries",
         cache.len()
+    );
+}
+
+#[test]
+fn time_placement_uses_the_free_tail_of_the_text() {
+    let single = WrappedText {
+        widest: 80.0,
+        rows: 1,
+        last_row: 80.0,
+    };
+    // A one-row message keeps the label on its row when the gap and the label
+    // still fit; a narrow bubble pushes it back to its own row.
+    assert_eq!(
+        time_placement(true, false, false, single, 80.0, 200.0, 8.0, 24.0),
+        TimePlacement::Inline
+    );
+    assert_eq!(
+        time_placement(true, false, false, single, 80.0, 100.0, 8.0, 24.0),
+        TimePlacement::Below
+    );
+
+    // A wrapped paragraph uses the short last row and only falls back when
+    // that row is full too.
+    let wrapped = WrappedText {
+        widest: 200.0,
+        rows: 3,
+        last_row: 60.0,
+    };
+    assert_eq!(
+        time_placement(true, false, false, wrapped, 200.0, 200.0, 8.0, 24.0),
+        TimePlacement::LastRow
+    );
+    let full = WrappedText {
+        widest: 200.0,
+        rows: 2,
+        last_row: 180.0,
+    };
+    assert_eq!(
+        time_placement(true, false, false, full, 200.0, 200.0, 8.0, 24.0),
+        TimePlacement::Below
+    );
+
+    // Media keeps the label on its own row, and a painted overlay or a missing
+    // label means no row at all.
+    assert_eq!(
+        time_placement(true, true, false, single, 80.0, 200.0, 8.0, 24.0),
+        TimePlacement::Below
+    );
+    assert_eq!(
+        time_placement(false, false, false, single, 80.0, 200.0, 8.0, 24.0),
+        TimePlacement::None
     );
 }
