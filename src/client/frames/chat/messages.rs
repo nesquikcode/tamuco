@@ -25,6 +25,11 @@ use crate::protocol::chat::{ClientChatMember, ClientMessage};
 /// is repeated when the conversation resumes after a pause.
 pub(super) const MESSAGE_GROUP_WINDOW_MS: u64 = 5 * 60 * 1_000;
 
+/// Line box of message text relative to its font size. The default is the
+/// golden ratio (1.618), which leaves almost a whole line between wrapped
+/// lines; 1.2 keeps the leading at a fifth of a line.
+const MESSAGE_LINE_HEIGHT: f32 = 1.2;
+
 /// Whether `message` begins a new author run: the first message always does,
 /// as does a switch of author or a pause longer than the group window.
 pub(super) fn starts_message_group(
@@ -379,8 +384,9 @@ fn pending_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .py(px((theme.metrics.small_spacing - 4.0).max(2.0)))
+                .py(px(1.0))
                 .min_w(px(0.0))
+                .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(text.to_string()),
@@ -676,6 +682,7 @@ fn message_row(
                 .px(px(text_padding))
                 .pt(px(1.0))
                 .pb(px(0.0))
+                .line_height(px(time_font_size))
                 .text_size(px(time_font_size))
                 .text_color(avatar::user_colors(message.uuid).nick)
                 .child(author),
@@ -683,14 +690,17 @@ fn message_row(
     }
 
     if !text.is_empty() {
+        // With a nick above it the text starts right under the nick; the line
+        // box already supplies half of the visual leading. Without a nick a
+        // pixel keeps the first line off the rounded corner.
+        let top_padding = if starts_group && !own { 0.0 } else { 1.0 };
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                // One pixel above and below keeps the nick, the text and the
-                // timestamp glued together; the old 2 px floor read as a gap
-                // between every line.
-                .py(px(1.0))
+                .pt(px(top_padding))
+                .pb(px(1.0))
                 .min_w(px(0.0))
+                .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(text.to_string()),
@@ -721,7 +731,8 @@ fn message_row(
                 .flex()
                 .justify_end()
                 .px(px(text_padding))
-                .pb(px(2.0))
+                .pb(px(1.0))
+                .line_height(px(time_font_size))
                 .text_size(px(time_font_size))
                 .text_color(if own {
                     // Own bubbles sit on the accent colour; white keeps the
