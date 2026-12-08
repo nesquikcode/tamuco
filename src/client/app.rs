@@ -89,6 +89,9 @@ pub fn bootstrap(cx: &mut App) {
 
     let net = std::sync::Arc::new(NetState::new(cx.global::<ClientConfig>()));
     net.start_all(cx.global::<ClientConfig>());
+    // The memory page needs the cached hierarchy; build it off the UI thread
+    // while the first window is still opening.
+    net.start_cache_analysis();
     cx.set_global(NetGlobal { net });
 
     let channel = cx.global::<ClientConfig>().updates.channel;

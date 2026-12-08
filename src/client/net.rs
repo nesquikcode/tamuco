@@ -29,6 +29,7 @@ use crate::protocol::chat::{
 use crate::protocol::packets::ServerMetadata;
 use crate::protocol::plugin::{PluginAdvert, PluginId};
 
+mod cache;
 mod chats;
 mod files;
 mod servers;
@@ -36,6 +37,7 @@ mod state;
 pub(crate) mod stream;
 mod transport;
 
+pub use cache::{CacheAnalysis, CacheGroup, CacheKind, CachedBlob, DeletedCache};
 pub use stream::StreamSession;
 #[cfg(test)]
 mod tests;
@@ -265,8 +267,11 @@ pub struct NetState {
     registration: Mutex<Vec<RegistrationRequest>>,
     /// Password typed in the UI, consumed by the server worker.
     recovery_submissions: Mutex<HashMap<usize, String>>,
-    /// Downloaded files live in `cache/<sha256>` next to the config.
+    /// Downloaded files live in `cache/AA/BB/<sha256>` next to the config.
     cache_dir: PathBuf,
+    /// Memoized `Server -> kind -> file` tree of the cache, built in the
+    /// background at startup and pruned as files are deleted.
+    cache_analysis: Mutex<Option<Arc<CacheAnalysis>>>,
     /// Cached chat lists and messages live in `cache/chats/<server>/`.
     chat_cache_dir: PathBuf,
     /// Uploads queued for the session loop, one chunk at a time.

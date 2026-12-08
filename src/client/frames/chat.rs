@@ -21,6 +21,7 @@ use std::time::Duration;
 use gpui::{Context, Div, ListState, Rgba, div, prelude::*, px};
 use uuid::Uuid;
 
+use crate::client::display::format_size;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
@@ -244,20 +245,4 @@ fn members_label(count: usize) -> String {
 fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
     color.a = alpha;
     color
-}
-
-fn format_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    const MB: u64 = KB * 1024;
-    const GB: u64 = MB * 1024;
-
-    if bytes >= GB {
-        format!("{:.1} ГБ", bytes as f64 / GB as f64)
-    } else if bytes >= MB {
-        format!("{:.1} МБ", bytes as f64 / MB as f64)
-    } else if bytes >= KB {
-        format!("{:.1} КБ", bytes as f64 / KB as f64)
-    } else {
-        format!("{bytes} Б")
-    }
 }

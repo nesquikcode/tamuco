@@ -5,12 +5,12 @@ use std::path::Path;
 
 use crate::client::config::sanitize_file_stem;
 use crate::protocol::ConnectionRole;
+use crate::protocol::MAX_CHAT_HISTORY_MESSAGES;
 use crate::protocol::api::Api;
 use crate::protocol::packets::ConnectionAccess;
 use crate::protocol::packets::CreateChatFailedReason;
 use crate::protocol::packets::packets::{Client, Server};
 use crate::protocol::plugin::PLUGIN_API_VERSION;
-use crate::protocol::MAX_CHAT_HISTORY_MESSAGES;
 
 use super::*;
 

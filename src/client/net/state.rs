@@ -90,6 +90,7 @@ impl NetState {
             registration: Mutex::new(Vec::new()),
             recovery_submissions: Mutex::new(HashMap::new()),
             cache_dir,
+            cache_analysis: Mutex::new(None),
             chat_cache_dir,
             uploads: Mutex::new(Vec::new()),
             uploaded: Mutex::new(HashSet::new()),

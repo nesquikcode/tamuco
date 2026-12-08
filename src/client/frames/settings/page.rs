@@ -1,6 +1,8 @@
 //! Settings overlay shell: page selection, panel layout and shared row/button
 //! helpers.
 
+use std::collections::HashSet;
+
 use gpui::{Context, Div, IntoElement, Rgba, SharedString, Stateful, div, prelude::*, px};
 
 use crate::client::config::ClientConfig;
@@ -35,6 +37,8 @@ pub fn overlay(
     page: SettingsPage,
     edit: Option<&ThemeEditDraft>,
     error: Option<&str>,
+    cache_expanded: &HashSet<String>,
+    cache_selection: &HashSet<String>,
     appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
@@ -50,7 +54,9 @@ pub fn overlay(
 
     let body = match page {
         SettingsPage::Appearance => appearance_body(config, theme, edit, cx),
-        SettingsPage::Memory => memory_body(config, theme, error, cx),
+        SettingsPage::Memory => {
+            memory_body(config, theme, error, cache_expanded, cache_selection, cx)
+        }
     };
 
     let panel = div()

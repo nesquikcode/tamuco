@@ -32,6 +32,7 @@ fn test_net() -> NetState {
         recovery_submissions: Mutex::new(HashMap::new()),
         chat_cache_dir: cache_dir.join("chats"),
         cache_dir,
+        cache_analysis: Mutex::new(None),
         uploads: Mutex::new(Vec::new()),
         uploaded: Mutex::new(HashSet::new()),
         local_files: Mutex::new(HashMap::new()),
@@ -46,12 +47,28 @@ fn test_net() -> NetState {
     }
 }
 
-fn test_net_with_cache(cache_dir: PathBuf) -> NetState {
+pub(super) fn test_net_with_cache(cache_dir: PathBuf) -> NetState {
     NetState {
         chat_cache_dir: cache_dir.join("chats"),
         cache_dir,
         ..test_net()
     }
+}
+
+/// Whether any staging file is left under the cache root, including the
+/// two-hex shard directories.
+fn has_staging_file(dir: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            return has_staging_file(&entry.path());
+        }
+        name.contains(".tmp-") || name.ends_with(".part")
+    })
 }
 
 fn message(chat: Uuid, sent_at: u64) -> ClientMessage {
@@ -130,12 +147,18 @@ fn mutators_bump_the_ui_revision() {
 
     // A live message moves the revision.
     net.store_message(0, message(chat, 100));
-    assert!(net.revision() > baseline, "store_message must bump the revision");
+    assert!(
+        net.revision() > baseline,
+        "store_message must bump the revision"
+    );
     let after_message = net.revision();
 
     // A chat-list update moves it again.
     net.store_chat(0, chat_row(chat, "A"));
-    assert!(net.revision() > after_message, "store_chat must bump the revision");
+    assert!(
+        net.revision() > after_message,
+        "store_chat must bump the revision"
+    );
     let after_chat = net.revision();
 
     // A status change moves it too. `start_attempt` needs a runtime slot, so
@@ -144,7 +167,8 @@ fn mutators_bump_the_ui_revision() {
     net.add_server(0, crate::client::config::ServerConfig::default());
     let after_add = net.revision();
     assert!(after_add > after_chat, "add_server must bump the revision");
-    net.start_attempt(0).expect("a runtime exists after add_server");
+    net.start_attempt(0)
+        .expect("a runtime exists after add_server");
     let after_attempt = net.revision();
     assert!(
         after_attempt > after_add,
@@ -242,10 +266,8 @@ fn upload_batches_pipeline_chunks_and_track_progress() {
 
 #[test]
 fn upload_batches_share_the_window_between_files() {
-    let first_path =
-        std::env::temp_dir().join(format!("tamuco-upload-first-{}", Uuid::new_v4()));
-    let second_path =
-        std::env::temp_dir().join(format!("tamuco-upload-second-{}", Uuid::new_v4()));
+    let first_path = std::env::temp_dir().join(format!("tamuco-upload-first-{}", Uuid::new_v4()));
+    let second_path = std::env::temp_dir().join(format!("tamuco-upload-second-{}", Uuid::new_v4()));
     let first_size = FILE_CHUNK_SIZE + 11;
     let second_size = FILE_CHUNK_SIZE * 2 + 3;
     std::fs::write(&first_path, vec![1u8; first_size]).unwrap();
@@ -448,6 +470,40 @@ fn download_reports_progress_and_stores_completed_file() {
 }
 
 #[test]
+fn completed_download_lands_in_its_shard_and_legacy_files_migrate() {
+    let cache = std::env::temp_dir().join(format!("tamuco-shard-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+
+    let sha256 = "ab".to_string() + &"7".repeat(62);
+    assert!(net.queue_download_sized(0, &sha256, Some(3)));
+    let chunk = net.claim_download_chunk(0).expect("chunk");
+    assert!(
+        net.receive_download_chunk(0, &sha256, chunk.offset, true, &[1, 2, 3])
+            .unwrap()
+    );
+    let path = net.cached_file(&sha256).expect("completed download");
+    assert_eq!(path, cache.join("ab").join("77").join(&sha256));
+    assert_eq!(std::fs::read(path).unwrap(), [1, 2, 3]);
+
+    // A blob written by a pre-sharding build is moved into its shard on the
+    // first lookup and keeps working from there.
+    let legacy_sha = "cd".to_string() + &"8".repeat(62);
+    let legacy = cache.join(&legacy_sha);
+    std::fs::write(&legacy, [4u8; 2]).unwrap();
+    let migrated = net.cached_file(&legacy_sha).expect("legacy blob");
+    assert_eq!(migrated, cache.join("cd").join("88").join(&legacy_sha));
+    assert!(
+        !legacy.exists(),
+        "the flat copy moved instead of being duplicated"
+    );
+    assert_eq!(std::fs::read(migrated).unwrap(), [4, 4]);
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
 fn unknown_size_downloads_use_an_ordered_stream() {
     let cache = std::env::temp_dir().join(format!("tamuco-download-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&cache).unwrap();
@@ -528,13 +584,7 @@ fn download_size_mismatch_is_rejected_and_staging_is_removed() {
         net.download_error(0, &sha256).as_deref(),
         Some(error.as_str())
     );
-    assert!(std::fs::read_dir(&cache).unwrap().all(|entry| {
-        !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .contains(".tmp-")
-    }));
+    assert!(!has_staging_file(&cache));
 
     drop(net);
     let _ = std::fs::remove_dir_all(cache);

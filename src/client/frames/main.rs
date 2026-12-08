@@ -1,9 +1,10 @@
 //! Root view shared by desktop and mobile: the shared state/types plus the
 //! per-responsibility child modules.
-use gpui::{FocusHandle, ListState};
 #[cfg(feature = "desktop")]
 use gpui::AnyWindowHandle;
+use gpui::{FocusHandle, ListState};
 use std::cell::Cell;
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 use uuid::Uuid;
@@ -117,6 +118,10 @@ pub struct MainView {
     theme_edit: Option<settings::ThemeEditDraft>,
     /// Last failure of a settings toggle that writes the config.
     settings_error: Option<String>,
+    /// Checked blobs in the Memory page's cache tree, by SHA-256.
+    cache_selection: HashSet<String>,
+    /// Expanded nodes of that tree, keyed by a stable node path.
+    cache_expanded: HashSet<String>,
     /// Right-side settings drawer.
     menu_open: bool,
     menu_anim: Tween,

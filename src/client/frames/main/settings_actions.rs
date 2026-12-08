@@ -4,9 +4,7 @@ use gpui::{Context, Window};
 use std::time::Instant;
 
 use crate::client::animation::{AnimationSpec, Easing};
-use crate::client::config::{
-    ClientConfig, UpdateChannel, WindowBackground, sanitize_file_stem,
-};
+use crate::client::config::{ClientConfig, UpdateChannel, WindowBackground, sanitize_file_stem};
 use crate::client::frames::settings::{self, SettingsPage};
 use crate::client::net::NetGlobal;
 use crate::client::theme::Theme;
@@ -273,6 +271,50 @@ impl MainView {
                 crate::client::update::start(channel);
             }
         }
+        cx.notify();
+    }
+
+    /// Expands or collapses one node of the Memory page's cache tree.
+    pub fn toggle_cache_node(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.cache_expanded.remove(&key) {
+            self.cache_expanded.insert(key);
+        }
+        cx.notify();
+    }
+
+    /// Checks or unchecks every digest in one tree node. A node that was
+    /// fully selected clears; a partial or empty one selects all.
+    pub fn toggle_cache_selection(&mut self, hashes: Vec<String>, cx: &mut Context<Self>) {
+        let all_selected = !hashes.is_empty()
+            && hashes
+                .iter()
+                .all(|hash| self.cache_selection.contains(hash));
+        for hash in hashes {
+            if all_selected {
+                self.cache_selection.remove(&hash);
+            } else {
+                self.cache_selection.insert(hash);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Deletes the checked blobs from the cache and refreshes the tree.
+    pub fn delete_cache_selection(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.cache_selection.is_empty() {
+            return;
+        }
+        let hashes = self.cache_selection.iter().cloned().collect::<Vec<_>>();
+        let deleted = cx.global::<NetGlobal>().net.delete_cached_files(&hashes);
+        self.cache_selection.clear();
+        self.settings_error = deleted
+            .error
+            .map(|error| format!("failed to delete cached files: {error}"));
         cx.notify();
     }
 

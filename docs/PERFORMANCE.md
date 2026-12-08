@@ -1226,6 +1226,29 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   nick/timestamp use their own font size as the line height with 1 px padding,
   so each vertical gap stays at or below a fifth of a line.
 
+**P3.8 — sharded cache and the memory tree (product change, landed).**
+- Downloaded blobs now live osu!-style under `cache/AA/BB/<sha256>`, where `AA`
+  and `BB` are the first four hex characters of the digest
+  (`net/cache.rs::sharded_path`). Each directory holds at most a few hundred
+  entries, which keeps `readdir` cheap on Android's FUSE storage; staging
+  `.tmp-<server>-<sha256>.part` and `.upload-part` files live in the same shard,
+  so finishing renames stay on one filesystem. `cached_file` still answers for
+  the flat `cache/<sha256>` layout of older builds and moves the blob into its
+  shard on first use; a failed move keeps serving the legacy path.
+- The Memory page paints `Server → Images/Videos/Audio/Files → name (size)`
+  from a scan of the cache root that runs at startup on a detached thread
+  (`NetState::start_cache_analysis`). Names, kinds and owners come from the
+  cached chat messages, chat/member avatars and attachment extensions; a blob
+  no cached message references any more is listed in a final "not linked"
+  group instead of being hidden. The result is memoized in `NetState` and the
+  UI picks it up through the existing 500 ms revision poll; deleting prunes the
+  memoized tree, removes empty shard directories and records the missing paths
+  in `path_cache` so the chat tiles show a download badge again.
+- Servers are keyed by `server-<index>` and `unlinked`, so expansion and
+  checkbox state survive a rescan. Checkboxes are tri-state (none/some/all) and
+  a parent row checks every digest underneath it; the Delete button acts on the
+  checked set and reports the freed bytes.
+
 **P4 — list virtualization and history cap (large).**
 - Windowed chat list and message list. **Done:** both use `ListState`, keep
   tail-following for new messages, and splice prepended history pages without
@@ -1267,6 +1290,8 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
 | `src/client/net.rs` | per-frame locks, `Arc` snapshots, history growth |
 | `src/client/avatar.rs`, `path_cache.rs` | avatar/file TTL caching |
 | `src/client/net/stream.rs` | loopback Range server for progressive video |
+| `src/client/net/cache.rs` | sharded cache paths, startup scan and the memory tree |
+| `src/client/frames/settings/memory.rs` | auto-download presets and the cached-file tree |
 | `src/client/frames/media_viewer/transform.rs` | zoom/pan/rotation math and rotated thumbnails |
 | `src/client/app.rs`, `mobile.rs` | Android startup, window options |
 | `android/app/src/main/java/dev/gpui/mobile/GpuiActivity.java` | install intent, video frame/duration JNI helpers |

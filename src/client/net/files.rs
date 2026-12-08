@@ -11,6 +11,7 @@ use crate::client::config::sanitize_file_stem;
 use crate::client::path_cache;
 use crate::protocol::{FILE_CHUNK_SIZE, MAX_FILE_SIZE, SHA256_HEX_LEN};
 
+use super::cache::{sharded_path, staging_path};
 use super::*;
 
 impl NetState {
@@ -94,9 +95,24 @@ impl NetState {
         if !is_sha256_hex(sha256) {
             return None;
         }
-        let path = self.cache_dir.join(sha256);
+        let path = sharded_path(&self.cache_dir, sha256);
         if path_cache::exists(&path) {
             return Some(path);
+        }
+        // Pre-sharding builds stored the blob directly in `cache/`. Move it
+        // into its shard on first use; if the move fails (read-only store,
+        // Windows sharing), keep serving the old path.
+        let legacy = self.cache_dir.join(sha256);
+        if path_cache::exists(&legacy) {
+            if let Some(parent) = path.parent()
+                && std::fs::create_dir_all(parent).is_ok()
+                && std::fs::rename(&legacy, &path).is_ok()
+            {
+                path_cache::record(&legacy, false);
+                path_cache::record(&path, true);
+                return Some(path);
+            }
+            return Some(legacy);
         }
         self.local_files
             .lock()
@@ -398,9 +414,16 @@ impl NetState {
             return true;
         }
 
-        let staging = self
-            .cache_dir
-            .join(format!(".tmp-{server_index}-{sha256}.part"));
+        let staging = staging_path(&self.cache_dir, server_index, sha256);
+        if let Some(parent) = staging.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            self.file_errors.lock().unwrap().insert(
+                (server_index, sha256.to_string()),
+                format!("create cache directory: {err}"),
+            );
+            return false;
+        }
         if let Err(err) = OpenOptions::new()
             .create(true)
             .write(true)
@@ -705,7 +728,14 @@ impl NetState {
 
         let staging = job.staging.clone();
         let sha256 = job.sha256.clone();
-        let final_path = self.cache_dir.join(&sha256);
+        let final_path = sharded_path(&self.cache_dir, &sha256);
+        if let Some(parent) = final_path.parent()
+            && let Err(err) = std::fs::create_dir_all(parent)
+        {
+            let _ = std::fs::remove_file(&staging);
+            downloads.remove(position);
+            return Err(format!("create cache directory: {err}"));
+        }
         if final_path.exists() {
             let _ = std::fs::remove_file(&final_path);
         }
@@ -784,11 +814,11 @@ fn write_atomic(path: &Path, bytes: &[u8]) {
     }
 }
 
-/// Copies a just-uploaded file into `cache/<sha256>` on a detached thread, so
-/// the sender still has its attachment after a restart. Any failure is
-/// harmless: the file is downloaded from the server later.
+/// Copies a just-uploaded file into `cache/AA/BB/<sha256>` on a detached
+/// thread, so the sender still has its attachment after a restart. Any
+/// failure is harmless: the file is downloaded from the server later.
 fn copy_uploaded_file(cache_dir: &Path, source: &Path, sha256: &str) {
-    let final_path = cache_dir.join(sha256);
+    let final_path = sharded_path(cache_dir, sha256);
     if final_path.exists() {
         path_cache::record(&final_path, true);
         return;
@@ -796,9 +826,12 @@ fn copy_uploaded_file(cache_dir: &Path, source: &Path, sha256: &str) {
 
     // Must not look like a digest, so `cached_file` never returns a partial
     // file while the copy is running.
-    let staging = cache_dir.join(format!("{sha256}.upload-part"));
+    let Some(shard) = final_path.parent() else {
+        return;
+    };
+    let staging = shard.join(format!("{sha256}.upload-part"));
     let result = (|| -> std::io::Result<()> {
-        std::fs::create_dir_all(cache_dir)?;
+        std::fs::create_dir_all(shard)?;
         std::fs::copy(source, &staging)?;
         if final_path.exists() {
             let _ = std::fs::remove_file(&final_path);
@@ -823,7 +856,7 @@ pub(super) fn should_auto_download(size: Option<u64>, limit: u64) -> bool {
 }
 
 /// Lowercase hex SHA-256 digest, the only form the server stores.
-fn is_sha256_hex(value: &str) -> bool {
+pub(super) fn is_sha256_hex(value: &str) -> bool {
     value.len() == SHA256_HEX_LEN
         && value
             .bytes()

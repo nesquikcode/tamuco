@@ -1,8 +1,6 @@
 //! Frame rendering for the root view plus the status bar, hex helper and
 //! background status-refresh poll it uses.
-use gpui::{
-    AsyncApp, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px,
-};
+use gpui::{AsyncApp, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -383,6 +381,8 @@ impl Render for MainView {
                 page,
                 self.theme_edit.as_ref(),
                 self.settings_error.as_deref(),
+                &self.cache_expanded,
+                &self.cache_selection,
                 appear,
                 cx,
             ));
@@ -460,6 +460,8 @@ impl Render for MainView {
                         *page,
                         self.theme_edit.as_ref(),
                         self.settings_error.as_deref(),
+                        &self.cache_expanded,
+                        &self.cache_selection,
                         closing_appear,
                         cx,
                     ));
@@ -497,9 +499,7 @@ impl Render for MainView {
         }
 
         if let Some(viewer) = self.media_viewer.as_ref() {
-            root = root.child(media_viewer::render(
-                viewer, &theme, layout, now, &net, cx,
-            ));
+            root = root.child(media_viewer::render(viewer, &theme, layout, now, &net, cx));
         }
 
         if let Some(menu) = self.context_menu {
