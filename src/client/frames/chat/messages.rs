@@ -353,17 +353,17 @@ fn pending_row(
     let avatar_size = message_avatar_size(theme);
     let avatar_gap = theme.metrics.small_spacing;
     let bubble_max_width = (max_message_width - avatar_size - avatar_gap).max(96.0);
+    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px(0.0))
+        .gap(px((text_padding * 0.75).max(4.0)))
         .max_w(px(bubble_max_width))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.message_own.rgba());
 
     let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
     let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
-    let text_padding = (theme.metrics.spacing - 2.0).max(4.0);
     let text = message.content.text.trim();
     let text_width = if text.is_empty() {
         0.0
@@ -384,7 +384,8 @@ fn pending_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .py(px(1.0))
+                .pt(px(text_padding))
+                .pb(px(0.0))
                 .min_w(px(0.0))
                 .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
                 .text_size(px(message_font_size))
@@ -408,9 +409,16 @@ fn pending_row(
         ));
     }
 
+    let status_top_padding = if text.is_empty() && message.attachments.is_empty() {
+        text_padding
+    } else {
+        0.0
+    };
     bubble = bubble.child(
         div()
-            .p(px(1.0))
+            .px(px(text_padding))
+            .pt(px(status_top_padding))
+            .pb(px(text_padding))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -656,6 +664,9 @@ fn message_row(
     // media. Any other message keeps the usual timestamp row.
     let overlay_time =
         (media_only(&message.attachments) && !time_label.is_empty()).then_some(time_label.as_str());
+    // Everything but an overlay keeps a separate timestamp row under the text,
+    // pushed to the bottom-right corner of the bubble.
+    let has_time_row = !time_label.is_empty() && overlay_time.is_none();
     // Reserve room for the timestamp even when the message itself is short,
     // so it never wraps or gets clipped at the bubble edge. An overlaid
     // timestamp does not widen the bubble.
@@ -678,12 +689,13 @@ fn message_row(
 
     // The author's nickname sits inside the bubble, above the text, in the
     // same small face as the timestamp. Only the first message of a run
-    // carries it, and own messages never do.
+    // carries it, and own messages never do. Its top inset matches the
+    // horizontal one, so the nick does not hug the rounded corner.
     if starts_group && !own {
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .pt(px(1.0))
+                .pt(px(text_padding))
                 .pb(px(0.0))
                 .line_height(px(time_font_size))
                 .text_size(px(time_font_size))
@@ -694,14 +706,24 @@ fn message_row(
 
     if !text.is_empty() {
         // With a nick above it the text starts right under the nick; the line
-        // box already supplies half of the visual leading. Without a nick a
-        // pixel keeps the first line off the rounded corner.
-        let top_padding = if starts_group && !own { 0.0 } else { 1.0 };
+        // box already supplies half of the visual leading. Without a nick the
+        // text keeps the same inset from the top edge as from the sides. The
+        // bottom edge only pads when no timestamp row follows.
+        let top_padding = if starts_group && !own {
+            0.0
+        } else {
+            text_padding
+        };
+        let bottom_padding = if has_time_row || !message.attachments.is_empty() {
+            0.0
+        } else {
+            text_padding
+        };
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
                 .pt(px(top_padding))
-                .pb(px(1.0))
+                .pb(px(bottom_padding))
                 .min_w(px(0.0))
                 .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
                 .text_size(px(message_font_size))
@@ -728,13 +750,22 @@ fn message_row(
         ));
     }
 
-    if !time_label.is_empty() && overlay_time.is_none() {
+    if has_time_row {
+        // A timestamp alone in the bubble still keeps the same inset on top;
+        // under a nick/text/media the row gap already supplies it.
+        let top_padding =
+            if !text.is_empty() || !message.attachments.is_empty() || (starts_group && !own) {
+                0.0
+            } else {
+                text_padding
+            };
         bubble = bubble.child(
             div()
                 .flex()
                 .justify_end()
                 .px(px(text_padding))
-                .pb(px(1.0))
+                .pt(px(top_padding))
+                .pb(px(text_padding))
                 .line_height(px(time_font_size))
                 .text_size(px(time_font_size))
                 .text_color(if own {
