@@ -15,7 +15,7 @@ mod controls;
 mod render;
 mod video_backend;
 
-pub use collect::{collect_media, MediaItem};
+pub use collect::{MediaItem, collect_media};
 pub use render::render;
 
 use std::cell::Cell;
@@ -80,11 +80,7 @@ impl MediaViewer {
     }
 
     pub fn is_animating(&self, now: Instant) -> bool {
-        self.anim.is_animating(now)
-            || self
-                .video
-                .as_ref()
-                .is_some_and(|video| video.is_playing())
+        self.anim.is_animating(now) || self.video.as_ref().is_some_and(|video| video.is_playing())
     }
 
     pub fn finished(&self, now: Instant) -> bool {
@@ -108,7 +104,7 @@ impl MediaViewer {
             return false;
         }
         self.index = next;
-        self.video = None;
+        self.stop_video();
         true
     }
 
@@ -117,8 +113,16 @@ impl MediaViewer {
             return;
         }
         self.closing = true;
-        self.video = None;
+        self.stop_video();
         self.anim.animate_to_with(0.0, now, self.spec);
+    }
+
+    /// Stops and releases the current video. Closing, switching items and the
+    /// viewer itself all funnel through here so no backend survives its viewer.
+    fn stop_video(&mut self) {
+        if let Some(mut video) = self.video.take() {
+            video.stop();
+        }
     }
 
     pub fn video(&self) -> Option<&MediaVideo> {
@@ -133,21 +137,21 @@ impl MediaViewer {
     /// advances its playback clock. Called once per frame before painting.
     pub fn sync(&mut self, net: &NetState, now: Instant) {
         if self.closing {
-            self.video = None;
+            self.stop_video();
             return;
         }
         let Some(item) = self.items.get(self.index) else {
-            self.video = None;
+            self.stop_video();
             return;
         };
         if !item.video {
-            self.video = None;
+            self.stop_video();
             return;
         }
 
         let Some(path) = net.cached_file(&item.sha256) else {
             // The embedded preview stays visible until the download finishes.
-            self.video = None;
+            self.stop_video();
             return;
         };
 
@@ -163,6 +167,14 @@ impl MediaViewer {
             #[cfg(target_os = "android")]
             video.ensure_surface(self.video_bounds.get());
         }
+    }
+}
+
+impl Drop for MediaViewer {
+    fn drop(&mut self) {
+        // Every close path eventually drops the viewer; stop the video here too
+        // so no platform player can outlive it.
+        self.stop_video();
     }
 }
 
@@ -249,6 +261,15 @@ impl MediaVideo {
         self.backend.pause();
     }
 
+    /// Fully stops the platform player. Unlike `pause`, this releases the
+    /// decoder and its audio track, so a viewer that closes mid-playback cannot
+    /// keep playing sound in the background.
+    pub fn stop(&mut self) {
+        self.playing = false;
+        self.last_tick = None;
+        self.backend.stop();
+    }
+
     pub fn toggle(&mut self, now: Instant) {
         if self.playing {
             self.pause();
@@ -261,9 +282,8 @@ impl MediaVideo {
         if self.duration.is_zero() {
             return;
         }
-        let target = Duration::from_secs_f32(
-            self.duration.as_secs_f32() * fraction.clamp(0.0, 1.0),
-        );
+        let target =
+            Duration::from_secs_f32(self.duration.as_secs_f32() * fraction.clamp(0.0, 1.0));
         self.position = target;
         if let Err(err) = self.backend.seek(target, self.playing) {
             self.playing = false;
@@ -276,14 +296,15 @@ impl MediaVideo {
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
-        self.backend
-            .set_muted(muted, self.position, self.playing);
+        self.backend.set_muted(muted, self.position, self.playing);
     }
 
     pub fn sync(&mut self, now: Instant) {
         if self.playing {
             if let Some(last) = self.last_tick {
-                self.position = self.position.saturating_add(now.saturating_duration_since(last));
+                self.position = self
+                    .position
+                    .saturating_add(now.saturating_duration_since(last));
             }
             self.last_tick = Some(now);
 

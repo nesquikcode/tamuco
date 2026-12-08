@@ -92,6 +92,13 @@ impl Backend {
 
     pub fn sync(&mut self) {}
 
+    /// Kills the decoder and the audio process. The viewer calls this before
+    /// dropping the video so closing the player never leaves `ffplay` running.
+    pub fn stop(&mut self) {
+        self.stop_frames();
+        self.stop_audio();
+    }
+
     fn start_frames(&mut self, position: Duration) -> Result<(), String> {
         let mut command = Command::new("ffmpeg");
         command
@@ -214,8 +221,7 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        self.stop_frames();
-        self.stop_audio();
+        self.stop();
     }
 }
 

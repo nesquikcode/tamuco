@@ -2,8 +2,9 @@
 //!
 //! On Windows this uses MCI (`winmm.dll`), which is available without an extra
 //! crate and supports the common MP3/WAV files a chat is likely to receive.
-//! Other platforms currently report that playback is unavailable; the chat
-//! still renders the compact player and lets the user open the downloaded file.
+//! Android goes through the platform `MediaPlayer` in `gpui-mobile`'s audio
+//! package. Other platforms report that playback is unavailable; the chat still
+//! renders the compact player and lets the user open the downloaded file.
 
 use std::{
     path::{Path, PathBuf},
@@ -18,19 +19,23 @@ pub struct AudioPlayer {
     duration: Duration,
     position: Duration,
     playing: bool,
+    /// Platform decoder/handle. It owns the MCI alias on Windows and the
+    /// `MediaPlayer` on Android, and stops playback when dropped.
+    engine: imp::Engine,
 }
 
 impl AudioPlayer {
     /// Opens a cached attachment for playback. `name` supplies the extension
     /// because cached files are named by their SHA-256 digest.
     pub fn open(path: &Path, name: &str) -> Result<Self, String> {
-        imp::open(path, name)?;
-        let duration = imp::duration().unwrap_or_default();
+        let engine = imp::Engine::open(path, name)?;
+        let duration = engine.duration().unwrap_or_default();
         Ok(Self {
             path: path.to_path_buf(),
             duration,
             position: Duration::ZERO,
             playing: false,
+            engine,
         })
     }
 
@@ -62,13 +67,13 @@ impl AudioPlayer {
         if self.position >= self.duration && self.duration > Duration::ZERO {
             self.seek(Duration::ZERO)?;
         }
-        imp::play()?;
+        self.engine.play()?;
         self.playing = true;
         Ok(())
     }
 
     pub fn pause(&mut self) -> Result<(), String> {
-        imp::pause()?;
+        self.engine.pause()?;
         self.playing = false;
         self.sync();
         Ok(())
@@ -84,10 +89,10 @@ impl AudioPlayer {
 
     pub fn seek(&mut self, position: Duration) -> Result<(), String> {
         let position = position.min(self.duration);
-        imp::seek(position)?;
+        self.engine.seek(position)?;
         self.position = position;
         if self.playing {
-            imp::play()?;
+            self.engine.play()?;
         }
         Ok(())
     }
@@ -95,18 +100,12 @@ impl AudioPlayer {
     /// Refreshes the cached position. Called from the UI frame loop, not from
     /// the network thread.
     pub fn sync(&mut self) {
-        if let Some(position) = imp::position() {
+        if let Some(position) = self.engine.position() {
             self.position = position;
         }
         if self.playing && self.duration > Duration::ZERO && self.position >= self.duration {
             self.playing = false;
         }
-    }
-}
-
-impl Drop for AudioPlayer {
-    fn drop(&mut self) {
-        imp::close();
     }
 }
 
@@ -167,7 +166,7 @@ mod imp {
         path.to_string_lossy().replace('"', "'")
     }
 
-    pub fn open(path: &Path, name: &str) -> Result<(), String> {
+    fn open(path: &Path, name: &str) -> Result<(), String> {
         close();
         let path = quoted(path);
         let extension = Path::new(name)
@@ -197,64 +196,149 @@ mod imp {
         Ok(())
     }
 
-    pub fn duration() -> Option<Duration> {
+    fn duration() -> Option<Duration> {
         let value = command(&format!("status {ALIAS} length")).ok()?;
         let millis = value.trim().parse::<u64>().ok()?;
         Some(Duration::from_millis(millis))
     }
 
-    pub fn position() -> Option<Duration> {
+    fn position() -> Option<Duration> {
         let value = command(&format!("status {ALIAS} position")).ok()?;
         let millis = value.trim().parse::<u64>().ok()?;
         Some(Duration::from_millis(millis))
     }
 
-    pub fn play() -> Result<(), String> {
+    fn play() -> Result<(), String> {
         command(&format!("play {ALIAS}")).map(|_| ())
     }
 
-    pub fn pause() -> Result<(), String> {
+    fn pause() -> Result<(), String> {
         command(&format!("pause {ALIAS}")).map(|_| ())
     }
 
-    pub fn seek(position: Duration) -> Result<(), String> {
+    fn seek(position: Duration) -> Result<(), String> {
         command(&format!("seek {ALIAS} to {}", position.as_millis())).map(|_| ())
     }
 
-    pub fn close() {
+    fn close() {
         let _ = command(&format!("close {ALIAS}"));
+    }
+
+    /// Owns the single MCI alias. MCI has one global alias, so one chat audio
+    /// player is alive at a time, which is what the chat UI enforces.
+    pub struct Engine;
+
+    impl Engine {
+        pub fn open(path: &Path, name: &str) -> Result<Self, String> {
+            open(path, name)?;
+            Ok(Self)
+        }
+
+        pub fn duration(&self) -> Option<Duration> {
+            duration()
+        }
+
+        pub fn position(&self) -> Option<Duration> {
+            position()
+        }
+
+        pub fn play(&self) -> Result<(), String> {
+            play()
+        }
+
+        pub fn pause(&self) -> Result<(), String> {
+            pause()
+        }
+
+        pub fn seek(&self, position: Duration) -> Result<(), String> {
+            seek(position)
+        }
+    }
+
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            close();
+        }
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "android")]
 mod imp {
     use std::{path::Path, time::Duration};
 
-    pub fn open(_path: &Path, _name: &str) -> Result<(), String> {
-        Err("audio playback is not implemented on this platform yet".to_string())
+    use gpui_mobile::packages::audio::AudioPlayer as PlatformPlayer;
+
+    /// Owns one Android `MediaPlayer` through `gpui-mobile`. The cached file has
+    /// no extension (it is named by its digest), but `MediaPlayer` sniffs the
+    /// container from the bytes, so the path is passed as-is.
+    pub struct Engine {
+        player: PlatformPlayer,
     }
 
-    pub fn duration() -> Option<Duration> {
-        None
-    }
+    impl Engine {
+        pub fn open(path: &Path, _name: &str) -> Result<Self, String> {
+            let player = PlatformPlayer::new()?;
+            player.set_file_path(&path.to_string_lossy())?;
+            Ok(Self { player })
+        }
 
-    pub fn position() -> Option<Duration> {
-        None
-    }
+        pub fn duration(&self) -> Option<Duration> {
+            self.player
+                .duration()
+                .ok()
+                .filter(|millis| *millis > 0)
+                .map(Duration::from_millis)
+        }
 
-    pub fn play() -> Result<(), String> {
-        Err("audio playback is not implemented on this platform yet".to_string())
-    }
+        pub fn position(&self) -> Option<Duration> {
+            self.player.position().ok().map(Duration::from_millis)
+        }
 
-    pub fn pause() -> Result<(), String> {
-        Err("audio playback is not implemented on this platform yet".to_string())
-    }
+        pub fn play(&self) -> Result<(), String> {
+            self.player.play()
+        }
 
-    pub fn seek(_position: Duration) -> Result<(), String> {
-        Err("audio playback is not implemented on this platform yet".to_string())
-    }
+        pub fn pause(&self) -> Result<(), String> {
+            self.player.pause()
+        }
 
-    pub fn close() {}
+        pub fn seek(&self, position: Duration) -> Result<(), String> {
+            self.player.seek(position.as_millis() as u64)
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "android")))]
+mod imp {
+    use std::{path::Path, time::Duration};
+
+    pub struct Engine;
+
+    impl Engine {
+        pub fn open(_path: &Path, _name: &str) -> Result<Self, String> {
+            Err("audio playback is not implemented on this platform yet".to_string())
+        }
+
+        pub fn duration(&self) -> Option<Duration> {
+            None
+        }
+
+        pub fn position(&self) -> Option<Duration> {
+            None
+        }
+
+        pub fn play(&self) -> Result<(), String> {
+            Err("audio playback is not implemented on this platform yet".to_string())
+        }
+
+        pub fn pause(&self) -> Result<(), String> {
+            Err("audio playback is not implemented on this platform yet".to_string())
+        }
+
+        pub fn seek(&self, _position: Duration) -> Result<(), String> {
+            Err("audio playback is not implemented on this platform yet".to_string())
+        }
+    }
 }
 
 /// Formats a media position as `m:ss`, or `--:--` when it is unknown.

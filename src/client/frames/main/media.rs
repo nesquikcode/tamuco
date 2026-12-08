@@ -76,7 +76,11 @@ impl MainView {
     /// Starts or pauses the current video.
     pub fn media_toggle_playback(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if let Some(video) = self.media_viewer.as_mut().and_then(|viewer| viewer.video_mut()) {
+        if let Some(video) = self
+            .media_viewer
+            .as_mut()
+            .and_then(|viewer| viewer.video_mut())
+        {
             video.toggle(now);
             cx.notify();
         }
@@ -84,7 +88,11 @@ impl MainView {
 
     /// Mutes or unmutes the current video.
     pub fn media_toggle_mute(&mut self, cx: &mut Context<Self>) {
-        if let Some(video) = self.media_viewer.as_mut().and_then(|viewer| viewer.video_mut()) {
+        if let Some(video) = self
+            .media_viewer
+            .as_mut()
+            .and_then(|viewer| viewer.video_mut())
+        {
             video.set_muted(!video.is_muted());
             cx.notify();
         }
@@ -93,7 +101,11 @@ impl MainView {
     /// Seeks the current video to a fraction of its duration.
     pub fn media_seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let now = Instant::now();
-        if let Some(video) = self.media_viewer.as_mut().and_then(|viewer| viewer.video_mut()) {
+        if let Some(video) = self
+            .media_viewer
+            .as_mut()
+            .and_then(|viewer| viewer.video_mut())
+        {
             video.seek_fraction(fraction, now);
             cx.notify();
         }
@@ -109,7 +121,7 @@ impl MainView {
         cx.notify();
     }
 
-    fn step_media(&mut self, delta: isize, cx: &mut Context<Self>) {
+    pub(crate) fn step_media(&mut self, delta: isize, cx: &mut Context<Self>) {
         let changed = self
             .media_viewer
             .as_mut()
@@ -154,7 +166,12 @@ impl MainView {
     }
 
     /// Arrow keys, Escape, Space and M while the viewer is open.
-    pub(super) fn media_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn media_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.keystroke.modifiers.control
             || event.keystroke.modifiers.alt
             || event.keystroke.modifiers.platform

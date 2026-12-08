@@ -1157,6 +1157,40 @@ across `GPUI_SKIP=quads` runs without a rebuild per hypothesis.
   thumbnails; the `size_chip` helper still serves the composer and the video
   duration badge.
 
+**P3.6 - viewer sizing, playback and teardown (product change, landed).**
+- The fullscreen viewer no longer reserves a column for the navigation arrows.
+  The media box is the largest rectangle that fits the pane width and the
+  height left between the close/counter row and the video controls, using
+  `min(fit_width, fit_height)`, so a wide video spans the whole width, a tall
+  video spans the whole height, and the source aspect ratio is never
+  stretched. Arrow buttons are replaced by invisible edge strips inside the
+  media rectangle (18% of its width, clamped to 44-110 px): the left strip
+  goes back, the right strip advances, and the backdrop outside the picture
+  still closes the viewer.
+- Android chat audio plays through `gpui_mobile::packages::audio::AudioPlayer`
+  (the same `MediaPlayer` the video player uses). `client/audio.rs` now holds
+  the platform player in an `Engine` instead of the old "not implemented on
+  this platform" stub, maps duration/position/seek to milliseconds, and drops
+  the engine on stop; Windows MCI is unchanged.
+- The video timeline seeks on press *and* while dragged. A press seeks at once
+  (`on_mouse_down`), then window-level listeners follow `MouseMoveEvent` with
+  the left button held, and a `TouchDragEvent` claimed at the start position
+  does the same for fingers. A `Cell<bool>` gate stops a drag that merely
+  passes over the slider from seeking.
+- Volume keys: `GpuiActivity.dispatchKeyEvent` used to return
+  `super.dispatchKeyEvent` for VOLUME_UP/DOWN/MUTE, which is NativeActivity and
+  forwards them to the Rust input queue, so the rocker changed nothing. It now
+  calls `AudioManager.adjustStreamVolume(STREAM_MUSIC, ...)` itself on every
+  key-down (auto-repeat included) and consumes the event.
+- Teardown: `MediaViewer` funnels closing, switching items, the per-frame
+  `sync` and its own `Drop` through `stop_video`; `MediaVideo::stop` asks the
+  backend to stop; both backends now release deterministically instead of
+  relying on a late `Drop`. Android pauses and calls `VideoPlayer::dispose()`
+  (surface removed, `MediaPlayer` released) and only drops its cached platform
+  handle, because the player owns the same `Arc`; desktop kills the `ffmpeg`
+  decoder and the `ffplay` audio child. Closing the viewer mid-playback no
+  longer leaves sound running.
+
 **P4 — list virtualization and history cap (large).**
 - Windowed chat list and message list. **Done:** both use `ListState`, keep
   tail-following for new messages, and splice prepended history pages without

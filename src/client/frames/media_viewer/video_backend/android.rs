@@ -89,6 +89,24 @@ impl Backend {
 
     pub fn sync(&mut self) {}
 
+    /// Stops playback, detaches the native surface and releases the
+    /// `MediaPlayer`. Dropping the player alone releases it, but this runs
+    /// `pause`/`stop`/`release` deterministically: closing the viewer while a
+    /// video is playing used to leave its audio running until the process was
+    /// killed.
+    pub fn stop(&mut self) {
+        if let Some(mut player) = self.player.take() {
+            let _ = player.pause();
+            // `dispose` hides the platform surface through the player's own
+            // handle and releases the `MediaPlayer`. Our cached handle is the
+            // same `Arc`, so only drop it: calling `dispose` on it as well
+            // would hit the view twice.
+            let _ = player.dispose();
+        }
+        self.surface = None;
+        self.applied = None;
+    }
+
     pub fn ensure_surface(&mut self, bounds: (f32, f32, f32, f32)) {
         let Some(player) = self.player.as_mut() else {
             return;
@@ -122,9 +140,6 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
-        // Dropping the player releases the MediaPlayer; its own `Drop`
-        // calls `dispose()`, so calling it here too would double-dispose.
-        self.player = None;
-        self.surface = None;
+        self.stop();
     }
 }

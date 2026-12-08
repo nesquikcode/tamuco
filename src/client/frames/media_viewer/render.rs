@@ -3,9 +3,7 @@
 
 use super::*;
 
-use gpui::{
-    ClickEvent, Context, ObjectFit, Rgba, StyledImage, div, img, prelude::*, px,
-};
+use gpui::{ClickEvent, Context, ObjectFit, Rgba, StyledImage, div, img, prelude::*, px};
 
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
@@ -16,7 +14,7 @@ use crate::client::thumbnail;
 #[cfg(target_os = "android")]
 use gpui_mobile::components::platform_view_element::platform_view_element;
 
-use super::controls::{arrow_button, close_button, counter_chip, video_controls};
+use super::controls::{close_button, counter_chip, video_controls};
 
 /// Paints the fullscreen viewer over the whole application root.
 pub fn render(
@@ -35,11 +33,14 @@ pub fn render(
     let width = layout.width.max(1.0);
     let height = layout.height.max(1.0);
     let margin = theme.metrics.spacing.max(12.0);
-    let arrow = if width < 520.0 { 38.0 } else { 46.0 };
-    let side = arrow + margin;
     let top_reserved = theme.metrics.small_font_size * 3.0 + margin;
     let bottom_reserved = if item.video { 92.0 } else { margin };
-    let available_width = (width - side * 2.0).max(80.0);
+    // The navigation arrows are gone, so the media may use the whole pane
+    // width. The height budget starts below the close/counter row and ends
+    // above the video controls. `min` keeps the source aspect ratio: the tile
+    // is full width for wide media and full height for tall media, never
+    // stretched.
+    let available_width = (width - margin * 2.0).max(80.0);
     let available_height = (height - top_reserved - bottom_reserved).max(80.0);
 
     let aspect_width = f32::from(item.width.max(1));
@@ -155,6 +156,44 @@ pub fn render(
         );
     }
 
+    // Edge taps replace the arrow buttons: the left strip of the picture goes
+    // back, the right strip advances. The strips are invisible and live inside
+    // the media rectangle, so they never cover the backdrop's close-on-tap
+    // area outside the picture.
+    let strip = (media_width * 0.18).clamp(44.0, 110.0);
+    if viewer.index() > 0 {
+        media = media.child(
+            div()
+                .id("media-prev-zone")
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .w(px(strip))
+                .h_full()
+                .cursor_pointer()
+                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    view.step_media(-1, cx);
+                })),
+        );
+    }
+    if viewer.index() + 1 < viewer.len() {
+        media = media.child(
+            div()
+                .id("media-next-zone")
+                .absolute()
+                .top(px(0.0))
+                .right(px(0.0))
+                .w(px(strip))
+                .h_full()
+                .cursor_pointer()
+                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    view.step_media(1, cx);
+                })),
+        );
+    }
+
     let mut backdrop = div()
         .id("media-viewer-backdrop")
         .absolute()
@@ -173,35 +212,12 @@ pub fn render(
         }))
         .child(media);
 
-    if viewer.index() > 0 {
-        backdrop = backdrop.child(arrow_button(
-            theme,
-            true,
-            media_top,
-            media_height,
-            margin,
-            arrow,
-            cx,
-        ));
-    }
-    if viewer.index() + 1 < viewer.len() {
-        backdrop = backdrop.child(arrow_button(
-            theme,
-            false,
-            media_top,
-            media_height,
-            margin,
-            arrow,
-            cx,
-        ));
-    }
-
     backdrop = backdrop.child(counter_chip(theme, viewer.index() + 1, viewer.len()));
     backdrop = backdrop.child(close_button(theme, margin, cx));
 
     if item.video {
-        let controls_width = available_width.min(560.0).max(media_width);
-        let controls_left = (width - controls_width) * 0.5;
+        let controls_width = media_width;
+        let controls_left = media_left;
         let controls_top = media_top + media_height + theme.metrics.small_spacing;
         backdrop = backdrop.child(video_controls(
             theme,

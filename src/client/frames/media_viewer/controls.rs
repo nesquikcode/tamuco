@@ -1,60 +1,17 @@
-//! Viewer chrome: navigation arrows, counter, close button, video controls and
-//! the canvas-painted icons they use.
+//! Viewer chrome: counter, close button, video controls and the canvas-painted
+//! icons they use. Navigation lives in invisible edge strips painted by
+//! `render`, not in arrow buttons.
 
 use super::*;
 
 use gpui::{
-    Bounds, ClickEvent, Context, PathBuilder, Pixels, Rgba, Window, canvas, div, fill, point,
-    prelude::*, px, size,
+    Bounds, ClickEvent, Context, MouseButton, PathBuilder, Pixels, Rgba, Window, canvas, div, fill,
+    point, prelude::*, px, size,
 };
 
 use crate::client::audio;
 use crate::client::frames::main::MainView;
 use crate::client::theme::Theme;
-
-pub(super) fn arrow_button(
-    theme: &Theme,
-    left: bool,
-    media_top: f32,
-    media_height: f32,
-    margin: f32,
-    size_px: f32,
-    cx: &mut Context<MainView>,
-) -> gpui::AnyElement {
-    let color = theme.colors.text_primary.rgba();
-    let id = if left { "media-prev" } else { "media-next" };
-    let top = media_top + (media_height - size_px) * 0.5;
-    let base = div()
-        .id(id)
-        .absolute()
-        .top(px(top))
-        .w(px(size_px))
-        .h(px(size_px))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(with_alpha(gpui::black().into(), 0.55))
-        .cursor_pointer()
-        .hover(|style| style.bg(with_alpha(gpui::black().into(), 0.75)))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| paint_chevron(bounds, left, color, window),
-            )
-            .size(px(size_px * 0.45)),
-        );
-    // The two navigation handlers have different closure types, so the branch
-    // has to pick the whole element rather than an `if` expression argument.
-    let button = if left {
-        base.left(px(margin))
-            .on_click(cx.listener(MainView::media_prev))
-    } else {
-        base.right(px(margin))
-            .on_click(cx.listener(MainView::media_next))
-    };
-    button.into_any_element()
-}
 
 pub(super) fn counter_chip(theme: &Theme, index: usize, len: usize) -> gpui::AnyElement {
     div()
@@ -77,7 +34,11 @@ pub(super) fn counter_chip(theme: &Theme, index: usize, len: usize) -> gpui::Any
         .into_any_element()
 }
 
-pub(super) fn close_button(theme: &Theme, margin: f32, cx: &mut Context<MainView>) -> gpui::AnyElement {
+pub(super) fn close_button(
+    theme: &Theme,
+    margin: f32,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
     let color = theme.colors.text_primary.rgba();
     div()
         .id("media-close")
@@ -141,12 +102,18 @@ pub(super) fn video_controls(
             audio::format_time(position),
             audio::format_time(duration)
         ));
-    let mut play = icon_button(theme, "media-play", enabled, move |bounds, color, window| {
-        paint_play_pause(bounds, playing, color, window)
-    });
-    let mut mute = icon_button(theme, "media-mute", enabled, move |bounds, color, window| {
-        paint_speaker(bounds, muted, color, window)
-    });
+    let mut play = icon_button(
+        theme,
+        "media-play",
+        enabled,
+        move |bounds, color, window| paint_play_pause(bounds, playing, color, window),
+    );
+    let mut mute = icon_button(
+        theme,
+        "media-mute",
+        enabled,
+        move |bounds, color, window| paint_speaker(bounds, muted, color, window),
+    );
     if enabled {
         play = play.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
@@ -225,62 +192,137 @@ fn timeline_slider(
     bounds: Rc<Cell<(f32, f32)>>,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
-    let track = with_alpha(theme.colors.text_primary.rgba(), if enabled { 0.3 } else { 0.14 });
+    let track = with_alpha(
+        theme.colors.text_primary.rgba(),
+        if enabled { 0.3 } else { 0.14 },
+    );
     let fill_color = if enabled {
         theme.colors.accent.rgba()
     } else {
         theme.colors.text_muted.rgba()
     };
     let paint_bounds = Rc::clone(&bounds);
-    let mut slider = div()
-        .id("media-timeline")
-        .h(px(20.0))
-        .w_full()
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |element_bounds, _, window, _| {
-                    paint_bounds
-                        .set((f32::from(element_bounds.left()), f32::from(element_bounds.size.width)));
-                    paint_slider(element_bounds, fraction, track, fill_color, window);
-                },
-            )
-            .size_full(),
-        );
-    if enabled {
-        slider = slider
-            .cursor_pointer()
-            .on_click(cx.listener(move |view, event: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                let (left, width) = bounds.get();
-                if width > 0.0 {
-                    let fraction =
-                        ((f32::from(event.position().x) - left) / width).clamp(0.0, 1.0);
-                    view.media_seek_fraction(fraction, cx);
+    // Full element rectangle captured during paint. The drag listeners use it
+    // to tell whether a gesture started on the timeline.
+    let rect = Rc::new(Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)));
+    let paint_rect = Rc::clone(&rect);
+    // True between a press on the timeline and the pointer release, so a drag
+    // that merely passes over the slider does not seek.
+    let dragging = Rc::new(Cell::new(false));
+    let paint_dragging = Rc::clone(&dragging);
+    let view = cx.weak_entity();
+    let mut slider = div().id("media-timeline").h(px(20.0)).w_full().child(
+        canvas(
+            |_, _, _| (),
+            move |element_bounds, _, window, _| {
+                let left = f32::from(element_bounds.left());
+                let top = f32::from(element_bounds.top());
+                let width = f32::from(element_bounds.size.width);
+                let height = f32::from(element_bounds.size.height);
+                paint_bounds.set((left, width));
+                paint_rect.set((left, top, width, height));
+                if enabled {
+                    register_timeline_drag(
+                        window,
+                        &view,
+                        &paint_bounds,
+                        &paint_rect,
+                        &paint_dragging,
+                    );
                 }
-            }));
+                paint_slider(element_bounds, fraction, track, fill_color, window);
+            },
+        )
+        .size_full(),
+    );
+    if enabled {
+        let press_bounds = Rc::clone(&bounds);
+        let press_dragging = Rc::clone(&dragging);
+        slider = slider.cursor_pointer().on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
+                cx.stop_propagation();
+                press_dragging.set(true);
+                view.media_seek_fraction(
+                    fraction_at(&press_bounds, f32::from(event.position.x)),
+                    cx,
+                );
+            }),
+        );
     }
     slider.into_any_element()
 }
 
-fn paint_chevron(bounds: Bounds<Pixels>, left: bool, color: Rgba, window: &mut Window) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    let left_px = f32::from(bounds.left());
-    let top = f32::from(bounds.top());
-    let thickness = px((width * 0.11).max(1.5));
-    let (start_x, point_x) = if left {
-        (left_px + width * 0.64, left_px + width * 0.34)
-    } else {
-        (left_px + width * 0.36, left_px + width * 0.66)
-    };
+/// Registers per-frame window listeners that keep seeking while the pointer or
+/// a finger is dragged along the timeline. A plain `on_click` only fired on
+/// release, and touch drags never become clicks at all, so the slider ignored
+/// drags; these listeners see every move, including moves outside the element
+/// after the press.
+fn register_timeline_drag(
+    window: &mut Window,
+    view: &gpui::WeakEntity<MainView>,
+    bounds: &Rc<Cell<(f32, f32)>>,
+    rect: &Rc<Cell<(f32, f32, f32, f32)>>,
+    dragging: &Rc<Cell<bool>>,
+) {
+    let view_mouse = view.clone();
+    let bounds_mouse = Rc::clone(bounds);
+    let dragging_mouse = Rc::clone(dragging);
+    window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+        if phase != gpui::DispatchPhase::Bubble
+            || !dragging_mouse.get()
+            || event.pressed_button != Some(MouseButton::Left)
+        {
+            return;
+        }
+        let x = f32::from(event.position.x);
+        let _ = view_mouse.update(cx, |view, cx| {
+            view.media_seek_fraction(fraction_at(&bounds_mouse, x), cx)
+        });
+    });
 
-    let mut path = PathBuilder::stroke(thickness);
-    path.move_to(point(px(start_x), px(top + height * 0.22)));
-    path.line_to(point(px(point_x), px(top + height * 0.5)));
-    path.line_to(point(px(start_x), px(top + height * 0.78)));
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
+    let dragging_up = Rc::clone(dragging);
+    window.on_mouse_event(move |_: &gpui::MouseUpEvent, _, _, _| {
+        dragging_up.set(false);
+    });
+
+    let view_touch = view.clone();
+    let bounds_touch = Rc::clone(bounds);
+    let rect_touch = Rc::clone(rect);
+    window.on_mouse_event(move |event: &gpui::TouchDragEvent, phase, window, cx| {
+        if phase != gpui::DispatchPhase::Bubble {
+            return;
+        }
+        // The recognizer delivers every phase at the start position, so a
+        // gesture that began on the timeline stays ours for its whole life.
+        let (left, top, width, height) = rect_touch.get();
+        let x = f32::from(event.start_position.x);
+        let y = f32::from(event.start_position.y);
+        if x < left || x > left + width || y < top || y > top + height {
+            return;
+        }
+        match event.phase {
+            gpui::TouchPhase::Started => {
+                // Claim the touch drag so it does not turn into a pane scroll.
+                window.prevent_default();
+            }
+            gpui::TouchPhase::Moved => {
+                let x = f32::from(event.position.x);
+                let _ = view_touch.update(cx, |view, cx| {
+                    view.media_seek_fraction(fraction_at(&bounds_touch, x), cx)
+                });
+            }
+            gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => {}
+        }
+    });
+}
+
+fn fraction_at(bounds: &Rc<Cell<(f32, f32)>>, x: f32) -> f32 {
+    let (left, width) = bounds.get();
+    if width <= 0.0 {
+        0.0
+    } else {
+        ((x - left) / width).clamp(0.0, 1.0)
     }
 }
 
@@ -301,12 +343,7 @@ fn paint_close(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
     }
 }
 
-fn paint_play_pause(
-    bounds: Bounds<Pixels>,
-    playing: bool,
-    color: Rgba,
-    window: &mut Window,
-) {
+fn paint_play_pause(bounds: Bounds<Pixels>, playing: bool, color: Rgba, window: &mut Window) {
     let width = f32::from(bounds.size.width);
     let height = f32::from(bounds.size.height);
     let left = f32::from(bounds.left());
@@ -319,7 +356,10 @@ fn paint_play_pause(
         for x in [left + width * 0.30, left + width * 0.54] {
             window.paint_quad(
                 fill(
-                    Bounds::new(point(px(x), px(bar_top)), size(px(bar_width), px(bar_height))),
+                    Bounds::new(
+                        point(px(x), px(bar_top)),
+                        size(px(bar_width), px(bar_height)),
+                    ),
                     color,
                 )
                 .corner_radii(px(1.5)),
@@ -418,4 +458,25 @@ fn paint_slider(
         size(px(knob), px(knob)),
     );
     window.paint_quad(fill(knob_bounds, fill_color).corner_radii(px(knob / 2.0)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeline_fraction_clamps_to_the_track() {
+        let bounds = Rc::new(Cell::new((100.0, 200.0)));
+        assert_eq!(fraction_at(&bounds, 100.0), 0.0);
+        assert_eq!(fraction_at(&bounds, 200.0), 0.5);
+        assert_eq!(fraction_at(&bounds, 300.0), 1.0);
+        assert_eq!(fraction_at(&bounds, -50.0), 0.0);
+        assert_eq!(fraction_at(&bounds, 800.0), 1.0);
+    }
+
+    #[test]
+    fn unmeasured_timeline_reports_zero() {
+        let bounds = Rc::new(Cell::new((0.0, 0.0)));
+        assert_eq!(fraction_at(&bounds, 50.0), 0.0);
+    }
 }

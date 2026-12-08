@@ -8,6 +8,7 @@ import android.graphics.Bitmap;
 import android.media.AudioManager;
 import android.media.MediaMetadataRetriever;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -110,9 +111,12 @@ public class GpuiActivity extends GpuiInputActivity {
             case KeyEvent.KEYCODE_VOLUME_UP:
             case KeyEvent.KEYCODE_VOLUME_DOWN:
             case KeyEvent.KEYCODE_VOLUME_MUTE:
-                // Let the system handle volume keys (adjusts STREAM_MUSIC).
-                // Don't pass to NativeActivity's native input handler.
-                return super.dispatchKeyEvent(event);
+                // NativeActivity sends every key straight to the Rust input
+                // queue, so the hardware volume rocker never reached the
+                // system mixer. Adjust the music stream here and swallow the
+                // event on both down and up: the native side must not see it.
+                handleVolumeKey(event);
+                return true;
 
             case KeyEvent.KEYCODE_MEDIA_PLAY:
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
@@ -127,6 +131,44 @@ public class GpuiActivity extends GpuiInputActivity {
 
             default:
                 return super.dispatchKeyEvent(event);
+        }
+    }
+
+    /**
+     * Applies one hardware volume step to the music stream. Called for every
+     * key-down, including auto-repeat, so holding the rocker ramps the volume
+     * the way the system UI does.
+     */
+    private void handleVolumeKey(KeyEvent event) {
+        if (event.getAction() != KeyEvent.ACTION_DOWN) {
+            return;
+        }
+        AudioManager audio = (AudioManager) getSystemService(AUDIO_SERVICE);
+        if (audio == null) {
+            return;
+        }
+
+        int direction;
+        switch (event.getKeyCode()) {
+            case KeyEvent.KEYCODE_VOLUME_UP:
+                direction = AudioManager.ADJUST_RAISE;
+                break;
+            case KeyEvent.KEYCODE_VOLUME_DOWN:
+                direction = AudioManager.ADJUST_LOWER;
+                break;
+            default:
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) {
+                    return;
+                }
+                direction = AudioManager.ADJUST_TOGGLE_MUTE;
+                break;
+        }
+
+        try {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction,
+                    AudioManager.FLAG_SHOW_UI);
+        } catch (SecurityException | IllegalArgumentException e) {
+            Log.w("GpuiActivity", "volume adjustment rejected", e);
         }
     }
 
