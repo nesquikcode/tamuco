@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use super::attachments::{MEDIA_THUMBNAIL_SIZE, media_dimensions};
+use super::attachments::{
+    ATTACHMENT_GAP, MEDIA_THUMBNAIL_SIZE, album_row_layout, album_single_layout, media_dimensions,
+};
 use super::messages::{
     MESSAGE_GROUP_WINDOW_MS, WRAPPED_WIDTH_CACHE_CAPACITY, WrappedWidthCache, WrappedWidthKey,
     message_time_label, starts_message_group,
@@ -103,6 +105,54 @@ fn media_dimensions_caps_wide_panes_at_thumbnail_size() {
         "width was {width}"
     );
     assert!((height - 180.0).abs() < 0.01, "height was {height}");
+}
+
+#[test]
+fn album_row_fills_the_bubble_with_one_shared_height() {
+    // Portrait 3:4 next to landscape 16:9: the pair must cover the width the
+    // bubble takes from the widest single tile, and neither may be cropped.
+    let aspects = [0.75, 16.0 / 9.0];
+    let sizes = album_row_layout(320.0, &aspects);
+    assert_eq!(sizes.len(), 2);
+    assert!(
+        (sizes[0].1 - sizes[1].1).abs() < 0.001,
+        "tiles must share one height: {sizes:?}"
+    );
+    let used: f32 = sizes.iter().map(|(width, _)| *width).sum::<f32>() + ATTACHMENT_GAP;
+    assert!((used - 320.0).abs() < 0.01, "row used {used}");
+    for (size, aspect) in sizes.iter().zip(aspects) {
+        assert!(
+            (size.0 / size.1 - aspect).abs() < 0.001,
+            "tile {size:?} does not keep aspect {aspect}"
+        );
+        assert!(size.1 <= MEDIA_THUMBNAIL_SIZE);
+    }
+}
+
+#[test]
+fn album_row_caps_degenerate_tall_pairs() {
+    let sizes = album_row_layout(320.0, &[0.01, 0.01]);
+    assert!(sizes.iter().all(|(width, height)| {
+        *height <= MEDIA_THUMBNAIL_SIZE && *width >= 1.0 && *width <= MEDIA_THUMBNAIL_SIZE
+    }));
+}
+
+#[test]
+fn album_remainder_fills_the_bubble_width() {
+    // A portrait left over after a mixed pair must take the full bubble width;
+    // keeping its natural 240 px width was the right-hand gap.
+    let (width, height) = album_single_layout(320.0, 0.75);
+    assert!((width - 320.0).abs() < 0.01, "width was {width}");
+    assert!(
+        (width / height - 0.75).abs() < 0.01,
+        "aspect was {}",
+        width / height
+    );
+
+    // A degenerate tall image is capped, and `ObjectFit::Cover` handles it.
+    let (_, height) = album_single_layout(320.0, 0.01);
+    assert!(height <= MEDIA_THUMBNAIL_SIZE * 2.0);
+    assert!(height >= 1.0);
 }
 
 fn test_message(uuid: Uuid, sent_at: u64) -> ClientMessage {

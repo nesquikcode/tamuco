@@ -34,6 +34,8 @@ const AUDIO_TILE_WIDTH: f32 = 360.0;
 /// One 2 px inset around every attachment of a message. The inset and the gap
 /// between tiles are the same size, so stacked images look evenly spaced and
 /// match the distance to the bubble edge.
+pub(super) const ATTACHMENT_GAP: f32 = 2.0;
+
 pub(super) fn attachments_container(
     theme: &Theme,
     attachments: &[Attachments],
@@ -49,28 +51,135 @@ pub(super) fn attachments_container(
         .flex()
         .flex_col()
         .items_start()
-        .p(px(2.0))
-        .gap(px(2.0));
+        .p(px(ATTACHMENT_GAP))
+        .gap(px(ATTACHMENT_GAP));
 
-    for attachment in attachments {
-        container = container.child(attachment_view(
-            theme,
-            attachment,
-            server_index,
-            max_width,
-            window,
-            audio_state,
-            slider_bounds,
-            net,
-            view,
-        ));
+    // The bubble is as wide as the widest attachment; album rows use that same
+    // width so a portrait next to a landscape can never leave a gap on the
+    // right.
+    let block_width = attachment_content_width(attachments, max_width);
+
+    let mut index = 0;
+    while index < attachments.len() {
+        if media_aspect(&attachments[index]).is_none() {
+            container = container.child(attachment_view(
+                theme,
+                &attachments[index],
+                server_index,
+                max_width,
+                window,
+                audio_state,
+                slider_bounds,
+                net,
+                view,
+                None,
+            ));
+            index += 1;
+            continue;
+        }
+
+        // Group the run of consecutive photos/videos and put them on rows of
+        // at most two. Mixed orientations then share one height and exactly
+        // fill the bubble width instead of keeping their narrow natural size.
+        let start = index;
+        while index < attachments.len() && media_aspect(&attachments[index]).is_some() {
+            index += 1;
+        }
+        for chunk in attachments[start..index].chunks(2) {
+            if let [attachment] = chunk {
+                // A lone tile fills the bubble width. For a single-attachment
+                // message that width is its own natural width, so this keeps
+                // the old size; next to a file/audio tile it avoids the gap
+                // the wider sibling would leave.
+                let size =
+                    media_aspect(attachment).map(|aspect| album_single_layout(block_width, aspect));
+                container = container.child(attachment_view(
+                    theme,
+                    attachment,
+                    server_index,
+                    max_width,
+                    window,
+                    audio_state,
+                    slider_bounds,
+                    net,
+                    view,
+                    size,
+                ));
+                continue;
+            }
+
+            let aspects: Vec<f32> = chunk.iter().filter_map(media_aspect).collect();
+            let sizes = album_row_layout(block_width, &aspects);
+            let mut row = div()
+                .flex()
+                .flex_shrink_0()
+                .gap(px(ATTACHMENT_GAP))
+                .w(px(block_width));
+            for (attachment, size) in chunk.iter().zip(sizes) {
+                row = row.child(attachment_view(
+                    theme,
+                    attachment,
+                    server_index,
+                    max_width,
+                    window,
+                    audio_state,
+                    slider_bounds,
+                    net,
+                    view,
+                    Some(size),
+                ));
+            }
+            container = container.child(row);
+        }
     }
 
     container
 }
 
+/// Width / height of a photo or video attachment. `None` for a row that has no
+/// visual aspect ratio (files, audio, links).
+fn media_aspect(attachment: &Attachments) -> Option<f32> {
+    match attachment {
+        Attachments::Photo { width, height, .. }
+        | Attachments::PhotoFile { width, height, .. }
+        | Attachments::Video { width, height, .. } => {
+            Some((f32::from((*width).max(1)) / f32::from((*height).max(1))).clamp(0.01, 100.0))
+        }
+        Attachments::Audio { .. } | Attachments::File { .. } | Attachments::PhotoUrl { .. } => None,
+    }
+}
+
+/// Splits a row of `aspects` at one shared height so the tiles and the gaps
+/// between them add up to `row_width`. Each tile keeps its exact aspect ratio,
+/// so nothing is cropped; only the shared height changes. The height is capped
+/// at [`MEDIA_THUMBNAIL_SIZE`] for degenerate pairs of very tall images.
+pub(super) fn album_row_layout(row_width: f32, aspects: &[f32]) -> Vec<(f32, f32)> {
+    let gaps = ATTACHMENT_GAP * aspects.len().saturating_sub(1) as f32;
+    let inner = (row_width - gaps).max(1.0);
+    let total: f32 = aspects.iter().map(|aspect| aspect.max(0.01)).sum();
+    let height = (inner / total.max(f32::EPSILON)).clamp(1.0, MEDIA_THUMBNAIL_SIZE);
+    aspects
+        .iter()
+        .map(|aspect| {
+            let aspect = aspect.max(0.01);
+            (height * aspect, height)
+        })
+        .collect()
+}
+
+/// Full-width layout of the odd last tile of a run. Unlike a pair, the width is
+/// fixed to the bubble content width and the height follows the aspect ratio,
+/// so the tile cannot leave a gap on the right. The height cap only bends
+/// degenerate 1:20 panoramas, where `ObjectFit::Cover` crops the excess.
+pub(super) fn album_single_layout(row_width: f32, aspect: f32) -> (f32, f32) {
+    let aspect = aspect.clamp(0.01, 100.0);
+    let height = (row_width / aspect).clamp(1.0, MEDIA_THUMBNAIL_SIZE * 2.0);
+    (row_width, height)
+}
+
 /// Natural width of the widest attachment of one message. The bubble uses it
-/// only as a width hint; each tile keeps its own aspect-ratio size.
+/// as its content width; single tiles keep their aspect-ratio size, album rows
+/// scale their tiles to fill exactly this width.
 pub(super) fn attachment_content_width(attachments: &[Attachments], media_max_width: f32) -> f32 {
     attachments
         .iter()
@@ -101,6 +210,10 @@ fn attachment_view(
     slider_bounds: &SliderBounds,
     net: &NetState,
     view: &WeakEntity<MainView>,
+    // Album rows hand every tile a size from `album_row_layout`; `None` keeps
+    // the natural aspect-ratio size used by single tiles. Distinct from the
+    // `size` field of the file attachments, which is the byte length.
+    tile_size: Option<(f32, f32)>,
 ) -> gpui::AnyElement {
     let element = match attachment {
         Attachments::Photo {
@@ -132,6 +245,7 @@ fn attachment_view(
             net,
             view,
             window,
+            tile_size,
         ),
         Attachments::PhotoFile {
             file_sha256,
@@ -158,6 +272,7 @@ fn attachment_view(
             net,
             view,
             window,
+            tile_size,
         ),
         Attachments::Video {
             file_sha256,
@@ -189,6 +304,7 @@ fn attachment_view(
             net,
             view,
             window,
+            tile_size,
         ),
         Attachments::Audio {
             file_sha256,
@@ -287,23 +403,25 @@ fn media_tile(
     net: &NetState,
     view: &WeakEntity<MainView>,
     window: &Window,
+    tile_size: Option<(f32, f32)>,
 ) -> gpui::AnyElement {
-    let cached = server_index.is_some_and(|_| net.cached_file(media.sha256).is_some());
+    let cached_path = server_index.and_then(|_| net.cached_file(media.sha256));
+    let cached = cached_path.is_some();
     let downloading = server_index.is_some_and(|server| net.is_downloading(server, media.sha256));
     let progress = server_index.and_then(|server| net.download_progress(server, media.sha256));
 
-    let (width, height) = media_dimensions(media.width, media.height, max_width);
+    let (width, height) =
+        tile_size.unwrap_or_else(|| media_dimensions(media.width, media.height, max_width));
     let mut tile = div()
         .id(("media-tile", attachment_id(media.sha256)))
         .relative()
+        .flex_shrink_0()
         .w(px(width))
         .h(px(height))
         .rounded(px(theme.metrics.corner_radius))
         .overflow_hidden()
-        .bg(theme.colors.input.rgba())
         .cursor_pointer();
 
-    let cached_path = server_index.and_then(|_| net.cached_file(media.sha256));
     // The downloaded original can be many megapixels wide; sampling it straight
     // into a texture costs several milliseconds per frame once a message is on
     // screen. Use the cached 512 px thumbnail instead and keep the embedded
@@ -323,16 +441,16 @@ fn media_tile(
     {
         window.request_animation_frame();
     }
-    if let Some(image) = chat_image {
+    let image = chat_image.or_else(|| media.image.clone());
+    // A drawn photo covers the whole tile, so the placeholder background under
+    // it would just be another blended layer of the same size. Paint it only
+    // while there is no image to show.
+    if image.is_none() {
+        tile = tile.bg(theme.colors.input.rgba());
+    }
+    if let Some(image) = image {
         tile = tile.child(
             img(image)
-                .object_fit(ObjectFit::Cover)
-                .size_full()
-                .rounded(px(theme.metrics.corner_radius)),
-        );
-    } else if let Some(image) = media.image.as_ref() {
-        tile = tile.child(
-            img(Arc::clone(image))
                 .object_fit(ObjectFit::Cover)
                 .size_full()
                 .rounded(px(theme.metrics.corner_radius)),

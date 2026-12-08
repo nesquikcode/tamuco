@@ -67,6 +67,9 @@ pub(super) fn message_list(
     let net = net.clone();
     let members = members.to_vec();
     let gap = theme.metrics.small_spacing;
+    // Message rows are separated by half the small gap: the nick and the
+    // avatar already break a run, so the old full gap read as a blank line.
+    let row_gap = (gap * 0.5).max(2.0);
     let horizontal_padding = theme.metrics.spacing;
     let vertical_padding = theme.metrics.small_spacing;
 
@@ -168,7 +171,7 @@ pub(super) fn message_list(
         // The list lays items out back to back; spacing lives on the wrapper
         // instead of a flex gap. `w_full` keeps the list row as wide as the
         // viewport so own messages still align to the right edge.
-        div().w_full().pb(px(gap)).child(row).into_any_element()
+        div().w_full().pb(px(row_gap)).child(row).into_any_element()
     })
     .flex_1()
     .min_h(px(0.0))
@@ -348,7 +351,7 @@ fn pending_row(
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(1.0))
         .max_w(px(bubble_max_width))
         .rounded(px(theme.metrics.corner_radius))
         .bg(theme.colors.message_own.rgba());
@@ -376,7 +379,7 @@ fn pending_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .py(px((theme.metrics.small_spacing - 4.0).max(2.0)))
                 .min_w(px(0.0))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
@@ -400,7 +403,7 @@ fn pending_row(
 
     bubble = bubble.child(
         div()
-            .p(px(2.0))
+            .p(px(1.0))
             .flex()
             .items_center()
             .gap(px(6.0))
@@ -605,7 +608,7 @@ fn message_row(
     let mut bubble = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(1.0))
         .max_w(px(bubble_max_width))
         .rounded(px(theme.metrics.corner_radius))
         .bg(if own {
@@ -661,10 +664,10 @@ fn message_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .pt(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .pt(px((theme.metrics.small_spacing - 3.0).max(2.0)))
                 .pb(px(0.0))
                 .text_size(px(time_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
+                .text_color(avatar::user_colors(message.uuid).nick)
                 .child(author),
         );
     }
@@ -673,7 +676,7 @@ fn message_row(
         bubble = bubble.child(
             div()
                 .px(px(text_padding))
-                .py(px((theme.metrics.small_spacing - 2.0).max(3.0)))
+                .py(px((theme.metrics.small_spacing - 4.0).max(2.0)))
                 .min_w(px(0.0))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
@@ -704,12 +707,13 @@ fn message_row(
                 .pb(px(2.0))
                 .text_size(px(time_font_size))
                 .text_color(if own {
-                    // Own bubbles sit on the accent colour; keep the
-                    // timestamp readable there by using the light secondary
-                    // tone at full opacity.
-                    theme.colors.text_secondary.rgba()
+                    // Own bubbles sit on the accent colour; white keeps the
+                    // timestamp readable there.
+                    theme.colors.text_primary.rgba()
                 } else {
-                    theme.colors.text_muted.rgba()
+                    // Lighter than `text_muted`: at the small timestamp size
+                    // the muted tone disappeared on the dark bubbles.
+                    theme.colors.text_secondary.rgba()
                 })
                 .child(time_label),
         );
@@ -784,6 +788,7 @@ fn member_avatar(
         .unwrap_or('?')
         .to_uppercase()
         .to_string();
+    let colors = avatar::user_colors(uuid);
 
     let mut avatar = div()
         .flex_shrink_0()
@@ -793,9 +798,9 @@ fn member_avatar(
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme.colors.selected.rgba())
+        .bg(colors.avatar)
         .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_primary.rgba());
+        .text_color(avatar::initial_text_color());
     if let Some(path) = path {
         avatar = avatar.child(avatar::element(&path));
     } else {
