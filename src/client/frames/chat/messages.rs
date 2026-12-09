@@ -7,10 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Bounds, Div, ElementId, FontId, FontStyle, FontWeight,
-    Hsla, InteractiveText, ListState, PathBuilder, Pixels, Rgba, SharedString, StyledText, TextRun,
-    UnderlineStyle, WeakEntity, Window, canvas, div, ease_in_out, hsla, list, point, prelude::*,
-    px, rgba,
+    Animation, AnimationExt, AnyElement, Bounds, DispatchPhase, Div, ElementId, FontId, FontStyle,
+    FontWeight, Hsla, InteractiveText, ListState, LongPressEvent, PathBuilder, Pixels, Rgba,
+    SharedString, StyledText, TextRun, UnderlineStyle, WeakEntity, Window, canvas, div,
+    ease_in_out, hsla, list, point, prelude::*, px, rgba,
 };
 use uuid::Uuid;
 
@@ -19,7 +19,7 @@ use super::*;
 use crate::client::avatar;
 use crate::client::display;
 use crate::client::formatting;
-use crate::client::frames::main::view_listener;
+use crate::client::frames::main::{accepts_long_press, view_listener};
 use crate::client::links::Link;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
@@ -1084,6 +1084,46 @@ fn message_row(
     };
     if bubble_width > 1.0 {
         bubble = bubble.w(px((bubble_width + 1.0).ceil()));
+    }
+
+    // A long press anywhere on the bubble opens the message menu. The canvas
+    // only registers the window gesture listener during paint; it paints
+    // nothing and has no hitbox, so links and attachment taps keep working.
+    // Only text bubbles get it: an attachment-only bubble has nothing to copy.
+    if !text.is_empty() {
+        let view = view.clone();
+        let payload: SharedString = text.to_string().into();
+        bubble = bubble.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let view = view.clone();
+                    let payload = payload.clone();
+                    window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || !accepts_long_press(
+                                event.phase,
+                                bounds.contains(&event.start_position),
+                            )
+                        {
+                            return;
+                        }
+                        // Claim the gesture so the release is not a tap.
+                        window.prevent_default();
+                        let payload = payload.clone();
+                        let x = f32::from(event.start_position.x);
+                        let y = f32::from(event.start_position.y);
+                        let _ = view.update(cx, |view, cx| {
+                            view.open_message_context(payload, x, y, cx);
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full(),
+        );
     }
 
     // The author's nickname sits inside the bubble, above the text, in the

@@ -123,6 +123,41 @@ pub fn byte_index(text: &str, char_index: usize) -> usize {
         .unwrap_or(text.len())
 }
 
+/// Whether `ch` belongs to a word for long-press selection. Unicode letters and
+/// digits count (this includes Cyrillic and other non-Latin scripts), and the
+/// underscore joins them as in identifiers.
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+/// Character range selected by a long press at `index`.
+///
+/// A press inside a word selects the whole word; a press on whitespace or
+/// punctuation returns a collapsed range at the press point so the caller can
+/// place the caret there instead. `index` may be at `text.chars().count()`, in
+/// which case the word ending at the text is considered.
+pub fn word_range(text: &str, index: usize) -> Range<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    if len == 0 {
+        return 0..0;
+    }
+    let index = index.min(len);
+    let probe = if index < len { index } else { index - 1 };
+    if !is_word_char(chars[probe]) {
+        return index..index;
+    }
+    let mut start = probe;
+    while start > 0 && is_word_char(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = probe + 1;
+    while end < len && is_word_char(chars[end]) {
+        end += 1;
+    }
+    start..end
+}
+
 /// The selected slice, if any.
 pub fn selected_text<'a>(text: &'a str, cursor: &TextCursor) -> Option<&'a str> {
     let range = cursor.range();
@@ -411,5 +446,37 @@ mod tests {
             anchor: 1,
         };
         assert_eq!(selected_text("aйbcdef", &cursor), Some("йbc"));
+    }
+
+    #[test]
+    fn long_press_selects_the_word_under_the_pointer() {
+        let text = "hello big world";
+        assert_eq!(word_range(text, 0), 0..5);
+        assert_eq!(word_range(text, 4), 0..5);
+        assert_eq!(word_range(text, 7), 6..9);
+        assert_eq!(word_range(text, 14), 10..15);
+        // A press after the last character still selects that word.
+        assert_eq!(word_range(text, text.chars().count()), 10..15);
+    }
+
+    #[test]
+    fn long_press_on_whitespace_or_punctuation_places_the_caret() {
+        let text = "hello, world";
+        assert_eq!(word_range(text, 5), 5..5);
+        assert_eq!(word_range(text, 6), 6..6);
+        assert_eq!(word_range("", 0), 0..0);
+    }
+
+    #[test]
+    fn long_press_words_include_cyrillic_and_other_scripts() {
+        let text = "привет, мир!";
+        assert_eq!(word_range(text, 2), 0..6);
+        assert_eq!(word_range(text, 7), 7..7);
+        assert_eq!(word_range(text, 9), 8..11);
+        // Multi-byte punctuation between letters of different scripts.
+        let text = "a🚀b";
+        assert_eq!(word_range(text, 0), 0..1);
+        assert_eq!(word_range(text, 1), 1..1);
+        assert_eq!(word_range(text, 2), 2..3);
     }
 }

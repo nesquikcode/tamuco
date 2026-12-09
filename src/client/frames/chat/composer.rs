@@ -17,7 +17,7 @@ use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::avatar;
 use crate::client::formatting;
 use crate::client::frames::main::{
-    EditTarget, MainView, field_activate, field_context, field_drag,
+    EditTarget, MainView, field_activate, field_context, field_drag, field_long_press,
 };
 use crate::client::net::NetState;
 use crate::client::theme::Theme;
@@ -275,7 +275,8 @@ pub(super) fn input_area(
                     .radius(theme.metrics.corner_radius)
                     .on_activate(field_activate(cx, EditTarget::Message))
                     .on_drag(field_drag(cx, EditTarget::Message))
-                    .on_context(field_context(cx, EditTarget::Message)),
+                    .on_context(field_context(cx, EditTarget::Message))
+                    .on_long_press(field_long_press(cx, EditTarget::Message)),
             )
             .child(
                 div()

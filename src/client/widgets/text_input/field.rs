@@ -5,10 +5,12 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ElementId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    RenderOnce, SharedString, StyledText, TextLayout, TextRun, Window, canvas, div, prelude::*, px,
+    App, Bounds, DispatchPhase, ElementId, IntoElement, LongPressEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, RenderOnce, SharedString, StyledText, TextLayout,
+    TextRun, Window, canvas, div, prelude::*, px,
 };
 
+use crate::client::frames::main::accepts_long_press;
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::TextCursor;
 
@@ -17,6 +19,7 @@ use super::layout::{caret, caret_id, cursor_index, line_ranges, text_line, wrapp
 
 type FieldHandler = Box<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static>;
 type DragHandler = Box<dyn Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static>;
+type LongPressHandler = Box<dyn Fn(usize, &LongPressEvent, &mut Window, &mut App) + 'static>;
 
 /// Content kinds a field accepts. Used by the view when routing a paste and by
 /// the widget to pick the pointer cursor.
@@ -66,6 +69,7 @@ pub struct TextField {
     on_activate: Option<FieldHandler>,
     on_drag: Option<DragHandler>,
     on_context: Option<FieldHandler>,
+    on_long_press: Option<LongPressHandler>,
 }
 
 impl TextField {
@@ -98,6 +102,7 @@ impl TextField {
             on_activate: None,
             on_drag: None,
             on_context: None,
+            on_long_press: None,
         }
     }
 
@@ -199,6 +204,17 @@ impl TextField {
         self.on_context = Some(Box::new(handler));
         self
     }
+
+    /// Called once when a touch stays inside the platform's touch slop for the
+    /// long-press duration, with the character index under the press point.
+    /// A pan cancels the press before this runs; the release does not also tap.
+    pub fn on_long_press<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(usize, &LongPressEvent, &mut Window, &mut App) + 'static,
+    {
+        self.on_long_press = Some(Box::new(handler));
+        self
+    }
 }
 
 impl RenderOnce for TextField {
@@ -224,6 +240,7 @@ impl RenderOnce for TextField {
             on_activate,
             on_drag,
             on_context,
+            on_long_press,
         } = self;
 
         let empty = value.is_empty();
@@ -298,6 +315,63 @@ impl RenderOnce for TextField {
         // Filled by [`WrappedTextField`] during prepaint; the pointer handlers
         // use the same wrapped layout to map a click to a character.
         let wrapped_layout: Rc<RefCell<Option<TextLayout>>> = Rc::new(RefCell::new(None));
+
+        // Long presses arrive as window gesture events, not through the div's
+        // mouse handlers: a touch only becomes one after the platform's hold
+        // timeout, and a pan cancels it first. The canvas exists only to
+        // register the listener during paint; it paints nothing.
+        if let Some(on_long_press) = on_long_press {
+            let value = value.clone();
+            let bounds = text_bounds.clone();
+            let wrapped_layout = wrapped_layout.clone();
+            let handler: Rc<LongPressHandler> = Rc::new(on_long_press);
+            area = area.child(
+                canvas(
+                    |_, _, _| (),
+                    move |canvas_bounds, _, window, _| {
+                        let handler = handler.clone();
+                        let value = value.clone();
+                        let bounds = bounds.clone();
+                        let wrapped_layout = wrapped_layout.clone();
+                        window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble
+                                || !accepts_long_press(
+                                    event.phase,
+                                    canvas_bounds.contains(&event.start_position),
+                                )
+                            {
+                                return;
+                            }
+                            let index = {
+                                let layout = wrapped_layout.borrow();
+                                match layout.as_ref() {
+                                    Some(layout) => {
+                                        wrapped_cursor_index(layout, &value, event.start_position)
+                                    }
+                                    None => cursor_index(
+                                        window,
+                                        &value,
+                                        masked,
+                                        font_size,
+                                        multiline,
+                                        bounds.get(),
+                                        event.start_position,
+                                    ),
+                                }
+                            };
+                            // Claim the gesture so its release does not
+                            // also arrive as a tap.
+                            window.prevent_default();
+                            handler(index, event, window, cx);
+                        });
+                    },
+                )
+                .absolute()
+                .top(px(0.0))
+                .left(px(0.0))
+                .size_full(),
+            );
+        }
 
         if empty {
             let mut row = div()

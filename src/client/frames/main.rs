@@ -2,7 +2,7 @@
 //! per-responsibility child modules.
 #[cfg(feature = "desktop")]
 use gpui::AnyWindowHandle;
-use gpui::{FocusHandle, ListState};
+use gpui::{FocusHandle, ListState, SharedString};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -37,7 +37,9 @@ mod state;
 #[cfg(feature = "desktop")]
 mod window;
 
-pub(crate) use editing::{field_activate, field_context, field_drag, view_listener};
+pub(crate) use editing::{
+    accepts_long_press, field_activate, field_context, field_drag, field_long_press, view_listener,
+};
 pub(crate) use navigation::{DrawerDrag, drawer_width, register_drawer_gesture};
 
 /// Duration and curve for the mobile chat slide and modal overlays.
@@ -90,10 +92,18 @@ impl EditTarget {
     }
 }
 
+/// What an open context menu acts on: an editable field with a selection, or
+/// a read-only message bubble that can only be copied.
+#[derive(Clone)]
+enum MenuTarget {
+    Field(EditTarget),
+    Message(SharedString),
+}
+
 /// An open Cut/Copy/Paste menu, positioned in window coordinates.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ContextMenuState {
-    target: EditTarget,
+    target: MenuTarget,
     x: f32,
     y: f32,
 }

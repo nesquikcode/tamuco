@@ -1,6 +1,9 @@
 //! Text input state: focus, carets and selections, click/drag/context-menu
 //! handling, edit commands and the shared file-attachment path.
-use gpui::{App, ClipboardEntry, ClipboardItem, Context, KeyDownEvent, WeakEntity, Window};
+use gpui::{
+    App, ClipboardEntry, ClipboardItem, Context, KeyDownEvent, LongPressEvent, SharedString,
+    TouchPhase, WeakEntity, Window,
+};
 use std::path::PathBuf;
 
 use crate::client::config::ClientConfig;
@@ -298,11 +301,76 @@ impl MainView {
             self.set_target_cursor(target, index);
         }
         self.context_menu = Some(ContextMenuState {
-            target,
+            target: MenuTarget::Field(target),
             x: f32::from(event.position.x),
             y: f32::from(event.position.y),
         });
         self.focus_text_input(window, cx);
+    }
+
+    /// Long press inside a field: select the word under the finger (or place
+    /// the caret when the press missed a word) and open the same menu as a
+    /// right click, anchored at the press point.
+    fn field_long_pressed(
+        &mut self,
+        target: EditTarget,
+        index: usize,
+        event: &LongPressEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The composer stays painted under an open dialog or media viewer. A
+        // press there belongs to the top layer, not to the hidden field.
+        if self.context_menu.is_some()
+            || self.has_open_overlay()
+            || self.media_viewer.is_some()
+            || self.selected_chat.is_none()
+        {
+            return;
+        }
+        self.context_menu = None;
+        self.focus_field(target);
+        self.edit_target = Some(target);
+        let _ = self.with_edit(target, |text, cursor, _, _| {
+            let word = text_edit::word_range(text, index);
+            *cursor = TextCursor {
+                anchor: word.start,
+                cursor: word.end,
+            };
+        });
+        self.context_menu = Some(ContextMenuState {
+            target: MenuTarget::Field(target),
+            x: f32::from(event.start_position.x),
+            y: f32::from(event.start_position.y),
+        });
+        self.focus_text_input(window, cx);
+        cx.notify();
+    }
+
+    /// Opens the context menu for a message bubble. The layout has no editable
+    /// selection inside bubbles, so a long press copies the whole message.
+    pub(crate) fn open_message_context(
+        &mut self,
+        text: SharedString,
+        x: f32,
+        y: f32,
+        cx: &mut Context<Self>,
+    ) {
+        // A press over a dialog, the media viewer or an already-open menu
+        // belongs to that top layer even though the bubble is still painted.
+        if self.context_menu.is_some()
+            || self.has_open_overlay()
+            || self.media_viewer.is_some()
+            || self.selected_chat.is_none()
+        {
+            return;
+        }
+        self.context_menu = Some(ContextMenuState {
+            target: MenuTarget::Message(text),
+            x,
+            y,
+        });
+        cx.notify();
     }
 
     fn clear_edit_feedback(&mut self, target: EditTarget) {
@@ -512,32 +580,47 @@ impl MainView {
         let Some(menu) = self.context_menu.take() else {
             return;
         };
-        match command {
-            EditCommand::Cut => self.edit_cut(menu.target, cx),
-            EditCommand::Copy => self.edit_copy(menu.target, cx),
-            EditCommand::Paste => self.edit_paste(menu.target, cx),
-            EditCommand::SelectAll => {
-                let _ = self.with_edit(menu.target, |text, cursor, _, _| {
-                    text_edit::select_all(text, cursor)
-                });
-            }
-            EditCommand::Format(toggle) => {
-                if menu.target == EditTarget::Message {
-                    let range = self
-                        .with_edit(menu.target, |text, cursor, _, _| {
-                            let selection = cursor.range();
-                            text_edit::byte_index(text, selection.start)
-                                ..text_edit::byte_index(text, selection.end)
-                        })
-                        .unwrap_or(0..0);
-                    if range.start < range.end {
-                        self.message_formatting =
-                            formatting::toggle(&self.message_formatting, range, toggle);
+        let target = match menu.target {
+            MenuTarget::Field(target) => {
+                match command {
+                    EditCommand::Cut => self.edit_cut(target, cx),
+                    EditCommand::Copy => self.edit_copy(target, cx),
+                    EditCommand::Paste => self.edit_paste(target, cx),
+                    EditCommand::SelectAll => {
+                        let _ = self.with_edit(target, |text, cursor, _, _| {
+                            text_edit::select_all(text, cursor)
+                        });
+                    }
+                    EditCommand::Format(toggle) => {
+                        if target == EditTarget::Message {
+                            let range = self
+                                .with_edit(target, |text, cursor, _, _| {
+                                    let selection = cursor.range();
+                                    text_edit::byte_index(text, selection.start)
+                                        ..text_edit::byte_index(text, selection.end)
+                                })
+                                .unwrap_or(0..0);
+                            if range.start < range.end {
+                                self.message_formatting =
+                                    formatting::toggle(&self.message_formatting, range, toggle);
+                            }
+                        }
                     }
                 }
+                Some(target)
             }
-        }
-        if matches!(menu.target, EditTarget::ThemeColor(_)) {
+            MenuTarget::Message(text) => {
+                // A bubble has no editable selection in this layout, so the
+                // whole message text is the copy unit.
+                if command == EditCommand::Copy {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                }
+                None
+            }
+        };
+        if let Some(target) = target
+            && matches!(target, EditTarget::ThemeColor(_))
+        {
             self.apply_theme_edit(cx);
         }
         cx.notify();
@@ -666,6 +749,51 @@ pub(crate) fn field_drag(
         let _ = view.update(cx, |view, cx| {
             view.field_dragged(target, index, event, window, cx);
         });
+    }
+}
+
+/// Builds the long-press handler stored by a [`TextField`]. The gesture itself
+/// (touch slop, hold duration, cancellation on a pan) is recognized by the
+/// window before this runs.
+pub(crate) fn field_long_press(
+    cx: &mut Context<MainView>,
+    target: EditTarget,
+) -> impl Fn(usize, &LongPressEvent, &mut Window, &mut gpui::App) + 'static {
+    let view = cx.entity();
+    move |index, event, window, cx| {
+        let _ = view.update(cx, |view, cx| {
+            view.field_long_pressed(target, index, event, window, cx);
+        });
+    }
+}
+
+/// Whether a long-press sample should open a menu: the initial `Started` phase
+/// inside the target element. Movement beyond the platform touch slop cancels
+/// the press before this phase is offered. Later phases only finish or move the
+/// already-open gesture, so they must not reopen the menu or let the release
+/// also act as a tap.
+pub(crate) fn accepts_long_press(phase: TouchPhase, inside: bool) -> bool {
+    inside && phase == TouchPhase::Started
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_press_opens_once_on_the_started_phase() {
+        assert!(accepts_long_press(TouchPhase::Started, true));
+        // The release and the samples while the finger is held do not reopen
+        // the menu (or run the tap path).
+        assert!(!accepts_long_press(TouchPhase::Moved, true));
+        assert!(!accepts_long_press(TouchPhase::Ended, true));
+        assert!(!accepts_long_press(TouchPhase::Cancelled, true));
+    }
+
+    #[test]
+    fn long_press_outside_the_element_is_ignored() {
+        assert!(!accepts_long_press(TouchPhase::Started, false));
+        assert!(!accepts_long_press(TouchPhase::Ended, false));
     }
 }
 

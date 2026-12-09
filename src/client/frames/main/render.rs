@@ -541,59 +541,77 @@ impl Render for MainView {
             root = root.child(media_viewer::render(viewer, &theme, layout, now, &net, cx));
         }
 
-        if let Some(menu) = self.context_menu {
-            let (has_selection, has_text, selection) = self
-                .with_edit(menu.target, |text, cursor, _, _| {
-                    let range = cursor.range();
-                    (
-                        cursor.has_selection(),
-                        !text.is_empty(),
-                        crate::client::widgets::text_edit::byte_index(text, range.start)
-                            ..crate::client::widgets::text_edit::byte_index(text, range.end),
-                    )
-                })
-                .unwrap_or((false, false, 0..0));
-            let can_format = menu.target == EditTarget::Message && has_selection;
-            let current_color = formatting::color_of(&self.message_formatting, selection);
-
+        if let Some(menu) = self.context_menu.clone() {
             let menu_width = 168.0;
-            let mut items: Vec<(&'static str, &'static str, EditCommand, bool)> = vec![
-                ("ctx-cut", "Cut", EditCommand::Cut, has_selection),
-                ("ctx-copy", "Copy", EditCommand::Copy, has_selection),
-                ("ctx-paste", "Paste", EditCommand::Paste, true),
-                (
-                    "ctx-select-all",
-                    "Select all",
-                    EditCommand::SelectAll,
-                    has_text,
+            let (items, can_format, current_color): (
+                Vec<(&'static str, &'static str, EditCommand, bool)>,
+                bool,
+                Option<formatting::Rgba8>,
+            ) = match &menu.target {
+                MenuTarget::Field(target) => {
+                    let (has_selection, has_text, selection) = self
+                        .with_edit(*target, |text, cursor, _, _| {
+                            let range = cursor.range();
+                            (
+                                cursor.has_selection(),
+                                !text.is_empty(),
+                                crate::client::widgets::text_edit::byte_index(text, range.start)
+                                    ..crate::client::widgets::text_edit::byte_index(
+                                        text, range.end,
+                                    ),
+                            )
+                        })
+                        .unwrap_or((false, false, 0..0));
+                    let can_format = *target == EditTarget::Message && has_selection;
+                    let current_color = formatting::color_of(&self.message_formatting, selection);
+
+                    let mut items: Vec<(&'static str, &'static str, EditCommand, bool)> = vec![
+                        ("ctx-cut", "Cut", EditCommand::Cut, has_selection),
+                        ("ctx-copy", "Copy", EditCommand::Copy, has_selection),
+                        ("ctx-paste", "Paste", EditCommand::Paste, true),
+                        (
+                            "ctx-select-all",
+                            "Select all",
+                            EditCommand::SelectAll,
+                            has_text,
+                        ),
+                    ];
+                    if can_format {
+                        items.push((
+                            "ctx-bold",
+                            "Bold",
+                            EditCommand::Format(formatting::Toggle::Bold),
+                            true,
+                        ));
+                        items.push((
+                            "ctx-italic",
+                            "Italic",
+                            EditCommand::Format(formatting::Toggle::Italic),
+                            true,
+                        ));
+                        items.push((
+                            "ctx-mono",
+                            "Mono",
+                            EditCommand::Format(formatting::Toggle::Mono),
+                            true,
+                        ));
+                        items.push((
+                            "ctx-clear",
+                            "Clear",
+                            EditCommand::Format(formatting::Toggle::Clear),
+                            true,
+                        ));
+                    }
+                    (items, can_format, current_color)
+                }
+                // A bubble has no editable selection: the whole message is the
+                // copy unit, so the menu only offers Copy.
+                MenuTarget::Message(_) => (
+                    vec![("ctx-copy", "Copy", EditCommand::Copy, true)],
+                    false,
+                    None,
                 ),
-            ];
-            if can_format {
-                items.push((
-                    "ctx-bold",
-                    "Bold",
-                    EditCommand::Format(formatting::Toggle::Bold),
-                    true,
-                ));
-                items.push((
-                    "ctx-italic",
-                    "Italic",
-                    EditCommand::Format(formatting::Toggle::Italic),
-                    true,
-                ));
-                items.push((
-                    "ctx-mono",
-                    "Mono",
-                    EditCommand::Format(formatting::Toggle::Mono),
-                    true,
-                ));
-                items.push((
-                    "ctx-clear",
-                    "Clear",
-                    EditCommand::Format(formatting::Toggle::Clear),
-                    true,
-                ));
-            }
+            };
             // Each row is 30 px in the clamp calculation; the separator and the
             // swatch strip add the same fixed height they paint.
             let menu_height = items.len() as f32 * 30.0 + 8.0 + if can_format { 39.0 } else { 0.0 };
