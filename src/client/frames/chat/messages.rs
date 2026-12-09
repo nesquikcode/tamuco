@@ -772,16 +772,18 @@ fn message_row(
         (media_only(&message.attachments) && !time_label.is_empty()).then_some(time_label.as_str());
     let has_time_row = !time_label.is_empty() && overlay_time.is_none();
     let time_width = if has_time_row {
-        wrapped_text_metrics(window, "00:00", time_font_size, bubble_max_width).widest
+        // Measure the label the row actually paints, not a guessed "00:00":
+        // a proportional face can render the real digits a pixel wider, and
+        // that pixel came out of the text column and wrapped the last word.
+        wrapped_text_metrics(window, &time_label, time_font_size, bubble_max_width).widest
     } else {
         0.0
     };
     // Telegram-style timestamp: right after the last text row when it fits
-    // there, flush under the rows when every row is full. One and a half
-    // characters separate it from the text.
-    let time_gap = (wrapped_text_metrics(window, "0", message_font_size, bubble_max_width).widest
-        * 1.5)
-        .max(2.0);
+    // there, flush under the rows when every row is full. A fraction of a
+    // character separates it from the text: a wider gap squeezed the last word
+    // into the next row (or broke it) on a full line.
+    let time_gap = (message_font_size * 0.35).max(3.0);
     let has_attachments = !message.attachments.is_empty();
     let has_nick = starts_group && !own;
     // The nick line already separates the author from the text, so the text
@@ -880,42 +882,44 @@ fn message_row(
     };
 
     if !text.is_empty() && time_inline {
-        // A short message keeps the timestamp on its only row.
+        // A short message keeps the timestamp on its only row. The label is
+        // anchored to the right edge and the text reserves exactly that strip;
+        // letting the two flex apart could shrink the text below its measured
+        // row width and break the last word.
         bubble = bubble.child(
             div()
-                .flex()
-                .items_end()
-                .gap(px(time_gap))
+                .relative()
                 .w_full()
                 .px(px(edge))
                 .pt(px(text_top))
                 .pb(px(edge))
                 .child(
                     div()
+                        .pr(px(time_gap + time_width))
                         .min_w(px(0.0))
                         .line_height(px(line_height))
                         .text_size(px(message_font_size))
                         .text_color(text_color)
                         .child(text.to_string()),
                 )
-                // The bubble can be wider than the text (a long nick on the
-                // line above); the spacer keeps the timestamp flush right.
-                .child(div().flex_1())
-                .child(message_time_label_div(
-                    time_color,
-                    time_font_size,
-                    time_line_height,
-                    time_label.clone(),
-                )),
+                .child(
+                    message_time_label_div(
+                        time_color,
+                        time_font_size,
+                        time_line_height,
+                        time_label.clone(),
+                    )
+                    .absolute()
+                    .right(px(edge))
+                    .bottom(px(edge)),
+                ),
         );
     } else if !text.is_empty() && time_on_last_row {
         // The last wrapped row is short enough: paint the timestamp flush right
-        // on that row, aligned to its bottom. Anchoring to the right edge keeps
-        // the label under the bubble's corner even when the row is short; an
-        // `left` offset would drift towards the middle.
-        let time_top = text_top
-            + metrics.rows.saturating_sub(1) as f32 * line_height
-            + (line_height - time_line_height);
+        // on that row, aligned to its bottom. Anchoring to the right and bottom
+        // edges keeps the label under the bubble's corner even when the row is
+        // short (a `left` offset drifted towards the middle) and stays on the
+        // real last row if the text wrapped one row more than measured.
         bubble = bubble.child(
             div()
                 .relative()
@@ -939,7 +943,7 @@ fn message_row(
                     )
                     .absolute()
                     .right(px(edge))
-                    .top(px(time_top)),
+                    .bottom(px(edge)),
                 ),
         );
     } else if !text.is_empty() {
