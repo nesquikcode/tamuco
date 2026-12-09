@@ -6,10 +6,12 @@
 //! fingers into zoom steps (pinch) and rotation steps (twist).
 //!
 //! gpui-pre's `PinchEvent` has no rotation field, so a rotation is encoded as
-//! a pinch event with the shift bit set and `delta` carrying whole quarter
-//! turns: `+1.0` is a clockwise 90° turn, `-1.0` the other way. The client
-//! reads that bit back, see `tamuco`'s `media_viewer::transform::pinch_action`.
-//! The encoding is a workaround, not a convention; keep both sides in sync.
+//! a pinch event with the shift bit set and `delta` carrying the angle in
+//! quarter turns: `+0.5` is a clockwise 45° twist, `-0.25` the other way.
+//! Separating a twisting pair emits a shift pinch with `delta == 0`, which the
+//! client treats as "settle on the nearest quarter turn". The client reads the
+//! bit back, see `tamuco`'s `media_viewer::transform::pinch_action`. The
+//! encoding is a workaround, not a convention; keep both sides in sync.
 
 /// Raw contact actions, matching `AMOTION_EVENT_ACTION_*` after masking.
 pub const ACTION_DOWN: u32 = 0;
@@ -23,15 +25,20 @@ pub enum PinchUpdate {
     /// The distance between the fingers changed. `delta` is a fraction of the
     /// previous distance (`0.1` means 10% further apart).
     Zoom { x: f32, y: f32, delta: f32 },
-    /// The finger pair twisted by a quarter turn; `turns` is `+1.0` clockwise
-    /// or `-1.0` counter-clockwise.
+    /// The finger pair twisted. `turns` is the angle change in quarter turns:
+    /// `0.5` is 45° clockwise, `-0.25` is 22.5° counter-clockwise. The client
+    /// rotates the picture by the same fraction, so the image follows the
+    /// fingers instead of jumping between 90° positions.
     Rotate { x: f32, y: f32, turns: f32 },
+    /// The finger pair that was twisting separated. The client settles the
+    /// picture on the nearest quarter turn.
+    RotationEnd { x: f32, y: f32 },
 }
 
 /// Finger rotation that produces one quarter turn of the picture. 1:1 with
 /// the picture keeps the gesture predictable: twist the fingers 90° clockwise
 /// and the photo turns 90° clockwise.
-const ROTATION_STEP: f32 = std::f32::consts::FRAC_PI_2;
+pub const ROTATION_STEP: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Ignore distance changes below this fraction so the small wobble of a pure
 /// twist does not also zoom the picture.
@@ -53,8 +60,9 @@ pub struct PinchTracker {
     contacts: Vec<Contact>,
     last_distance: Option<f32>,
     last_angle: Option<f32>,
-    /// Twist accumulated but not yet turned into a quarter-turn step.
-    pending_turns: f32,
+    /// At least one twist sample was emitted since the pair formed, so a
+    /// rotation-end must be reported when the pair separates.
+    rotated: bool,
 }
 
 impl PinchTracker {
@@ -63,15 +71,17 @@ impl PinchTracker {
     pub fn touch(&mut self, id: i32, action: u32, x: f32, y: f32) -> Vec<PinchUpdate> {
         match action {
             ACTION_DOWN => {
+                let mut updates = Vec::new();
                 if self.contacts.len() < 2 && !self.contacts.iter().any(|c| c.id == id) {
                     self.contacts.push(Contact { id, x, y });
                 } else {
                     // A third finger (or a duplicate id) makes the pair
                     // ambiguous; drop the gesture until the extra finger lifts.
+                    updates = self.finish_rotation();
                     self.contacts.clear();
                 }
                 self.reset_pair();
-                Vec::new()
+                updates
             }
             ACTION_MOVE => {
                 let Some(contact) = self.contacts.iter_mut().find(|c| c.id == id) else {
@@ -82,12 +92,26 @@ impl PinchTracker {
                 self.pair_updates()
             }
             ACTION_UP | ACTION_CANCEL => {
+                let updates = self.finish_rotation();
                 self.contacts.retain(|c| c.id != id);
                 self.reset_pair();
-                Vec::new()
+                updates
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Reports the end of a twist while the pair is still known, so the client
+    /// can ease the picture onto the nearest quarter turn.
+    fn finish_rotation(&self) -> Vec<PinchUpdate> {
+        if !self.rotated || self.contacts.len() != 2 {
+            return Vec::new();
+        }
+        let (a, b) = (self.contacts[0], self.contacts[1]);
+        vec![PinchUpdate::RotationEnd {
+            x: (a.x + b.x) * 0.5,
+            y: (a.y + b.y) * 0.5,
+        }]
     }
 
     fn reset_pair(&mut self) {
@@ -99,7 +123,7 @@ impl PinchTracker {
             self.last_distance = None;
             self.last_angle = None;
         }
-        self.pending_turns = 0.0;
+        self.rotated = false;
     }
 
     fn pair_updates(&mut self) -> Vec<PinchUpdate> {
@@ -134,16 +158,12 @@ impl PinchTracker {
         if let Some(last) = self.last_angle {
             let turn = wrap_angle(angle - last);
             if turn.abs() >= ANGLE_DEAD_ZONE {
-                self.pending_turns += turn;
-                while self.pending_turns.abs() >= ROTATION_STEP {
-                    let direction = self.pending_turns.signum();
-                    self.pending_turns -= direction * ROTATION_STEP;
-                    updates.push(PinchUpdate::Rotate {
-                        x,
-                        y,
-                        turns: direction,
-                    });
-                }
+                self.rotated = true;
+                updates.push(PinchUpdate::Rotate {
+                    x,
+                    y,
+                    turns: turn / ROTATION_STEP,
+                });
             }
         }
         self.last_angle = Some(angle);
@@ -223,7 +243,32 @@ mod tests {
                 }
             }
         }
-        assert_eq!(turns, 1.0);
+        assert!((turns - 1.0).abs() < 0.001, "turns were {turns}");
+    }
+
+    #[test]
+    fn a_twist_ends_with_a_rotation_end() {
+        let mut tracker = PinchTracker::default();
+        tracker.touch(1, ACTION_DOWN, 0.0, 50.0);
+        tracker.touch(2, ACTION_DOWN, 100.0, 50.0);
+        tracker.touch(2, ACTION_MOVE, 100.0, 60.0);
+        let updates = tracker.touch(2, ACTION_UP, 100.0, 60.0);
+        assert!(
+            updates
+                .iter()
+                .any(|update| matches!(update, PinchUpdate::RotationEnd { .. })),
+            "expected a rotation end, got {updates:?}"
+        );
+    }
+
+    #[test]
+    fn a_plain_pinch_does_not_end_a_rotation() {
+        let mut tracker = PinchTracker::default();
+        tracker.touch(1, ACTION_DOWN, 0.0, 50.0);
+        tracker.touch(2, ACTION_DOWN, 100.0, 50.0);
+        tracker.touch(2, ACTION_MOVE, 120.0, 50.0);
+        let updates = tracker.touch(2, ACTION_UP, 120.0, 50.0);
+        assert!(updates.is_empty(), "unexpected updates: {updates:?}");
     }
 
     #[test]
@@ -244,7 +289,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(turns, -1.0);
+        assert!((turns + 1.0).abs() < 0.001, "turns were {turns}");
     }
 
     #[test]

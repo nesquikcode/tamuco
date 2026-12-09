@@ -213,11 +213,15 @@ impl MainView {
                     viewer.zoom_by((1.0 + delta).clamp(0.1, 4.0));
                     true
                 }
+                media_viewer::PinchAction::Zoom(_) => false,
                 media_viewer::PinchAction::Rotate(turns) => {
-                    viewer.rotate_by(turns);
+                    viewer.twist_by(turns);
                     true
                 }
-                _ => false,
+                media_viewer::PinchAction::RotateEnd => {
+                    viewer.settle_rotation();
+                    true
+                }
             }
         });
         if changed {

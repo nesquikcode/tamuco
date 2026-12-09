@@ -47,24 +47,33 @@ pub fn render(
     let available_width = (width - margin * 2.0).max(80.0);
     let available_height = (height - top_reserved - bottom_reserved).max(80.0);
 
-    // A quarter turn swaps the picture's own width and height, so the fitted
-    // rectangle has to swap with it or a rotated photo would be letterboxed
-    // the wrong way.
-    let turns = viewer.turns();
+    // A fractional twist rotates the picture's bounding box; the fitted
+    // rectangle is derived from that box so the photo always stays on screen.
+    // At a settled quarter turn the box is just the swapped aspect, and at 0°
+    // it is the source aspect.
+    let photo = !item.video;
+    let angle = if photo {
+        viewer.rotation_angle(now)
+    } else {
+        0.0
+    };
+    let rotating = photo && viewer.is_rotating();
+    let (sin, cos) = angle.sin_cos();
     let aspect_width = f32::from(item.width.max(1));
     let aspect_height = f32::from(item.height.max(1));
-    let (aspect_width, aspect_height) = if turns % 2 == 0 {
-        (aspect_width, aspect_height)
-    } else {
-        (aspect_height, aspect_width)
-    };
-    let scale = (available_width / aspect_width).min(available_height / aspect_height);
-    let media_width = (aspect_width * scale).max(1.0);
-    let media_height = (aspect_height * scale).max(1.0);
+    let box_width = aspect_width * cos.abs() + aspect_height * sin.abs();
+    let box_height = aspect_height * cos.abs() + aspect_width * sin.abs();
+    let scale = (available_width / box_width).min(available_height / box_height);
+    let media_width = (box_width * scale).max(1.0);
+    let media_height = (box_height * scale).max(1.0);
     let media_left = (width - media_width) * 0.5;
     let media_top = top_reserved + (available_height - media_height) * 0.5;
 
     viewer.set_media_rect(media_left, media_top, media_width, media_height);
+    // A zoomed photo may cover the whole screen area between the top chrome and
+    // the bottom controls. Panning clamps to this frame, not to the smaller
+    // fitted rectangle, so an image edge stops at the screen edge.
+    viewer.set_viewport(width, available_height);
 
     let cached = net.cached_file(&item.sha256);
     let video = viewer.video();
@@ -87,7 +96,7 @@ pub fn render(
     // Only the thumbnail cache or the embedded preview: never the original.
     // Videos decode their first frame, photos are decoded as stills. A rotated
     // photo comes from the turn cache so the quarter turn is not re-applied on
-    // every frame.
+    // every frame; while a twist runs, the small fractional raster replaces it.
     let image = if surface_owned {
         None
     } else if item.video {
@@ -100,11 +109,13 @@ pub fn render(
             })
             .or_else(|| item.preview.clone())
     } else {
-        viewer.rotated_image().or_else(|| {
-            cached
-                .as_deref()
-                .and_then(|path| thumbnail::chat_image(&item.sha256, path))
-                .or_else(|| item.preview.clone())
+        viewer.rotation_preview().or_else(|| {
+            viewer.rotated_image().or_else(|| {
+                cached
+                    .as_deref()
+                    .and_then(|path| thumbnail::chat_image(&item.sha256, path))
+                    .or_else(|| item.preview.clone())
+            })
         })
     };
 
@@ -114,26 +125,45 @@ pub fn render(
     let pan = if item.video { (0.0, 0.0) } else { viewer.pan() };
     let draw_width = media_width * zoom;
     let draw_height = media_height * zoom;
-    let draw_left = pan.0 - (draw_width - media_width) * 0.5;
-    let draw_top = pan.1 - (draw_height - media_height) * 0.5;
+
+    // A photo interacts over the whole screen frame so a zoomed picture can be
+    // panned from any visible part of it and clipped at the frame, not at the
+    // fitted rectangle. Video keeps the fitted rectangle for the player.
+    let (frame_left, frame_top, frame_width, frame_height) = if photo {
+        (0.0, top_reserved, width, available_height)
+    } else {
+        (media_left, media_top, media_width, media_height)
+    };
+    let draw_left = pan.0 + (frame_width - draw_width) * 0.5;
+    let draw_top = pan.1 + (frame_height - draw_height) * 0.5;
 
     let mut media = div()
         .id("media-viewer-media")
         .absolute()
-        .left(px(media_left))
-        .top(px(media_top))
-        .w(px(media_width))
-        .h(px(media_height))
+        .left(px(frame_left))
+        .top(px(frame_top))
+        .w(px(frame_width))
+        .h(px(frame_height))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme.metrics.corner_radius))
         .overflow_hidden()
-        .bg(gpui::black())
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
         .on_pinch(cx.listener(|view, event: &PinchEvent, _, cx| {
             view.media_pinch(event, cx);
-        }));
+        }))
+        // The fitted picture frame stays visible as a rounded backdrop while a
+        // photo is not zoomed and the viewer letterboxes it.
+        .child(
+            div()
+                .absolute()
+                .left(px(media_left - frame_left))
+                .top(px(media_top - frame_top))
+                .w(px(media_width))
+                .h(px(media_height))
+                .rounded(px(theme.metrics.corner_radius))
+                .bg(gpui::black()),
+        );
 
     if let Some(image) = image {
         media = media.child(
@@ -143,6 +173,15 @@ pub fn render(
                 .top(px(draw_top))
                 .w(px(draw_width))
                 .h(px(draw_height))
+                // At the fitted size the picture keeps the rounded corners of
+                // the frame; once it is larger than the screen its corners are
+                // outside the clip and no longer matter. A twist preview has
+                // black corners, so it is never rounded.
+                .when(zoom <= 1.001 && !rotating, |element| {
+                    element
+                        .rounded(px(theme.metrics.corner_radius))
+                        .overflow_hidden()
+                })
                 .child(img(image).object_fit(ObjectFit::Contain).size_full()),
         );
     } else if !surface_owned {
@@ -156,7 +195,7 @@ pub fn render(
         // Dragging a zoomed picture. The listeners live on the window so the
         // pan keeps following the pointer after it leaves the media rect.
         let pan_view = cx.weak_entity();
-        let pan_rect = (media_left, media_top, media_width, media_height);
+        let pan_rect = (frame_left, frame_top, frame_width, frame_height);
         media = media
             .on_mouse_down(
                 MouseButton::Left,

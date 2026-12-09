@@ -1614,6 +1614,14 @@ impl PlatformWindow for AndroidPlatformWindow {
                                 ..Default::default()
                             },
                         ),
+                        crate::pinch::PinchUpdate::RotationEnd { x, y } => (
+                            gpui::point(gpui::px(x), gpui::px(y)),
+                            0.0,
+                            gpui::Modifiers {
+                                shift: true,
+                                ..Default::default()
+                            },
+                        ),
                     };
                     let _ = cb(gpui::PlatformInput::Pinch(gpui::PinchEvent {
                         position,

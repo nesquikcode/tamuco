@@ -40,11 +40,22 @@ const STREAM_START_BYTES: u64 = 256 * 1024;
 /// `moov` needs more data and the viewer must not re-read the file every frame.
 const PROBE_RETRY_BYTES: u64 = 64 * 1024;
 
+/// Ease applied when a twist (or a button press) settles on a quarter turn.
+const SNAP_DURATION: Duration = Duration::from_millis(180);
+
 /// Header probe result for the current video item.
 struct StreamProbe {
     sha256: String,
     prefix: u64,
     streamable: Option<bool>,
+}
+
+/// Eased rotation from the angle a twist (or button press) ended at to the
+/// nearest quarter turn. `from`/`to` are absolute clockwise radians.
+struct RotationSnap {
+    tween: Tween,
+    from: f32,
+    to: f32,
 }
 
 /// State of the fullscreen viewer while it is mounted.
@@ -62,6 +73,16 @@ pub struct MediaViewer {
     pan: (f32, f32),
     /// Clockwise quarter turns applied to photos.
     turns: u8,
+    /// Angle of an active two-finger twist in radians, relative to `turns`.
+    twist: f32,
+    /// A twist sample arrived, so the release settles on a quarter turn.
+    twisting: bool,
+    /// Eased rotation after a twist or a button press.
+    snap: Option<RotationSnap>,
+    /// Downscaled source used to paint a fractional rotation.
+    preview_source: Option<(String, Arc<image::RgbaImage>)>,
+    /// Raster of `preview_source` at the quantized display angle.
+    preview_image: Option<(f32, Arc<Image>)>,
     /// Photo image re-encoded at the current quarter turns.
     rotated: Option<(u8, Arc<Image>)>,
     /// Picture rectangle drawn last frame `(x, y, width, height)`, used to
@@ -69,6 +90,9 @@ pub struct MediaViewer {
     media_rect: Rc<Cell<(f32, f32, f32, f32)>>,
     /// Picture size drawn last frame, used to clamp panning.
     media_size: Rc<Cell<(f32, f32)>>,
+    /// Screen area the zoomed picture may cover `(width, height)`, set by the
+    /// paint pass. Panning stops when a picture edge reaches this frame.
+    viewport_size: Rc<Cell<(f32, f32)>>,
     /// Pointer position of an active pan drag, in window coordinates.
     pan_anchor: Option<(f32, f32)>,
     /// Result of the container probe for the selected video.
@@ -96,9 +120,15 @@ impl MediaViewer {
             zoom: transform::MIN_ZOOM,
             pan: (0.0, 0.0),
             turns: 0,
+            twist: 0.0,
+            twisting: false,
+            snap: None,
+            preview_source: None,
+            preview_image: None,
             rotated: None,
             media_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             media_size: Rc::new(Cell::new((0.0, 0.0))),
+            viewport_size: Rc::new(Cell::new((0.0, 0.0))),
             pan_anchor: None,
             stream_probe: None,
             stream: None,
@@ -142,11 +172,111 @@ impl MediaViewer {
         }
     }
 
-    /// Turns the picture by whole clockwise quarter turns.
+    /// Turns the photo by whole clockwise quarter turns with a short ease, so
+    /// the button feels the same as a gesture that snaps.
     pub fn rotate_by(&mut self, delta: isize) {
-        self.turns = (isize::from(self.turns) + delta).rem_euclid(4) as u8;
-        self.rotated = None;
+        let now = Instant::now();
+        let from = self.rotation_angle(now);
+        let to = (f32::from(self.turns) + delta as f32) * std::f32::consts::FRAC_PI_2;
+        self.twisting = false;
+        self.twist = 0.0;
         self.pan = (0.0, 0.0);
+        self.start_snap(from, to, now);
+    }
+
+    /// Follows the fingers during a twist. `quarters` is the angle change in
+    /// quarter turns, so `0.5` turns the photo 45° clockwise. The photo tracks
+    /// the gesture with a cheap raster; [`Self::settle_rotation`] eases it onto
+    /// the nearest step.
+    pub fn twist_by(&mut self, quarters: f32) {
+        if quarters == 0.0 {
+            return;
+        }
+        let now = Instant::now();
+        // A new twist during a settle picks up from the angle on screen.
+        if self.snap.is_some() {
+            let angle = self.rotation_angle(now);
+            self.snap = None;
+            self.turns = 0;
+            self.twist = angle;
+        }
+        self.twisting = true;
+        self.twist += quarters * std::f32::consts::FRAC_PI_2;
+        self.pan = (0.0, 0.0);
+    }
+
+    /// Ends a twist: the photo eases onto the nearest quarter turn. Does
+    /// nothing when the pair was only pinching.
+    pub fn settle_rotation(&mut self) {
+        if !self.twisting {
+            return;
+        }
+        let now = Instant::now();
+        self.twisting = false;
+        let from = self.rotation_angle(now);
+        self.twist = 0.0;
+        self.start_snap(from, transform::snap_quarter(from), now);
+    }
+
+    /// Absolute clockwise angle painted this frame, in radians.
+    pub fn rotation_angle(&self, now: Instant) -> f32 {
+        if let Some(snap) = self.snap.as_ref() {
+            let progress = snap.tween.value(now).clamp(0.0, 1.0);
+            snap.from + (snap.to - snap.from) * progress
+        } else {
+            f32::from(self.turns) * std::f32::consts::FRAC_PI_2 + self.twist
+        }
+    }
+
+    /// True while the photo is between quarter turns.
+    pub fn is_rotating(&self) -> bool {
+        self.twisting || self.snap.is_some()
+    }
+
+    /// The fractional-rotation raster painted while a twist runs.
+    pub fn rotation_preview(&self) -> Option<Arc<Image>> {
+        self.preview_image
+            .as_ref()
+            .map(|(_, image)| Arc::clone(image))
+    }
+
+    fn start_snap(&mut self, from: f32, to: f32, now: Instant) {
+        if (to - from).abs() < 0.001 {
+            self.commit_rotation(to);
+            return;
+        }
+        let mut tween = Tween::new(0.0);
+        tween.animate_to_with(
+            1.0,
+            now,
+            AnimationSpec::new(SNAP_DURATION, Easing::EaseOutCubic),
+        );
+        self.snap = Some(RotationSnap { tween, from, to });
+    }
+
+    /// Stores the settled quarter turn and drops the gesture rasters.
+    fn commit_rotation(&mut self, angle: f32) {
+        let quarters = (angle / std::f32::consts::FRAC_PI_2).round();
+        self.turns = quarters.rem_euclid(4.0) as u8;
+        self.twist = 0.0;
+        self.twisting = false;
+        self.snap = None;
+        self.rotated = None;
+        self.preview_image = None;
+        self.pan = (0.0, 0.0);
+    }
+
+    fn finish_rotation_snap(&mut self, now: Instant) {
+        let done = self
+            .snap
+            .as_ref()
+            .is_some_and(|snap| !snap.tween.is_animating(now));
+        if !done {
+            return;
+        }
+        if let Some(snap) = self.snap.take() {
+            self.commit_rotation(snap.to);
+        }
     }
 
     /// Moves a zoomed picture inside its frame. The clamp keeps a picture edge
@@ -193,13 +323,27 @@ impl MediaViewer {
 
     fn clamp_pan(&mut self) {
         let (width, height) = self.media_size.get();
-        self.pan = transform::clamp_pan(self.pan, width, height, self.zoom);
+        let (frame_width, frame_height) = self.viewport_size.get();
+        self.pan = transform::clamp_pan(
+            self.pan,
+            width * self.zoom,
+            height * self.zoom,
+            frame_width,
+            frame_height,
+        );
     }
 
     /// Stores the picture rectangle painted this frame.
     pub fn set_media_rect(&self, left: f32, top: f32, width: f32, height: f32) {
         self.media_rect.set((left, top, width, height));
         self.media_size.set((width, height));
+    }
+
+    /// Stores the screen area the zoomed picture may cover. Panning clamps
+    /// against this frame, so an image edge stops at the screen edge instead of
+    /// at the smaller fitted rectangle.
+    pub fn set_viewport(&self, width: f32, height: f32) {
+        self.viewport_size.set((width, height));
     }
 
     /// The photo rotated to the current quarter turns, when rotation is on.
@@ -239,7 +383,12 @@ impl MediaViewer {
     }
 
     pub fn is_animating(&self, now: Instant) -> bool {
-        self.anim.is_animating(now) || self.video.as_ref().is_some_and(|video| video.is_playing())
+        self.anim.is_animating(now)
+            || self
+                .snap
+                .as_ref()
+                .is_some_and(|snap| snap.tween.is_animating(now))
+            || self.video.as_ref().is_some_and(|video| video.is_playing())
     }
 
     pub fn finished(&self, now: Instant) -> bool {
@@ -269,6 +418,10 @@ impl MediaViewer {
         self.zoom = transform::MIN_ZOOM;
         self.pan = (0.0, 0.0);
         self.turns = 0;
+        self.twist = 0.0;
+        self.twisting = false;
+        self.snap = None;
+        self.preview_image = None;
         self.rotated = None;
         self.scroll = 0.0;
         true
@@ -313,6 +466,8 @@ impl MediaViewer {
         };
         if !item.video {
             self.stop_video();
+            self.finish_rotation_snap(now);
+            self.refresh_rotation_preview(net, now);
             self.refresh_rotated(net);
             return;
         }
@@ -445,6 +600,43 @@ impl MediaViewer {
             prefix: status.prefix,
             streamable,
         });
+    }
+
+    /// Builds the raster painted while a twist runs. Rebuilt only when the
+    /// display angle crosses a quantization step, so a gesture repaints the
+    /// small photo instead of decoding or rotating the original every frame.
+    fn refresh_rotation_preview(&mut self, net: &NetState, now: Instant) {
+        let Some(item) = self.items.get(self.index) else {
+            return;
+        };
+        if item.video || !self.is_rotating() {
+            self.preview_image = None;
+            return;
+        }
+        if self
+            .preview_source
+            .as_ref()
+            .is_none_or(|(sha256, _)| sha256 != &item.sha256)
+        {
+            self.preview_source = transform::photo_image(net, item)
+                .and_then(|image| transform::preview_source(&image))
+                .map(|source| (item.sha256.clone(), Arc::new(source)));
+            self.preview_image = None;
+        }
+        let Some((_, source)) = self.preview_source.as_ref() else {
+            return;
+        };
+        let angle = transform::quantize_angle(self.rotation_angle(now));
+        if self
+            .preview_image
+            .as_ref()
+            .is_some_and(|(cached, _)| *cached == angle)
+        {
+            return;
+        }
+        if let Some(image) = transform::rotate_preview(source, angle) {
+            self.preview_image = Some((angle, image));
+        }
     }
 
     /// Re-encodes the current photo when the quarter turn changed.
@@ -679,12 +871,53 @@ mod tests {
     fn rotating_wraps_and_resets_the_pan() {
         let mut viewer = viewer();
         viewer.rotate_by(1);
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
         assert_eq!(viewer.turns(), 1);
         viewer.rotate_by(-2);
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
         assert_eq!(viewer.turns(), 3);
         viewer.rotate_by(1);
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
         assert_eq!(viewer.turns(), 0);
         assert_eq!(viewer.pan(), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_button_turn_eases_to_the_next_quarter() {
+        let mut viewer = viewer();
+        let start = Instant::now();
+        viewer.rotate_by(1);
+        assert!(viewer.is_rotating());
+        // Mid-animation the photo is between the two quarter turns.
+        let angle = viewer.rotation_angle(start);
+        assert!(angle < std::f32::consts::FRAC_PI_2, "angle was {angle}");
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
+        assert_eq!(viewer.turns(), 1);
+        assert!(!viewer.is_rotating());
+    }
+
+    #[test]
+    fn a_twist_settles_on_the_nearest_quarter() {
+        let mut viewer = viewer();
+        // 54° clockwise snaps forwards, 22° would snap back.
+        viewer.twist_by(0.6);
+        assert!(viewer.is_rotating());
+        viewer.settle_rotation();
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
+        assert_eq!(viewer.turns(), 1);
+        assert!(!viewer.is_rotating());
+
+        viewer.twist_by(0.25);
+        viewer.settle_rotation();
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
+        assert_eq!(viewer.turns(), 1);
+    }
+
+    #[test]
+    fn a_plain_pinch_does_not_settle_a_rotation() {
+        let mut viewer = viewer();
+        viewer.settle_rotation();
+        assert!(!viewer.is_rotating());
     }
 
     #[test]
@@ -694,9 +927,10 @@ mod tests {
         viewer.zoom_by(10.0);
         assert_eq!(viewer.zoom(), transform::MAX_ZOOM);
         viewer.set_media_rect(0.0, 0.0, 200.0, 100.0);
+        viewer.set_viewport(100.0, 100.0);
         viewer.pan_by(1000.0, 1000.0);
         let (x, y) = viewer.pan();
-        assert!((x - 300.0).abs() < 0.01, "x was {x}");
+        assert!((x - 350.0).abs() < 0.01, "x was {x}");
         assert!((y - 150.0).abs() < 0.01, "y was {y}");
         viewer.zoom_by(0.001);
         assert_eq!(viewer.zoom(), transform::MIN_ZOOM);
