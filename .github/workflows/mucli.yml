@@ -40,7 +40,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.9", "3.12"]
+        python: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -68,6 +68,7 @@ jobs:
         id: version
         run: |
           python - <<'EOF'
+          import os
           import re
           from pathlib import Path
 
@@ -83,7 +84,7 @@ jobs:
           next_version = "{0}.{1}.{2}".format(parts[0], parts[1], micro)
           print("current={0}".format(current))
           print("next={0}".format(next_version))
-          with open(Path("$GITHUB_OUTPUT"), "a", encoding="utf-8") as out:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write("version={0}\n".format(next_version))
           EOF
 
@@ -91,6 +92,7 @@ jobs:
         id: exists
         run: |
           import json
+          import os
           import urllib.request
           url = "https://pypi.org/pypi/mucli-cli/json"
           req = urllib.request.Request(url, headers={"User-Agent": "mucli-ci/1.0"})
@@ -101,14 +103,12 @@ jobs:
           except Exception:
               versions = set()
           target = "${{ steps.version.outputs.version }}"
-          if target in versions:
-              print("version {0} already published; skipping".format(target))
-              print("needed=false")
-              with open(Path("$GITHUB_OUTPUT"), "a", encoding="utf-8") as out:
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              if target in versions:
+                  print("version {0} already published; skipping".format(target))
                   out.write("needed=false\n")
-          else:
-              print("version {0} is new; will publish".format(target))
-              with open(Path("$GITHUB_OUTPUT"), "a", encoding="utf-8") as out:
+              else:
+                  print("version {0} is new; will publish".format(target))
                   out.write("needed=true\n")
         shell: python
 
