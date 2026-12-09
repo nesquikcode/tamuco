@@ -74,7 +74,10 @@ pub(super) fn message_list(
     let gap = theme.metrics.small_spacing;
     // Message rows are separated by half the small gap: the nick and the
     // avatar already break a run, so the old full gap read as a blank line.
+    // A row that starts a new run adds the other half on top, so a change of
+    // author (or a pause) reads as a break while a run stays tight.
     let row_gap = (gap * 0.5).max(2.0);
+    let group_gap = row_gap;
     let horizontal_padding = theme.metrics.spacing;
     let vertical_padding = theme.metrics.small_spacing;
 
@@ -116,6 +119,8 @@ pub(super) fn message_list(
     let last_index = messages.len().saturating_sub(1);
     let view = view.clone();
     list(list_state.clone(), move |ix, window, _cx| {
+        // Extra space above a row that opens a new author run.
+        let mut new_group = false;
         let row = if ix == 0 {
             history_control(&theme, &history, &view).into_any_element()
         } else if ix <= messages.len() {
@@ -125,6 +130,7 @@ pub(super) fn message_list(
                 .checked_sub(1)
                 .and_then(|previous| messages.get(previous));
             let starts_group = starts_message_group(previous, message);
+            new_group = starts_group && index > 0;
             let row = message_row(
                 &theme,
                 message,
@@ -153,6 +159,12 @@ pub(super) fn message_list(
             }
         } else {
             let pending_index = ix - 1 - messages.len();
+            // The first outbox row opens a run unless the last confirmed
+            // message is also ours.
+            new_group = pending_index == 0
+                && messages
+                    .last()
+                    .is_some_and(|last| Some(last.uuid) != own_uuid);
             let message = &pending[pending_index];
             fade_in_row(
                 pending_row(
@@ -176,7 +188,12 @@ pub(super) fn message_list(
         // The list lays items out back to back; spacing lives on the wrapper
         // instead of a flex gap. `w_full` keeps the list row as wide as the
         // viewport so own messages still align to the right edge.
-        div().w_full().pb(px(row_gap)).child(row).into_any_element()
+        div()
+            .w_full()
+            .when(new_group, |row| row.pt(px(group_gap)))
+            .pb(px(row_gap))
+            .child(row)
+            .into_any_element()
     })
     .flex_1()
     .min_h(px(0.0))
@@ -766,7 +783,16 @@ fn message_row(
         * 1.5)
         .max(2.0);
     let has_attachments = !message.attachments.is_empty();
-    let nick_width = if starts_group && !own {
+    let has_nick = starts_group && !own;
+    // The nick line already separates the author from the text, so the text
+    // keeps only a quarter line under it; the bubble edge insets stay at half a
+    // line.
+    let text_top = if has_nick {
+        (edge * 0.4).max(2.0)
+    } else {
+        edge
+    };
+    let nick_width = if has_nick {
         wrapped_text_metrics(window, &author, time_font_size, inner_max_width).widest
     } else {
         0.0
@@ -860,8 +886,9 @@ fn message_row(
                 .flex()
                 .items_end()
                 .gap(px(time_gap))
+                .w_full()
                 .px(px(edge))
-                .pt(px(edge))
+                .pt(px(text_top))
                 .pb(px(edge))
                 .child(
                     div()
@@ -871,6 +898,9 @@ fn message_row(
                         .text_color(text_color)
                         .child(text.to_string()),
                 )
+                // The bubble can be wider than the text (a long nick on the
+                // line above); the spacer keeps the timestamp flush right.
+                .child(div().flex_1())
                 .child(message_time_label_div(
                     time_color,
                     time_font_size,
@@ -879,17 +909,18 @@ fn message_row(
                 )),
         );
     } else if !text.is_empty() && time_on_last_row {
-        // The last wrapped row is short enough: paint the timestamp at its end,
-        // aligned to the row's bottom.
-        let time_top = edge
+        // The last wrapped row is short enough: paint the timestamp flush right
+        // on that row, aligned to its bottom. Anchoring to the right edge keeps
+        // the label under the bubble's corner even when the row is short; an
+        // `left` offset would drift towards the middle.
+        let time_top = text_top
             + metrics.rows.saturating_sub(1) as f32 * line_height
             + (line_height - time_line_height);
-        let time_left = edge + metrics.last_row + time_gap;
         bubble = bubble.child(
             div()
                 .relative()
                 .px(px(edge))
-                .pt(px(edge))
+                .pt(px(text_top))
                 .pb(px(edge))
                 .child(
                     div()
@@ -907,7 +938,7 @@ fn message_row(
                         time_label.clone(),
                     )
                     .absolute()
-                    .left(px(time_left))
+                    .right(px(edge))
                     .top(px(time_top)),
                 ),
         );
@@ -922,7 +953,7 @@ fn message_row(
         bubble = bubble.child(
             div()
                 .px(px(edge))
-                .pt(px(edge))
+                .pt(px(text_top))
                 .pb(px(bottom_padding))
                 .min_w(px(0.0))
                 .line_height(px(line_height))
