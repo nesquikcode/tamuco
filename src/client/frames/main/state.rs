@@ -51,7 +51,11 @@ impl MainView {
             theme_edit: None,
             settings_error: None,
             cache_selection: HashSet::new(),
-            cache_expanded: HashSet::new(),
+            cache_server: None,
+            cache_kind: None,
+            cache_menu_open: false,
+            cache_preview: None,
+            cache_limit: settings::CACHE_PAGE,
             menu_open: false,
             menu_anim: Tween::new(0.0),
             #[cfg(feature = "debug-overlay")]

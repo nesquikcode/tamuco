@@ -382,8 +382,7 @@ impl Render for MainView {
                 page,
                 self.theme_edit.as_ref(),
                 self.settings_error.as_deref(),
-                &self.cache_expanded,
-                &self.cache_selection,
+                self.cache_view(),
                 appear,
                 cx,
             ));
@@ -461,8 +460,7 @@ impl Render for MainView {
                         *page,
                         self.theme_edit.as_ref(),
                         self.settings_error.as_deref(),
-                        &self.cache_expanded,
-                        &self.cache_selection,
+                        self.cache_view(),
                         closing_appear,
                         cx,
                     ));

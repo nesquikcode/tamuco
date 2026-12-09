@@ -17,7 +17,7 @@ use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
 use crate::client::frames::media_viewer;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
-use crate::client::net::RegistrationRequest;
+use crate::client::net::{CacheKind, RegistrationRequest};
 use crate::client::plugins::PluginHost;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::ContentTypes;
@@ -118,10 +118,18 @@ pub struct MainView {
     theme_edit: Option<settings::ThemeEditDraft>,
     /// Last failure of a settings toggle that writes the config.
     settings_error: Option<String>,
-    /// Checked blobs in the Memory page's cache tree, by SHA-256.
+    /// Checked blobs in the Memory page's cache browser, by SHA-256.
     cache_selection: HashSet<String>,
-    /// Expanded nodes of that tree, keyed by a stable node path.
-    cache_expanded: HashSet<String>,
+    /// Selected server of the cache browser, by `CacheGroup::key`.
+    cache_server: Option<String>,
+    /// Kind filter of the cache browser; `None` shows every kind.
+    cache_kind: Option<CacheKind>,
+    /// True while the cache browser's server dropdown is expanded.
+    cache_menu_open: bool,
+    /// Digest shown in the cache browser's large preview.
+    cache_preview: Option<String>,
+    /// Number of tiles the cache grid shows; raised by "Show more".
+    cache_limit: usize,
     /// Right-side settings drawer.
     menu_open: bool,
     menu_anim: Tween,

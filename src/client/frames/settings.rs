@@ -10,5 +10,6 @@ pub mod memory;
 pub mod page;
 pub mod theme;
 
+pub use memory::{CACHE_PAGE, CacheView};
 pub use page::{SettingsPage, overlay};
 pub use theme::ThemeEditDraft;

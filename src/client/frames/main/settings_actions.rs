@@ -274,12 +274,60 @@ impl MainView {
         cx.notify();
     }
 
-    /// Expands or collapses one node of the Memory page's cache tree.
-    pub fn toggle_cache_node(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.cache_expanded.remove(&key) {
-            self.cache_expanded.insert(key);
+    /// Expands or collapses the Memory page's server dropdown.
+    pub fn toggle_cache_menu(&mut self, cx: &mut Context<Self>) {
+        self.cache_menu_open = !self.cache_menu_open;
+        cx.notify();
+    }
+
+    /// Picks the server shown in the cache browser and closes the dropdown.
+    pub fn select_cache_server(&mut self, key: String, cx: &mut Context<Self>) {
+        self.cache_server = Some(key);
+        self.cache_menu_open = false;
+        self.cache_preview = None;
+        self.cache_limit = settings::CACHE_PAGE;
+        cx.notify();
+    }
+
+    /// Narrows the cache grid to one kind. `None` shows every kind.
+    pub fn set_cache_kind(&mut self, kind: Option<CacheKind>, cx: &mut Context<Self>) {
+        self.cache_kind = kind;
+        self.cache_preview = None;
+        self.cache_limit = settings::CACHE_PAGE;
+        cx.notify();
+    }
+
+    /// Extends the cache grid by one page of thumbnails.
+    pub fn show_more_cache(&mut self, cx: &mut Context<Self>) {
+        self.cache_limit = self.cache_limit.saturating_add(settings::CACHE_PAGE);
+        cx.notify();
+    }
+
+    /// Opens the large preview for a blob, or closes it when it is already up.
+    pub fn open_cache_preview(&mut self, sha256: String, cx: &mut Context<Self>) {
+        if self.cache_preview.as_deref() == Some(sha256.as_str()) {
+            self.cache_preview = None;
+        } else {
+            self.cache_preview = Some(sha256);
         }
         cx.notify();
+    }
+
+    pub fn close_cache_preview(&mut self, cx: &mut Context<Self>) {
+        self.cache_preview = None;
+        cx.notify();
+    }
+
+    /// Borrows the cache browser state for the Memory page renderer.
+    pub(super) fn cache_view(&self) -> settings::CacheView<'_> {
+        settings::CacheView {
+            server: self.cache_server.as_deref(),
+            kind: self.cache_kind,
+            menu_open: self.cache_menu_open,
+            preview: self.cache_preview.as_deref(),
+            selected: &self.cache_selection,
+            limit: self.cache_limit,
+        }
     }
 
     /// Checks or unchecks every digest in one tree node. A node that was
@@ -312,6 +360,7 @@ impl MainView {
         let hashes = self.cache_selection.iter().cloned().collect::<Vec<_>>();
         let deleted = cx.global::<NetGlobal>().net.delete_cached_files(&hashes);
         self.cache_selection.clear();
+        self.cache_preview = None;
         self.settings_error = deleted
             .error
             .map(|error| format!("failed to delete cached files: {error}"));
