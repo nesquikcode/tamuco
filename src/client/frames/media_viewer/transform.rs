@@ -11,7 +11,6 @@
 //! bounded chat thumbnail (512 px), so decoding, rotating and re-encoding one
 //! is cheap and happens only when the quarter turn changes.
 
-use std::io::Cursor;
 use std::sync::Arc;
 
 use gpui::{Image, ImageFormat, PinchEvent, ScrollDelta};
@@ -109,14 +108,20 @@ pub fn rotate_image(image: &Arc<Image>, turns: u8) -> Option<Arc<Image>> {
         _ => decoded.rotate270(),
     };
     let mut bytes = Vec::new();
-    decoded
-        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
-        .ok()?;
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY);
+    encoder.encode_image(&decoded).ok()?;
     Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)))
 }
 
-/// Long side cap of the raster painted while a twist is in progress.
-pub const PREVIEW_MAX: u32 = 320;
+/// Long side cap of the raster painted while a twist is in progress. It matches
+/// the chat thumbnail cap, so the gesture raster carries the same detail as the
+/// settled quarter-turn image instead of looking soft next to it.
+pub const PREVIEW_MAX: u32 = 512;
+
+/// JPEG quality of the gesture raster and the settled quarter turn. Matches the
+/// chat thumbnail encoder: re-encoding at the default 75 left visible block
+/// noise on flat areas.
+const JPEG_QUALITY: u8 = 85;
 
 /// Angle step of the twist preview. The raster is rebuilt only when the
 /// displayed angle crosses a step, which bounds the work per gesture frame.
@@ -129,16 +134,24 @@ pub fn quantize_angle(angle: f32) -> f32 {
 
 /// Decodes a chat thumbnail into the small RGBA bitmap the twist preview is
 /// rotated from. One decode per gesture keeps the fractional rotation cheap.
+/// The long side is capped at [`PREVIEW_MAX`] with the source aspect kept: a
+/// square cap would squeeze a portrait or panorama and the rotated raster would
+/// no longer line up with the fitted picture.
 pub fn preview_source(image: &Arc<Image>) -> Option<image::RgbaImage> {
     let decoded = image::load_from_memory(&image.bytes).ok()?.to_rgba8();
     let (width, height) = decoded.dimensions();
-    if width <= PREVIEW_MAX && height <= PREVIEW_MAX {
+    let longest = width.max(height);
+    if longest <= PREVIEW_MAX {
         return Some(decoded);
     }
-    Some(image::imageops::thumbnail(
+    let scale = PREVIEW_MAX as f32 / longest as f32;
+    let target_width = ((width as f32 * scale).round() as u32).max(1);
+    let target_height = ((height as f32 * scale).round() as u32).max(1);
+    Some(image::imageops::resize(
         &decoded,
-        PREVIEW_MAX,
-        PREVIEW_MAX,
+        target_width,
+        target_height,
+        image::imageops::FilterType::Triangle,
     ))
 }
 
@@ -185,8 +198,9 @@ pub fn rotate_preview(source: &image::RgbaImage, angle: f32) -> Option<Arc<Image
     }
 
     let mut bytes = Vec::new();
-    image::DynamicImage::ImageRgb8(rotated)
-        .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Jpeg)
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, JPEG_QUALITY);
+    encoder
+        .encode_image(&image::DynamicImage::ImageRgb8(rotated))
         .ok()?;
     Some(Arc::new(Image::from_bytes(ImageFormat::Jpeg, bytes)))
 }
@@ -238,6 +252,7 @@ fn sample_bilinear(source: &image::RgbaImage, x: f32, y: f32) -> image::Rgba<u8>
 mod tests {
     use super::*;
     use gpui::{Modifiers, TouchPhase, point, px};
+    use std::io::Cursor;
 
     fn pinch(delta: f32, shift: bool) -> PinchEvent {
         PinchEvent {
@@ -353,5 +368,25 @@ mod tests {
         // 45°: (40 + 20) / √2 ≈ 42.4, rounded up to 43 on both axes.
         assert_eq!(decoded.width(), 43);
         assert_eq!(decoded.height(), 43);
+    }
+
+    #[test]
+    fn preview_source_keeps_the_source_aspect() {
+        // A square cap would squeeze this 2:1 picture into 512×512 and the
+        // rotated raster would no longer line up with the fitted frame.
+        let source = gradient(1024, 512);
+        let preview = preview_source(&source).expect("decode");
+        assert_eq!(preview.dimensions(), (512, 256));
+
+        let tall = gradient(300, 900);
+        let preview = preview_source(&tall).expect("decode");
+        assert_eq!(preview.dimensions(), (171, 512));
+    }
+
+    #[test]
+    fn a_small_preview_source_is_not_resized() {
+        let source = gradient(320, 180);
+        let preview = preview_source(&source).expect("decode");
+        assert_eq!(preview.dimensions(), (320, 180));
     }
 }
