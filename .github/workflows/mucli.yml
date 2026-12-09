@@ -3,10 +3,10 @@ name: mucli
 # Tests the pure-Python CLI and auto-publishes the `mucli-cli` distribution.
 #
 # Publishing flow (no release tags, no Trusted Publishing setup needed):
-#   1. On every push that touches `mucli/**` (or a manual run) the `publish`
-#      job reads `mucli/src/mucli/__init__.py` for the version, bumps the micro
-#      number (`0.1.0` -> `0.1.1`), and asks PyPI whether that version exists.
-#   2. If it does not exist, the sdist/wheel are built and uploaded with twine
+#   1. The `publish` job reads `mucli/src/mucli/__init__.py` for the version and
+#      asks PyPI whether exactly that version exists.
+#   2. If it does not exist, the sdist/wheel are built from that source (so the
+#      published version always equals `__version__`) and uploaded with twine
 #      using the `PYPI_API_TOKEN` secret. If it already exists (the same source
 #      was pushed twice, or the previous run already published it) the job is a
 #      no-op, so publishing stays idempotent.
@@ -77,14 +77,11 @@ jobs:
           if not match:
               raise SystemExit("no __version__ found")
           current = match.group(1)
-          parts = current.split(".")
-          if len(parts) != 3 or not all(p.isdigit() for p in parts):
-              raise SystemExit("version must be x.y.z")
-          next_version = "{0}.{1}.{2}".format(parts[0], parts[1], int(parts[2]) + 1)
-          print("current={0}".format(current))
-          print("next={0}".format(next_version))
+          if not re.fullmatch(r"\d+\.\d+\.\d+", current):
+              raise SystemExit("version must be x.y.z: {0}".format(current))
+          print("version={0}".format(current))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write("version={0}\n".format(next_version))
+              out.write("version={0}\n".format(current))
           EOF
 
       - name: Check whether the version is already on PyPI
@@ -116,6 +113,27 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build --outdir dist mucli
+
+      - name: Sanity-check the built version
+        if: steps.exists.outputs.needed == 'true'
+        run: |
+          python - <<'EOF'
+          import glob
+          import os
+          import zipfile
+
+          wheel = sorted(glob.glob("dist/*.whl"))[0]
+          with zipfile.ZipFile(wheel) as zf:
+              meta = zf.read(
+                  [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")][0]
+              ).decode("utf-8")
+          expected = "Version: ${{ steps.version.outputs.version }}"
+          if expected not in meta:
+              raise SystemExit(
+                  "built version mismatch: expected {0}".format(expected)
+              )
+          print("built version matches: {0}".format(expected))
+          EOF
 
       - name: Publish to PyPI
         if: steps.exists.outputs.needed == 'true'
