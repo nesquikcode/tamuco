@@ -32,12 +32,15 @@ pub(super) async fn full_session(
     let (outgoing, outgoing_rx) = smol::channel::unbounded::<Server>();
 
     // File IO runs on the blocking executor and does not need the shared
-    // state; take the directory once so chunk handling never holds the lock.
-    // The manager is connection-local: it keeps staging files open across
-    // interleaved chunks of several uploads and closes them when the
-    // connection ends.
-    let files_dir = ctx.vars.lock().unwrap().files_dir.clone();
-    let uploads = Arc::new(Mutex::new(UploadManager::new()));
+    // state; take the directory and the metadata key once so chunk handling
+    // never holds the lock. The manager is connection-local: it keeps staging
+    // files open across interleaved chunks of several uploads and closes them
+    // when the connection ends.
+    let (files_dir, master_key) = {
+        let vars = ctx.vars.lock().unwrap();
+        (vars.files_dir.clone(), vars.master_key().cloned())
+    };
+    let uploads = Arc::new(Mutex::new(UploadManager::new(master_key)));
 
     ctx.router.register(Connection {
         id,

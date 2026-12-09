@@ -19,6 +19,10 @@
 //! chunk handling, finalization) and the `storage` child module (reading,
 //! deleting and metadata helpers); the public paths defined here stay
 //! unchanged.
+//!
+//! `.meta` files are sealed with a key derived from the server master key
+//! (`HKDF-SHA256(MK, "tamuco/meta/v1")`, see [`crate::server::crypto`]); the
+//! content bytes under `files/<sha256>` are still plaintext in phase P0.
 
 mod storage;
 #[cfg(test)]

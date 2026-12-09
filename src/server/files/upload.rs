@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::protocol::{FILE_CHUNK_SIZE, MAX_FILE_SIZE};
+use crate::server::crypto::MasterKey;
 
 use super::storage::{encode_hex, file_len, is_valid_hash, write_metadata};
 
@@ -39,6 +40,8 @@ const MAX_OPEN_UPLOADS: usize = 32;
 pub struct UploadManager {
     sessions: HashMap<(Uuid, String), UploadSession>,
     dir_ready: bool,
+    /// Metadata encryption key; `None` only for the in-memory test state.
+    master_key: Option<MasterKey>,
 }
 
 impl Default for UploadManager {
@@ -46,6 +49,7 @@ impl Default for UploadManager {
         Self {
             sessions: HashMap::new(),
             dir_ready: false,
+            master_key: None,
         }
     }
 }
@@ -59,8 +63,12 @@ struct UploadSession {
 }
 
 impl UploadManager {
-    pub fn new() -> Self {
-        Self::default()
+    /// Creates a manager that seals `files/<sha>.meta` with `master_key`.
+    pub fn new(master_key: Option<MasterKey>) -> Self {
+        Self {
+            master_key,
+            ..Self::default()
+        }
     }
 
     /// Handles one upload chunk. `uploader` only separates staging files of
@@ -198,6 +206,7 @@ impl UploadManager {
         drop(file);
         finalize(
             files_dir,
+            self.master_key.as_ref(),
             &staging,
             &final_path,
             sha256,
@@ -272,6 +281,7 @@ fn staging_path(files_dir: &Path, sha256: &str, uploader: Uuid) -> PathBuf {
 /// Verifies the staged file's digest and atomically renames it into place.
 fn finalize(
     files_dir: &Path,
+    master_key: Option<&MasterKey>,
     staging: &Path,
     final_path: &Path,
     sha256: &str,
@@ -294,6 +304,6 @@ fn finalize(
         return UploadOutcome::Rejected(format!("store file: {err}"));
     }
 
-    write_metadata(files_dir, sha256, size);
+    write_metadata(files_dir, master_key, sha256, size);
     UploadOutcome::Stored { total_size: size }
 }

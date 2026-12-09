@@ -3,18 +3,23 @@
 use super::persisted::{
     AvatarPersistedChat, AvatarPersistedUser, AvatarServerChat, AvatarServerChatMember,
     AvatarServerData, LegacyPersistedChat, LegacyPersistedUser, LegacyServerChat,
-    LegacyServerChatMember, LegacyServerData,
+    LegacyServerChatMember, LegacyServerData, ServerData,
 };
 use super::*;
 
 use uuid::Uuid;
 
+use crate::protocol::MAX_MESSAGE_ATTACHMENTS;
 use crate::protocol::chat::{
     Attachments, ChatPermissions, ClientChatMember, ServerChat, ServerChatMember, ServerUser,
     SizedContent, UuidPair,
 };
 use crate::protocol::packets::CreateChatFailedReason;
-use crate::protocol::MAX_MESSAGE_ATTACHMENTS;
+use crate::server::crypto::{self, MasterKey};
+
+fn test_master_key() -> MasterKey {
+    MasterKey::from_bytes([0x42; 32])
+}
 
 fn test_user(real_uuid: Uuid, virtual_uuid: Uuid, username: &str) -> ServerUser {
     ServerUser {
@@ -637,7 +642,7 @@ fn legacy_data_without_avatars_still_loads() {
     let raw = postcard::to_extend(&legacy, Vec::<u8>::new()).unwrap();
     std::fs::write(&path, raw).unwrap();
 
-    let loaded = ServerVars::load_or_create(Some(path.clone())).unwrap();
+    let loaded = ServerVars::load_or_create(Some(path.clone()), Some(test_master_key())).unwrap();
     assert_eq!(loaded.chats.len(), 1);
     assert_eq!(loaded.users.len(), 1);
     assert_eq!(loaded.users[&real_uuid].avatar_sha256, None);
@@ -695,7 +700,7 @@ fn avatar_layout_data_loads_usernames_as_nicknames() {
     let raw = postcard::to_extend(&avatar_data, Vec::<u8>::new()).unwrap();
     std::fs::write(&path, raw).unwrap();
 
-    let loaded = ServerVars::load_or_create(Some(path.clone())).unwrap();
+    let loaded = ServerVars::load_or_create(Some(path.clone()), Some(test_master_key())).unwrap();
     let user = &loaded.users[&real_uuid];
     assert_eq!(user.nickname.as_deref(), Some("old display name"));
     assert!(user.username.is_none());
@@ -712,7 +717,7 @@ fn avatar_layout_data_loads_usernames_as_nicknames() {
 #[test]
 fn state_roundtrips_through_postcard_file() {
     let path = std::env::temp_dir().join(format!("tamuco-data-{}.bin", Uuid::new_v4()));
-    let mut vars = ServerVars::load_or_create(Some(path.clone())).unwrap();
+    let mut vars = ServerVars::load_or_create(Some(path.clone()), Some(test_master_key())).unwrap();
 
     let real_uuid = Uuid::new_v4();
     let virtual_uuid = Uuid::new_v4();
@@ -744,7 +749,14 @@ fn state_roundtrips_through_postcard_file() {
     vars.update_avatar(real_uuid, Some(avatar.clone()));
     vars.save().unwrap();
 
-    let loaded = ServerVars::load_or_create(Some(path.clone())).unwrap();
+    let raw = std::fs::read(&path).unwrap();
+    assert!(crypto::is_envelope(&raw), "saved state must be encrypted");
+    assert!(
+        !raw.windows(b"hello".len()).any(|window| window == b"hello"),
+        "plaintext message text must not appear in the file"
+    );
+
+    let loaded = ServerVars::load_or_create(Some(path.clone()), Some(test_master_key())).unwrap();
     assert_eq!(loaded.chats.len(), 1);
     assert_eq!(loaded.users.len(), 1);
     assert_eq!(
@@ -770,4 +782,128 @@ fn state_roundtrips_through_postcard_file() {
     );
 
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn legacy_plaintext_data_loads_and_is_rewritten_encrypted() {
+    let dir = std::env::temp_dir().join(format!("tamuco-legacy-encrypt-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("remuco-server.data");
+
+    let legacy = ServerData {
+        chats: Vec::new(),
+        users: Vec::new(),
+    };
+    let plaintext = postcard::to_extend(&legacy, Vec::<u8>::new()).unwrap();
+    std::fs::write(&path, &plaintext).unwrap();
+
+    let key = test_master_key();
+    let loaded = ServerVars::load_or_create(Some(path.clone()), Some(key.clone())).unwrap();
+    assert!(loaded.chats.is_empty());
+
+    let rewritten = std::fs::read(&path).unwrap();
+    assert!(
+        crypto::is_envelope(&rewritten),
+        "a legacy plaintext file must be upgraded on load"
+    );
+    assert_ne!(rewritten, plaintext);
+    assert_eq!(
+        crypto::open(key.as_bytes(), &rewritten).unwrap(),
+        postcard::to_extend(
+            &ServerData {
+                chats: Vec::new(),
+                users: Vec::new(),
+            },
+            Vec::<u8>::new()
+        )
+        .unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn wrong_master_key_reports_an_error_instead_of_empty_state() {
+    let dir = std::env::temp_dir().join(format!("tamuco-wrong-key-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("remuco-server.data");
+
+    let writer =
+        ServerVars::load_or_create(Some(path.clone()), Some(MasterKey::from_bytes([1; 32])))
+            .unwrap();
+    writer.save().unwrap();
+
+    let result =
+        ServerVars::load_or_create(Some(path.clone()), Some(MasterKey::from_bytes([2; 32])));
+    let err = result
+        .err()
+        .expect("wrong key must not load an empty state");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    assert!(err.to_string().contains("decrypt"));
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn truncated_envelope_is_rejected() {
+    let dir = std::env::temp_dir().join(format!("tamuco-truncated-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("remuco-server.data");
+
+    let key = test_master_key();
+    let vars = ServerVars::load_or_create(Some(path.clone()), Some(key.clone())).unwrap();
+    vars.save().unwrap();
+
+    let mut raw = std::fs::read(&path).unwrap();
+    raw.truncate(crypto::HEADER_LEN + 4);
+    std::fs::write(&path, &raw).unwrap();
+
+    let result = ServerVars::load_or_create(Some(path.clone()), Some(key));
+    let err = result.err().expect("truncated envelope must be rejected");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn corrupt_envelope_is_rejected() {
+    let dir = std::env::temp_dir().join(format!("tamuco-corrupt-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("remuco-server.data");
+
+    let key = test_master_key();
+    let vars = ServerVars::load_or_create(Some(path.clone()), Some(key.clone())).unwrap();
+    vars.save().unwrap();
+
+    let mut raw = std::fs::read(&path).unwrap();
+    let last = raw.len() - 1;
+    raw[last] ^= 0x80;
+    std::fs::write(&path, &raw).unwrap();
+
+    let result = ServerVars::load_or_create(Some(path.clone()), Some(key));
+    assert!(result.is_err());
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn persistence_disabled_does_not_need_a_key() {
+    let mut vars = ServerVars::load_or_create(None, None).unwrap();
+    let real_uuid = Uuid::new_v4();
+    vars.users
+        .insert(real_uuid, test_user(real_uuid, Uuid::new_v4(), "tester"));
+
+    vars.save().unwrap();
+    assert!(vars.master_key().is_none());
+}
+
+#[test]
+fn a_persistent_state_requires_a_master_key() {
+    let path = std::env::temp_dir().join(format!("tamuco-no-key-{}.bin", Uuid::new_v4()));
+    let result = ServerVars::load_or_create(Some(path.clone()), None);
+    let err = result
+        .err()
+        .expect("a persistent state must not load without a key");
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(!path.exists());
 }

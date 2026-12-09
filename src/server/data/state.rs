@@ -2,7 +2,7 @@
 
 use super::*;
 
-use super::persisted::{decode_server_data, PersistedChat, PersistedUser, ServerData};
+use super::persisted::{PersistedChat, PersistedUser, ServerData, decode_server_data};
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -21,6 +21,7 @@ use crate::protocol::{
     CHAT_AVATAR_SHA256_HEX_LEN, MAX_CHATDESCRIPTION_SIZE, MAX_CHATMESSAGE_SIZE, MAX_CHATNAME_SIZE,
     MAX_MESSAGE_ATTACHMENTS, MAX_NICKNAME_SIZE,
 };
+use crate::server::crypto::{self, MasterKey};
 
 /// In-memory server state. Persistent keys live in `server::keys`, live
 /// sockets live inside connection tasks and are only referenced by the router.
@@ -38,6 +39,9 @@ pub struct ServerVars {
     dedup_order: VecDeque<(Uuid, Uuid)>,
     /// `None` disables persistence (used by unit tests).
     data_path: Option<PathBuf>,
+    /// At-rest key used when `data_path` is set. `None` only when persistence
+    /// is disabled; a persistent server resolves it once at startup.
+    master_key: Option<MasterKey>,
     /// Content-addressed file storage next to the data file.
     pub files_dir: PathBuf,
 }
@@ -86,21 +90,39 @@ impl ServerVars {
             dedup: HashMap::new(),
             dedup_order: VecDeque::new(),
             data_path: None,
+            master_key: None,
             files_dir: PathBuf::from("./files"),
         }
     }
 
-    /// Loads chats, messages and users from a postcard file. A missing file
-    /// starts an empty state; a corrupt file is an error so the caller does
-    /// not silently overwrite it.
-    pub fn load_or_create(path: Option<PathBuf>) -> io::Result<Self> {
-        let path = path.unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_PATH));
+    /// Loads chats, messages and users from an encrypted postcard file.
+    ///
+    /// A missing file starts an empty state; a corrupt or undecryptable file is
+    /// an error so the caller does not silently overwrite it. A legacy
+    /// plaintext file still loads and is rewritten encrypted right away.
+    ///
+    /// `path = None` disables persistence entirely and never touches the key.
+    pub fn load_or_create(
+        path: Option<PathBuf>,
+        master_key: Option<MasterKey>,
+    ) -> io::Result<Self> {
+        let Some(path) = path else {
+            return Ok(Self::new());
+        };
+        let Some(master_key) = master_key else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "persistent server data requires a master key",
+            ));
+        };
+
         let files_dir = files_dir_for(&path);
         let raw = match fs::read(&path) {
             Ok(raw) => raw,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 return Ok(Self {
                     data_path: Some(path),
+                    master_key: Some(master_key),
                     files_dir,
                     ..Self::new()
                 });
@@ -108,7 +130,19 @@ impl ServerVars {
             Err(err) => return Err(err),
         };
 
-        let data = decode_server_data(&raw).map_err(|err| {
+        let encrypted = crypto::is_envelope(&raw);
+        let plaintext = if encrypted {
+            crypto::open(master_key.as_bytes(), &raw).map_err(|err| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("failed to decrypt server data '{}': {err}", path.display()),
+                )
+            })?
+        } else {
+            raw
+        };
+
+        let data = decode_server_data(&plaintext).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("failed to decode server data '{}': {err}", path.display()),
@@ -117,6 +151,7 @@ impl ServerVars {
 
         let mut vars = Self {
             data_path: Some(path),
+            master_key: Some(master_key),
             files_dir,
             ..Self::new()
         };
@@ -143,15 +178,44 @@ impl ServerVars {
             vars.users.insert(user.uuids.real_uuid, user.into_user());
         }
 
+        // Old servers wrote a plaintext postcard blob. Upgrade it immediately
+        // through the same atomic temp-file + rename path as every later save,
+        // and fail loudly instead of running on unencrypted data.
+        if !encrypted {
+            let display = vars
+                .data_path
+                .as_ref()
+                .map_or_else(|| String::from("?"), |path| path.display().to_string());
+            vars.save().map_err(|err| {
+                io::Error::new(
+                    err.kind(),
+                    format!(
+                        "failed to rewrite plaintext server data '{display}' as ciphertext: {err}"
+                    ),
+                )
+            })?;
+        }
+
         Ok(vars)
     }
 
-    /// Writes the canonical state to the configured postcard file. No-op when
+    /// Master key used for at-rest encryption, if persistence is enabled.
+    pub fn master_key(&self) -> Option<&MasterKey> {
+        self.master_key.as_ref()
+    }
+
+    /// Writes the canonical state as an encrypted envelope. No-op when
     /// persistence is disabled.
     pub fn save(&self) -> io::Result<()> {
         let Some(path) = &self.data_path else {
             return Ok(());
         };
+        let master_key = self.master_key.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot save server data without a master key",
+            )
+        })?;
 
         let mut chats = self
             .chats
@@ -172,6 +236,7 @@ impl ServerVars {
 
         let data = ServerData { chats, users };
         let encoded = postcard::to_extend(&data, Vec::<u8>::new()).map_err(io::Error::other)?;
+        let sealed = crypto::seal(master_key.as_bytes(), &encoded);
 
         let file_name = path
             .file_name()
@@ -179,7 +244,7 @@ impl ServerVars {
             .unwrap_or_else(|| String::from("remuco-server.data"));
         let temp_path = path.with_file_name(format!("{file_name}.tmp"));
 
-        fs::write(&temp_path, encoded)?;
+        fs::write(&temp_path, sealed)?;
         if let Err(err) = fs::rename(&temp_path, path) {
             let _ = fs::remove_file(&temp_path);
             return Err(err);

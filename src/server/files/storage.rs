@@ -8,6 +8,7 @@ use std::{
 };
 
 use crate::protocol::{FILE_CHUNK_SIZE, SHA256_HEX_LEN};
+use crate::server::crypto::{self, MasterKey};
 
 /// Reads up to [`FILE_CHUNK_SIZE`] bytes starting at `offset`.
 pub fn read_chunk(files_dir: &Path, sha256: &str, offset: u64) -> Option<(bool, Vec<u8>)> {
@@ -47,9 +48,23 @@ pub fn delete_file(files_dir: &Path, sha256: &str) -> bool {
 }
 
 /// Reads the stored metadata JSON, if present.
-pub fn read_metadata(files_dir: &Path, sha256: &str) -> Option<serde_json::Value> {
+///
+/// Metadata written by this build is an at-rest envelope; a legacy plaintext
+/// JSON file is still accepted. `master_key = None` can only read the legacy
+/// form (the in-memory test state has no key).
+pub fn read_metadata(
+    files_dir: &Path,
+    sha256: &str,
+    master_key: Option<&MasterKey>,
+) -> Option<serde_json::Value> {
     let raw = fs::read(files_dir.join(format!("{sha256}.meta"))).ok()?;
-    serde_json::from_slice(&raw).ok()
+    let plaintext = if crypto::is_envelope(&raw) {
+        let key = master_key?;
+        crypto::open(&key.meta_key(), &raw).ok()?
+    } else {
+        raw
+    };
+    serde_json::from_slice(&plaintext).ok()
 }
 
 pub(super) fn is_valid_hash(sha256: &str) -> bool {
@@ -59,7 +74,22 @@ pub(super) fn is_valid_hash(sha256: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-pub(super) fn write_metadata(files_dir: &Path, sha256: &str, size: u64) {
+/// Writes the metadata JSON as an at-rest envelope.
+///
+/// `master_key = None` only exists for the in-memory unit-test state. Metadata
+/// is then not written at all: writing it in plaintext would silently downgrade
+/// the on-disk format, and no production path runs without a key.
+pub(super) fn write_metadata(
+    files_dir: &Path,
+    master_key: Option<&MasterKey>,
+    sha256: &str,
+    size: u64,
+) {
+    let Some(master_key) = master_key else {
+        eprintln!("tamuco: refusing to write file metadata without a master key");
+        return;
+    };
+
     let stored_at_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
@@ -72,10 +102,11 @@ pub(super) fn write_metadata(files_dir: &Path, sha256: &str, size: u64) {
     let Ok(encoded) = serde_json::to_vec(&metadata) else {
         return;
     };
+    let sealed = crypto::seal(&master_key.meta_key(), &encoded);
 
     let path = files_dir.join(format!("{sha256}.meta"));
     let temp = files_dir.join(format!("{sha256}.meta.tmp"));
-    if fs::write(&temp, encoded).is_ok() && fs::rename(&temp, &path).is_err() {
+    if fs::write(&temp, sealed).is_ok() && fs::rename(&temp, &path).is_err() {
         let _ = fs::remove_file(&temp);
     }
 }

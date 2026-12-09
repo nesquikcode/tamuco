@@ -1,4 +1,6 @@
 pub mod connection;
+pub mod crypto;
+pub mod data;
 pub mod files;
 pub mod frame;
 pub mod handlers;
@@ -7,4 +9,3 @@ pub mod keys;
 pub mod main;
 pub mod plugins;
 pub mod router;
-pub mod data;

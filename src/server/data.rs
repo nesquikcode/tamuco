@@ -28,7 +28,7 @@ pub const MAX_DEDUP_ENTRIES: usize = 4096;
 
 /// File storage directory that belongs to a data file: a `files` sibling of
 /// the data file, or `./files` when the data file has no parent.
-fn files_dir_for(data_path: &std::path::Path) -> PathBuf {
+pub(crate) fn files_dir_for(data_path: &std::path::Path) -> PathBuf {
     match data_path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join("files"),
         _ => PathBuf::from("./files"),

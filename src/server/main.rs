@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use smol::net::TcpListener;
@@ -5,10 +6,10 @@ use smol::net::TcpListener;
 use crate::logging::logger::{LogLevel, Logger};
 use crate::protocol::challenge::server as challenge_server;
 use crate::server::connection::{CHALLENGE_DIFFICULTY, ServerContext, serve_connection};
+use crate::server::crypto::{self, KeySource};
+use crate::server::data::{DEFAULT_DATA_PATH, ServerConfig, ServerVars};
 use crate::server::keys;
-use crate::server::plugins::PluginHost;
 use crate::server::router::RouterHandle;
-use crate::server::data::{ServerConfig, ServerVars};
 
 pub fn main() {
     let logger = Arc::new(Logger::new("server", LogLevel::DBG));
@@ -21,7 +22,28 @@ pub fn main() {
             return;
         }
     };
-    let vars = match ServerVars::load_or_create(None) {
+    // The master key is resolved exactly once. Broken key material stops the
+    // server before it opens (and could truncate) the data file.
+    let data_path = PathBuf::from(DEFAULT_DATA_PATH);
+    let master_key = match crypto::MasterKey::resolve(&data_path) {
+        Ok(resolved) => {
+            match &resolved.source {
+                KeySource::Environment => logger.warn(
+                    "TAMUCO_MASTER_KEY is set: the key is visible in the process environment and inherited by child processes",
+                ),
+                KeySource::File(path) => logger.warn(&format!(
+                    "using master key file '{}' next to the data file: a stolen copy of the data directory includes the key; prefer TAMUCO_MASTER_KEY or an OS keystore",
+                    path.display()
+                )),
+            }
+            resolved.key
+        }
+        Err(err) => {
+            logger.critical(&format!("failed to resolve the server master key: {err}"));
+            return;
+        }
+    };
+    let vars = match ServerVars::load_or_create(Some(data_path), Some(master_key)) {
         Ok(vars) => vars,
         Err(err) => {
             logger.critical(&format!("failed to load server data: {err}"));
@@ -32,7 +54,10 @@ pub fn main() {
     let ctx = ServerContext {
         vars: Arc::new(Mutex::new(vars)),
         router: RouterHandle::new(Arc::clone(&logger)),
-        plugins: Arc::new(Mutex::new(PluginHost::empty())),
+        plugins: Arc::new(Mutex::new(crate::server::plugins::load_host(
+            &config.plugins_dir,
+            &logger,
+        ))),
         logger: Arc::clone(&logger),
         challenge: challenge_server::ServerConfig {
             secret: keys.challenge_secret,

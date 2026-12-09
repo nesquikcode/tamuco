@@ -20,9 +20,9 @@ use snow::TransportState;
 use uuid::Uuid;
 
 use crate::logging::logger::Logger;
-use crate::protocol::packets::ConnectionAccess;
 use crate::protocol::ConnectionRole;
 use crate::protocol::challenge::server as challenge_server;
+use crate::protocol::packets::ConnectionAccess;
 use crate::protocol::packets::packets::{Client, Server};
 use crate::server::data::ServerVars;
 use crate::server::frame::{MAX_FRAME_LEN, read_frame, write_frame};
