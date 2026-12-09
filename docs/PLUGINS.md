@@ -198,14 +198,13 @@ install/update flow, hot reload and sandboxing.
 
 ### 3.5 Template repositories
 
-Starter plugins are **separate repositories**, not part of this one. Two
-templates are planned; names and URLs are to be confirmed by the maintainers:
+Starter plugins live in **separate repositories**:
 
-- `tamuco-plugin-minimal` — client shape: manifest, one command, one event hook
-  and a settings section.
-- `tamuco-plugin-chat-filter` — server shape: message hook using
-  `messages.read` (and `messages.write` for the rewrite) with unit tests for its
-  pure filtering logic.
+- `tamuco-server-plugin` — server shape: message hook using `messages.read`
+  (and `messages.write` for the rewrite) with unit tests for its pure
+  filtering logic. <https://github.com/nesquikcode/tamuco-server-plugin>
+- `tamuco-client-plugin` — client shape: manifest, one command, one event hook
+  and a settings section. <https://github.com/nesquikcode/tamuco-client-plugin>
 
 Rules:
 
@@ -383,7 +382,8 @@ message badges, local client-only transforms, hot reload, a manifest file
 parser, signing and sandboxing. The client loader API is implemented but
 `MainView::new` still constructs `PluginHost::empty()`; wiring it is a one-line
 change owned by the client UI module. Starter templates are maintained in
-separate repositories (§3.5), on the same pinned SDK revision.
+separate repositories (§3.5) — `tamuco-server-plugin` and
+`tamuco-client-plugin` — on the same pinned SDK revision.
 
 ## 9. Non-goals for this round
 
