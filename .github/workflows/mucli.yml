@@ -80,8 +80,7 @@ jobs:
           parts = current.split(".")
           if len(parts) != 3 or not all(p.isdigit() for p in parts):
               raise SystemExit("version must be x.y.z")
-          micro = int(parts[2]) + 1
-          next_version = "{0}.{1}.{2}".format(parts[0], parts[1], micro)
+          next_version = "{0}.{1}.{2}".format(parts[0], parts[1], int(parts[2]) + 1)
           print("current={0}".format(current))
           print("next={0}".format(next_version))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
