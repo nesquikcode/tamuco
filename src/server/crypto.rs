@@ -27,12 +27,18 @@
 //! Key lookup order:
 //!
 //! 1. `TAMUCO_MASTER_KEY` (exactly 64 hex characters).
-//! 2. `remuco-server.master` next to the data file, created on first start with
-//!    32 random bytes and mode `0600` on Unix.
+//! 2. The OS keystore entry for this data directory (Windows Credential
+//!    Manager, macOS Keychain or the freedesktop Secret Service on Linux).
+//! 3. `remuco-server.master` next to the data file, created on first start with
+//!    32 random bytes and mode `0600` on Unix. This is the legacy fallback.
 //!
-//! The OS-keystore step from `docs/ENCRYPTION.md` is not implemented yet. The
-//! file fallback therefore sits next to the data it protects, and `main` warns
-//! that a copy of the data directory also contains the key.
+//! New keys go to the OS keystore whenever it is available. A legacy key file
+//! is imported into the keystore, verified by reading it back, and then renamed
+//! to `remuco-server.master.imported`; the operator can delete that copy after
+//! confirming the server starts from the keystore entry. If the keystore is
+//! unavailable the file fallback still works, and `main` warns that a copy of
+//! the data directory also contains the key. Encrypted data never gets a fresh
+//! key: a missing key is a startup error.
 
 use std::{
     fmt, fs, io,
@@ -44,14 +50,22 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
 };
 use hkdf::Hkdf;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 /// Environment variable that carries the master key as 64 hex characters.
 pub const ENV_VAR: &str = "TAMUCO_MASTER_KEY";
 
-/// Key file name used when the environment variable is not set.
+/// Service name of the OS-keystore entry. The username is derived from the
+/// canonical data path so two data directories never share a key by accident.
+pub const KEYSTORE_SERVICE: &str = "tamuco-server";
+
+/// Key file name used when neither the environment nor the OS keystore
+/// provides a key.
 pub const KEY_FILE_NAME: &str = "remuco-server.master";
+
+/// Name a legacy key file gets after it has been imported into the OS keystore.
+pub const IMPORTED_KEY_FILE_NAME: &str = "remuco-server.master.imported";
 
 /// Envelope magic, also part of the AAD.
 pub const MAGIC: [u8; 4] = *b"TMCD";
@@ -125,18 +139,54 @@ impl MasterKey {
         Self::resolve_with(data_path, environment.as_deref())
     }
 
-    /// Resolution seam for tests and embedders: `environment` replaces the
-    /// process environment so unit tests never mutate global state.
+    /// Resolution seam for embedders: `environment` replaces the process
+    /// environment so unit tests never mutate global state. Uses the real OS
+    /// keystore; tests use [`Self::resolve_with_store`] with a mock instead.
     pub fn resolve_with(
         data_path: &Path,
         environment: Option<&str>,
+    ) -> Result<ResolvedMasterKey, KeyError> {
+        Self::resolve_with_store(data_path, environment, &SystemKeyStore)
+    }
+
+    /// Backend-injected resolution so tests never touch a real credential
+    /// store. The order is environment, OS keystore, legacy file, generate.
+    fn resolve_with_store(
+        data_path: &Path,
+        environment: Option<&str>,
+        store: &dyn KeyStore,
     ) -> Result<ResolvedMasterKey, KeyError> {
         if let Some(value) = environment {
             return Ok(ResolvedMasterKey {
                 key: Self::from_hex(value)?,
                 source: KeySource::Environment,
+                imported_from: None,
+                warnings: Vec::new(),
             });
         }
+
+        let mut warnings = Vec::new();
+        let mut keystore_error = None;
+        let user = key_store_user(data_path);
+
+        match store.get(KEYSTORE_SERVICE, &user) {
+            Ok(Some(secret)) => {
+                return Ok(ResolvedMasterKey {
+                    key: Self::from_store_secret(&secret)?,
+                    source: KeySource::KeyStore,
+                    imported_from: None,
+                    warnings,
+                });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warnings.push(format!(
+                    "OS keystore is unavailable ({err}); falling back to the master key file"
+                ));
+                keystore_error = Some(err);
+            }
+        }
+        let keystore_available = keystore_error.is_none();
 
         let path = key_file_path(data_path);
         let files_dir = crate::server::data::files_dir_for(data_path);
@@ -144,27 +194,90 @@ impl MasterKey {
             return Err(KeyError::InsideContentDirectory(path));
         }
 
-        let key = match fs::read(&path) {
-            Ok(raw) => Self::from_key_file(&path, &raw)?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                // A legacy plaintext data file can be upgraded with a freshly
-                // generated key, but an encrypted one cannot: generating a new
-                // key would only turn a recoverable "key missing" into a
-                // misleading wrong-key error. Fail before touching anything.
-                if data_file_is_envelope(data_path) {
-                    return Err(KeyError::MissingKeyFile(path));
-                }
-
-                let key = Self::generate();
-                write_new_key(&path, key.as_bytes()).map_err(KeyError::Io)?;
-                key
-            }
+        let legacy_key = match fs::read(&path) {
+            Ok(raw) => Some(Self::from_key_file(&path, &raw)?),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
             Err(err) => return Err(KeyError::Io(err)),
         };
 
+        if let Some(key) = legacy_key {
+            if keystore_available {
+                match store_key_verified(store, &user, key.as_bytes())? {
+                    StoreKeyOutcome::Stored => {
+                        let imported = imported_key_path(&path);
+                        match fs::rename(&path, &imported) {
+                            Ok(()) => {
+                                return Ok(ResolvedMasterKey {
+                                    key,
+                                    source: KeySource::KeyStore,
+                                    imported_from: Some(imported),
+                                    warnings,
+                                });
+                            }
+                            Err(err) => {
+                                warnings.push(format!(
+                                    "imported master key file '{}' into the OS keystore, but could not rename it to '{}': {err}; remove the old file manually",
+                                    path.display(),
+                                    imported.display()
+                                ));
+                                return Ok(ResolvedMasterKey {
+                                    key,
+                                    source: KeySource::KeyStore,
+                                    imported_from: None,
+                                    warnings,
+                                });
+                            }
+                        }
+                    }
+                    StoreKeyOutcome::NotStored(err) => warnings.push(format!(
+                        "failed to import master key file '{}' into the OS keystore ({err}); continuing with the legacy key file",
+                        path.display()
+                    )),
+                }
+            }
+
+            return Ok(ResolvedMasterKey {
+                key,
+                source: KeySource::File(path),
+                imported_from: None,
+                warnings,
+            });
+        }
+
+        // A legacy plaintext data file can be upgraded with a freshly generated
+        // key, but an encrypted one cannot: generating a new key would only
+        // turn a recoverable "key missing" into a misleading wrong-key error.
+        // Fail before touching anything.
+        if data_file_is_envelope(data_path) {
+            return Err(KeyError::MissingKeyFile {
+                path,
+                keystore_error: keystore_error.map(|err| err.to_string()),
+            });
+        }
+
+        let key = Self::generate();
+        if keystore_available {
+            match store_key_verified(store, &user, key.as_bytes())? {
+                StoreKeyOutcome::Stored => {
+                    return Ok(ResolvedMasterKey {
+                        key,
+                        source: KeySource::KeyStore,
+                        imported_from: None,
+                        warnings,
+                    });
+                }
+                StoreKeyOutcome::NotStored(err) => warnings.push(format!(
+                    "failed to store the new master key in the OS keystore ({err}); falling back to the key file"
+                )),
+            }
+        }
+
+        write_new_key(&path, key.as_bytes()).map_err(KeyError::Io)?;
         Ok(ResolvedMasterKey {
             key,
             source: KeySource::File(path),
+            imported_from: None,
+            warnings,
         })
     }
 
@@ -175,25 +288,54 @@ impl MasterKey {
         })?;
         Ok(Self::from_bytes(bytes))
     }
+
+    /// Parses the 64 hex characters stored in the OS keystore.
+    fn from_store_secret(secret: &str) -> Result<Self, KeyError> {
+        let secret = secret.trim();
+        let bytes = decode_hex(secret).ok_or_else(|| KeyError::InvalidKeyStore {
+            reason: format!("expected 64 hex characters, got {}", secret.len()),
+        })?;
+        Ok(Self::from_bytes(bytes))
+    }
 }
 
 /// Where [`MasterKey::resolve`] got the key from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
     Environment,
+    KeyStore,
     File(PathBuf),
 }
 
 pub struct ResolvedMasterKey {
     pub key: MasterKey,
     pub source: KeySource,
+    /// Set when a legacy key file was imported into the keystore and renamed.
+    pub imported_from: Option<PathBuf>,
+    /// Non-fatal problems worth logging, such as a keystore that was not
+    /// available and forced the file fallback.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug)]
 pub enum KeyError {
-    MalformedEnvironment { length: usize },
-    InvalidKeyFile { path: PathBuf, reason: String },
-    MissingKeyFile(PathBuf),
+    MalformedEnvironment {
+        length: usize,
+    },
+    InvalidKeyFile {
+        path: PathBuf,
+        reason: String,
+    },
+    MissingKeyFile {
+        path: PathBuf,
+        keystore_error: Option<String>,
+    },
+    InvalidKeyStore {
+        reason: String,
+    },
+    KeyStoreVerification {
+        reason: String,
+    },
     InsideContentDirectory(PathBuf),
     Io(io::Error),
 }
@@ -208,10 +350,26 @@ impl fmt::Display for KeyError {
             Self::InvalidKeyFile { path, reason } => {
                 write!(f, "invalid master key file '{}': {reason}", path.display())
             }
-            Self::MissingKeyFile(path) => write!(
+            Self::MissingKeyFile {
+                path,
+                keystore_error,
+            } => {
+                write!(
+                    f,
+                    "server data is already encrypted but no master key is available; restore OS keystore entry, master key file '{}' or set {ENV_VAR}",
+                    path.display()
+                )?;
+                if let Some(keystore_error) = keystore_error {
+                    write!(f, " (OS keystore unavailable: {keystore_error})")?;
+                }
+                Ok(())
+            }
+            Self::InvalidKeyStore { reason } => {
+                write!(f, "OS keystore holds an invalid master key: {reason}")
+            }
+            Self::KeyStoreVerification { reason } => write!(
                 f,
-                "server data is already encrypted but master key file '{}' is missing; restore it or set {ENV_VAR}",
-                path.display()
+                "OS keystore failed to verify the master key it stored: {reason}"
             ),
             Self::InsideContentDirectory(path) => write!(
                 f,
@@ -229,6 +387,87 @@ impl std::error::Error for KeyError {
             Self::Io(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+/// Narrow credential-store interface used by master-key resolution.
+///
+/// `user` has already been namespaced by [`key_store_user`]. Tests implement
+/// this with an in-memory map so no test depends on a running OS keyring.
+pub(crate) trait KeyStore {
+    fn get(&self, service: &str, user: &str) -> Result<Option<String>, KeyStoreError>;
+    fn set(&self, service: &str, user: &str, secret: &str) -> Result<(), KeyStoreError>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct KeyStoreError(String);
+
+impl KeyStoreError {
+    fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl fmt::Display for KeyStoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for KeyStoreError {}
+
+/// Real backend: Windows Credential Manager, macOS Keychain, or the
+/// freedesktop Secret Service on Linux through `keyring`'s synchronous v1 API.
+struct SystemKeyStore;
+
+impl KeyStore for SystemKeyStore {
+    fn get(&self, service: &str, user: &str) -> Result<Option<String>, KeyStoreError> {
+        let entry = keyring::Entry::new(service, user).map_err(map_keyring_error)?;
+        match entry.get_password() {
+            Ok(secret) => Ok(Some(secret)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            Err(err) => Err(map_keyring_error(err)),
+        }
+    }
+
+    fn set(&self, service: &str, user: &str, secret: &str) -> Result<(), KeyStoreError> {
+        let entry = keyring::Entry::new(service, user).map_err(map_keyring_error)?;
+        entry.set_password(secret).map_err(map_keyring_error)
+    }
+}
+
+fn map_keyring_error(err: keyring::Error) -> KeyStoreError {
+    KeyStoreError::new(err.to_string())
+}
+
+enum StoreKeyOutcome {
+    Stored,
+    NotStored(KeyStoreError),
+}
+
+/// Writes the key and reads it back immediately, so a store that silently drops
+/// or mangles the value cannot become the next startup's "valid" key.
+fn store_key_verified(
+    store: &dyn KeyStore,
+    user: &str,
+    raw: &[u8; MASTER_KEY_LEN],
+) -> Result<StoreKeyOutcome, KeyError> {
+    let encoded = Zeroizing::new(encode_hex(raw));
+    if let Err(err) = store.set(KEYSTORE_SERVICE, user, encoded.as_str()) {
+        return Ok(StoreKeyOutcome::NotStored(err));
+    }
+
+    match store.get(KEYSTORE_SERVICE, user) {
+        Ok(Some(stored)) if stored.as_str() == encoded.as_str() => Ok(StoreKeyOutcome::Stored),
+        Ok(Some(_)) => Err(KeyError::KeyStoreVerification {
+            reason: "the value read back differs from the value written".to_string(),
+        }),
+        Ok(None) => Err(KeyError::KeyStoreVerification {
+            reason: "the entry disappeared immediately after it was written".to_string(),
+        }),
+        Err(err) => Err(KeyError::KeyStoreVerification {
+            reason: format!("read-back failed: {err}"),
+        }),
     }
 }
 
@@ -333,6 +572,40 @@ fn key_file_path(data_path: &Path) -> PathBuf {
     data_path.with_file_name(KEY_FILE_NAME)
 }
 
+fn imported_key_path(path: &Path) -> PathBuf {
+    path.with_file_name(IMPORTED_KEY_FILE_NAME)
+}
+
+/// Keystore username for a data directory: lowercase hex SHA-256 of the
+/// canonical data file path. Two copies of the same path share a key; moving
+/// the data directory to a different path intentionally starts a new namespace.
+fn key_store_user(data_path: &Path) -> String {
+    let canonical = canonical_data_path(data_path);
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    encode_hex(digest.as_slice())
+}
+
+/// `fs::canonicalize` fails before the data file exists, so canonicalize the
+/// parent and append the file name. Both spellings collapse to the same path
+/// once the file exists, so the keystore username stays stable across restarts.
+fn canonical_data_path(data_path: &Path) -> PathBuf {
+    if let Ok(canonical) = fs::canonicalize(data_path) {
+        return canonical;
+    }
+
+    let parent = data_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    match fs::canonicalize(parent) {
+        Ok(parent) => match data_path.file_name() {
+            Some(name) => parent.join(name),
+            None => parent,
+        },
+        Err(_) => data_path.to_path_buf(),
+    }
+}
+
 /// Reads only the envelope magic so startup does not load the whole data file
 /// twice just to decide whether a missing key may be generated.
 fn data_file_is_envelope(data_path: &Path) -> bool {
@@ -367,6 +640,17 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+
+    let mut encoded = String::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        encoded.push(HEX[(byte >> 4) as usize] as char);
+        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    encoded
+}
+
 fn write_new_key(path: &Path, raw: &[u8; MASTER_KEY_LEN]) -> io::Result<()> {
     use std::io::Write;
 
@@ -392,6 +676,8 @@ fn write_new_key(path: &Path, raw: &[u8; MASTER_KEY_LEN]) -> io::Result<()> {
 mod tests {
     use super::*;
 
+    use std::{collections::HashMap, sync::Mutex};
+
     use uuid::Uuid;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -402,6 +688,70 @@ mod tests {
 
     fn hex_key(byte: u8) -> String {
         format!("{byte:02x}").repeat(MASTER_KEY_LEN)
+    }
+
+    #[derive(Default)]
+    struct MockKeyStore {
+        entries: Mutex<HashMap<(String, String), String>>,
+        get_error: Option<String>,
+        set_error: Option<String>,
+        store_wrong_value: bool,
+    }
+
+    impl MockKeyStore {
+        fn with_entry(user: &str, secret: &str) -> Self {
+            let store = Self::default();
+            store.entries.lock().unwrap().insert(
+                (KEYSTORE_SERVICE.to_string(), user.to_string()),
+                secret.to_string(),
+            );
+            store
+        }
+
+        fn stored(&self, user: &str) -> Option<String> {
+            self.entries
+                .lock()
+                .unwrap()
+                .get(&(KEYSTORE_SERVICE.to_string(), user.to_string()))
+                .cloned()
+        }
+
+        fn is_empty(&self) -> bool {
+            self.entries.lock().unwrap().is_empty()
+        }
+    }
+
+    impl KeyStore for MockKeyStore {
+        fn get(&self, service: &str, user: &str) -> Result<Option<String>, KeyStoreError> {
+            if let Some(err) = &self.get_error {
+                return Err(KeyStoreError::new(err.clone()));
+            }
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(service.to_string(), user.to_string()))
+                .cloned())
+        }
+
+        fn set(&self, service: &str, user: &str, secret: &str) -> Result<(), KeyStoreError> {
+            if let Some(err) = &self.set_error {
+                return Err(KeyStoreError::new(err.clone()));
+            }
+            let value = if self.store_wrong_value {
+                let mut wrong = secret.to_string();
+                let first = wrong.remove(0);
+                wrong.insert(0, if first == '0' { '1' } else { '0' });
+                wrong
+            } else {
+                secret.to_string()
+            };
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((service.to_string(), user.to_string()), value);
+            Ok(())
+        }
     }
 
     #[test]
@@ -490,27 +840,109 @@ mod tests {
     }
 
     #[test]
-    fn environment_wins_over_the_key_file() {
+    fn environment_wins_over_keystore_and_key_file() {
         let dir = temp_dir("env");
         let data_path = dir.join("remuco-server.data");
-        let environment = hex_key(9);
+        let user = key_store_user(&data_path);
+        let store = MockKeyStore::with_entry(&user, &hex_key(7));
+        fs::write(dir.join(KEY_FILE_NAME), [8; MASTER_KEY_LEN]).unwrap();
 
-        let resolved = MasterKey::resolve_with(&data_path, Some(&environment)).unwrap();
+        let resolved =
+            MasterKey::resolve_with_store(&data_path, Some(&hex_key(9)), &store).unwrap();
         assert_eq!(resolved.source, KeySource::Environment);
         assert_eq!(resolved.key.as_bytes(), &[9; MASTER_KEY_LEN]);
-        assert!(!dir.join(KEY_FILE_NAME).exists());
+        assert_eq!(store.stored(&user), Some(hex_key(7)));
+        assert!(dir.join(KEY_FILE_NAME).exists());
+        assert!(resolved.imported_from.is_none());
 
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn key_file_is_created_and_reused() {
+    fn keystore_wins_over_the_legacy_key_file() {
+        let dir = temp_dir("keystore-order");
+        let data_path = dir.join("remuco-server.data");
+        let user = key_store_user(&data_path);
+        let store = MockKeyStore::with_entry(&user, &hex_key(7));
+        fs::write(dir.join(KEY_FILE_NAME), [8; MASTER_KEY_LEN]).unwrap();
+
+        let resolved = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(resolved.source, KeySource::KeyStore);
+        assert_eq!(resolved.key.as_bytes(), &[7; MASTER_KEY_LEN]);
+        assert!(resolved.imported_from.is_none());
+        assert!(dir.join(KEY_FILE_NAME).exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn new_key_is_generated_and_stored_in_the_keystore() {
+        let dir = temp_dir("keystore-new");
+        let data_path = dir.join("remuco-server.data");
+        let user = key_store_user(&data_path);
+        let store = MockKeyStore::default();
+
+        let first = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(first.source, KeySource::KeyStore);
+        assert!(!dir.join(KEY_FILE_NAME).exists());
+
+        let stored = store.stored(&user).expect("the new key was not stored");
+        assert_eq!(stored.len(), MASTER_KEY_LEN * 2);
+        assert_eq!(
+            MasterKey::from_hex(&stored).unwrap().as_bytes(),
+            first.key.as_bytes()
+        );
+
+        let second = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(second.source, KeySource::KeyStore);
+        assert_eq!(first.key.as_bytes(), second.key.as_bytes());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn legacy_key_file_is_imported_and_renamed() {
+        let dir = temp_dir("keystore-import");
+        let data_path = dir.join("remuco-server.data");
+        let key_path = dir.join(KEY_FILE_NAME);
+        let imported_path = dir.join(IMPORTED_KEY_FILE_NAME);
+        let user = key_store_user(&data_path);
+        let store = MockKeyStore::default();
+        fs::write(&key_path, [0x33; MASTER_KEY_LEN]).unwrap();
+
+        let resolved = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(resolved.source, KeySource::KeyStore);
+        assert_eq!(resolved.key.as_bytes(), &[0x33; MASTER_KEY_LEN]);
+        assert_eq!(resolved.imported_from, Some(imported_path.clone()));
+        assert!(!key_path.exists(), "the imported file must be renamed");
+        assert_eq!(
+            fs::read(&imported_path).unwrap().len(),
+            MASTER_KEY_LEN,
+            "the operator keeps one last plaintext copy until it is removed"
+        );
+        assert_eq!(store.stored(&user), Some(hex_key(0x33)));
+
+        let second = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(second.source, KeySource::KeyStore);
+        assert_eq!(resolved.key.as_bytes(), second.key.as_bytes());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn key_file_is_created_and_reused_when_the_keystore_is_unavailable() {
         let dir = temp_dir("key-file");
         let data_path = dir.join("remuco-server.data");
         let key_path = dir.join(KEY_FILE_NAME);
+        let store = MockKeyStore {
+            get_error: Some("secret service is not running".to_string()),
+            ..MockKeyStore::default()
+        };
+        fs::write(&data_path, b"\x00\x00").unwrap();
 
-        let first = MasterKey::resolve_with(&data_path, None).unwrap();
+        let first = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
         assert_eq!(first.source, KeySource::File(key_path.clone()));
+        assert_eq!(first.warnings.len(), 1);
         assert_eq!(fs::read(&key_path).unwrap().len(), MASTER_KEY_LEN);
 
         #[cfg(unix)]
@@ -520,7 +952,7 @@ mod tests {
             assert_eq!(mode & 0o777, 0o600);
         }
 
-        let second = MasterKey::resolve_with(&data_path, None).unwrap();
+        let second = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
         assert_eq!(first.key.as_bytes(), second.key.as_bytes());
 
         let _ = fs::remove_dir_all(dir);
@@ -530,10 +962,11 @@ mod tests {
     fn key_file_with_wrong_length_is_rejected() {
         let dir = temp_dir("bad-key-file");
         let data_path = dir.join("remuco-server.data");
+        let store = MockKeyStore::default();
         fs::write(dir.join(KEY_FILE_NAME), b"too short").unwrap();
 
         assert!(matches!(
-            MasterKey::resolve_with(&data_path, None),
+            MasterKey::resolve_with_store(&data_path, None, &store),
             Err(KeyError::InvalidKeyFile { .. })
         ));
 
@@ -544,34 +977,165 @@ mod tests {
     fn missing_key_for_encrypted_data_is_an_error() {
         let dir = temp_dir("missing-key");
         let data_path = dir.join("remuco-server.data");
+        let key_path = dir.join(KEY_FILE_NAME);
+        let store = MockKeyStore::default();
         fs::write(&data_path, seal(&[8; MASTER_KEY_LEN], b"old state")).unwrap();
 
-        assert!(matches!(
-            MasterKey::resolve_with(&data_path, None),
-            Err(KeyError::MissingKeyFile(_))
-        ));
+        let err = match MasterKey::resolve_with_store(&data_path, None, &store) {
+            Ok(_) => panic!("resolved a key for data it cannot open"),
+            Err(err) => err,
+        };
+        match err {
+            KeyError::MissingKeyFile {
+                path,
+                keystore_error,
+            } => {
+                assert_eq!(path, key_path);
+                assert!(keystore_error.is_none());
+            }
+            other => panic!("unexpected error: {other}"),
+        }
         assert!(
             !dir.join(KEY_FILE_NAME).exists(),
             "a new key must not be generated for data it cannot open"
+        );
+        assert!(store.is_empty(), "a new key must not be stored");
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keystore_failure_does_not_generate_a_key_for_encrypted_data() {
+        let dir = temp_dir("missing-key-keystore");
+        let data_path = dir.join("remuco-server.data");
+        let store = MockKeyStore {
+            get_error: Some("secret service is not running".to_string()),
+            ..MockKeyStore::default()
+        };
+        fs::write(&data_path, seal(&[8; MASTER_KEY_LEN], b"old state")).unwrap();
+
+        match MasterKey::resolve_with_store(&data_path, None, &store) {
+            Err(KeyError::MissingKeyFile {
+                keystore_error: Some(error),
+                ..
+            }) => assert!(error.contains("secret service is not running")),
+            Ok(_) => panic!("resolved a key for data it cannot open"),
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+        assert!(!dir.join(KEY_FILE_NAME).exists());
+        assert!(store.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keystore_failure_falls_back_to_the_legacy_key_file() {
+        let dir = temp_dir("keystore-fallback");
+        let data_path = dir.join("remuco-server.data");
+        let key_path = dir.join(KEY_FILE_NAME);
+        let store = MockKeyStore {
+            get_error: Some("secret service is not running".to_string()),
+            ..MockKeyStore::default()
+        };
+        fs::write(&key_path, [0x44; MASTER_KEY_LEN]).unwrap();
+
+        let resolved = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(resolved.source, KeySource::File(key_path.clone()));
+        assert_eq!(resolved.key.as_bytes(), &[0x44; MASTER_KEY_LEN]);
+        assert!(resolved.imported_from.is_none());
+        assert_eq!(resolved.warnings.len(), 1);
+        assert!(key_path.exists());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keystore_write_failure_falls_back_to_a_key_file() {
+        let dir = temp_dir("keystore-write-failure");
+        let data_path = dir.join("remuco-server.data");
+        let key_path = dir.join(KEY_FILE_NAME);
+        let store = MockKeyStore {
+            set_error: Some("store is read-only".to_string()),
+            ..MockKeyStore::default()
+        };
+
+        let resolved = MasterKey::resolve_with_store(&data_path, None, &store).unwrap();
+        assert_eq!(resolved.source, KeySource::File(key_path.clone()));
+        assert_eq!(fs::read(&key_path).unwrap().len(), MASTER_KEY_LEN);
+        assert!(resolved.warnings.iter().any(|w| w.contains("read-only")));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keystore_read_back_mismatch_is_an_error() {
+        let dir = temp_dir("keystore-verify");
+        let data_path = dir.join("remuco-server.data");
+        let store = MockKeyStore {
+            store_wrong_value: true,
+            ..MockKeyStore::default()
+        };
+
+        assert!(matches!(
+            MasterKey::resolve_with_store(&data_path, None, &store),
+            Err(KeyError::KeyStoreVerification { .. })
+        ));
+        assert!(
+            !dir.join(KEY_FILE_NAME).exists(),
+            "verification failure must not silently downgrade to a file"
         );
 
         let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn legacy_plaintext_data_gets_a_new_key_file() {
-        let dir = temp_dir("legacy-key");
+    fn malformed_keystore_value_does_not_fall_back_to_the_file() {
+        let dir = temp_dir("keystore-malformed");
         let data_path = dir.join("remuco-server.data");
-        fs::write(&data_path, b"\x00\x00").unwrap();
+        let key_path = dir.join(KEY_FILE_NAME);
+        let user = key_store_user(&data_path);
+        let store = MockKeyStore::with_entry(&user, "not-a-key");
+        fs::write(&key_path, [0x55; MASTER_KEY_LEN]).unwrap();
 
-        let resolved = MasterKey::resolve_with(&data_path, None).unwrap();
-        assert!(matches!(resolved.source, KeySource::File(_)));
-        assert_eq!(
-            fs::read(dir.join(KEY_FILE_NAME)).unwrap().len(),
-            MASTER_KEY_LEN
-        );
+        assert!(matches!(
+            MasterKey::resolve_with_store(&data_path, None, &store),
+            Err(KeyError::InvalidKeyStore { .. })
+        ));
+        assert!(key_path.exists());
+        assert_eq!(store.stored(&user).as_deref(), Some("not-a-key"));
 
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn keystore_username_is_stable_per_data_path() {
+        let dir = temp_dir("keystore-user");
+        let first = key_store_user(&dir.join("one.data"));
+        let second = key_store_user(&dir.join("two.data"));
+
+        assert_eq!(first.len(), 64);
+        assert_eq!(first, key_store_user(&dir.join("one.data")));
+        assert_ne!(first, second);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[ignore = "requires a real OS credential store"]
+    fn system_keystore_roundtrip() {
+        let store = SystemKeyStore;
+        let service = format!("{KEYSTORE_SERVICE}-test-{}", Uuid::new_v4());
+        let user = "roundtrip";
+        let secret = hex_key(0x5a);
+
+        store
+            .set(&service, user, &secret)
+            .expect("real OS keystore is available");
+        assert_eq!(store.get(&service, user).unwrap(), Some(secret));
+        keyring::Entry::new(&service, user)
+            .unwrap()
+            .delete_credential()
+            .expect("test entry is deleted");
     }
 
     #[test]

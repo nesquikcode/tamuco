@@ -60,6 +60,10 @@ smol = { version = "2.0.2", optional = true }
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"], optional = true }
 hkdf = { version = "0.13.0", optional = true }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], optional = true }
+# OS keystore for the server master key: Windows Credential Manager, macOS
+# Keychain or the freedesktop Secret Service on Linux. The v1 API is synchronous
+# and only linked into the server binary.
+keyring = { version = "4.2.0", optional = true }
 strum = { version = "0.28.0", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 snow = { version = "0.10.2", features = []}
@@ -97,7 +101,7 @@ client = ["dep:sha2", "dep:ureq", "plugin-loader"]
 # CI adds it to branch (dev) builds only, so tagged releases have no overlay and
 # no capture logger.
 debug-overlay = ["dep:log"]
-server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc", "dep:chacha20poly1305", "dep:hkdf", "dep:zeroize", "plugin-loader"]
+server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc", "dep:chacha20poly1305", "dep:hkdf", "dep:zeroize", "dep:keyring", "plugin-loader"]
 plugin-loader = ["dep:libloading", "dep:tamuco-plugin-sdk"]
 ureq = ["dep:ureq"]
 

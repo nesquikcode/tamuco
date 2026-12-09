@@ -31,10 +31,20 @@ pub fn main() {
                 KeySource::Environment => logger.warn(
                     "TAMUCO_MASTER_KEY is set: the key is visible in the process environment and inherited by child processes",
                 ),
+                KeySource::KeyStore => {}
                 KeySource::File(path) => logger.warn(&format!(
-                    "using master key file '{}' next to the data file: a stolen copy of the data directory includes the key; prefer TAMUCO_MASTER_KEY or an OS keystore",
+                    "using master key file '{}' next to the data file: a stolen copy of the data directory includes the key; prefer TAMUCO_MASTER_KEY or a working OS keystore",
                     path.display()
                 )),
+            }
+            for warning in &resolved.warnings {
+                logger.warn(warning);
+            }
+            if let Some(path) = &resolved.imported_from {
+                logger.warn(&format!(
+                    "imported master key file '{}' into the OS keystore; the imported copy can now be removed",
+                    path.display()
+                ));
             }
             resolved.key
         }
