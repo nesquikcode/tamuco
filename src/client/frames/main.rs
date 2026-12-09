@@ -27,6 +27,7 @@ mod account;
 mod chat_dialog_actions;
 mod editing;
 mod keys;
+mod links;
 mod media;
 mod messaging;
 mod navigation;

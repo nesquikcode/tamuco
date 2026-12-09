@@ -20,7 +20,7 @@ use crate::client::avatar;
 use crate::client::display;
 use crate::client::formatting;
 use crate::client::frames::main::{accepts_long_press, view_listener};
-use crate::client::links::Link;
+use crate::client::links::{Link, LinkKind};
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
 use crate::protocol::chat::{ClientChatMember, ClientMessage};
@@ -511,6 +511,7 @@ fn pending_row(
                     text,
                     ElementId::Name(format!("pending-text-{}", message.client_msg_id).into()),
                     prepared,
+                    view,
                 )),
         );
     }
@@ -893,9 +894,15 @@ fn apply_attributes(run: &mut TextRun, attrs: &formatting::Attributes) {
 const MONO_FONT_FAMILY: &str = "Lilex";
 
 /// Text child of a bubble: links are underlined and painted in the link colour,
-/// a completed tap on one opens it in the system browser, and the author's
+/// a completed tap on one opens it in the system browser (or routes a
+/// `tamuco://` target through the main view), and the author's
 /// bold/italic/mono/colour spans are painted in place.
-fn message_text(text: &str, id: ElementId, prepared: PreparedText) -> AnyElement {
+fn message_text(
+    text: &str,
+    id: ElementId,
+    prepared: PreparedText,
+    view: &WeakEntity<MainView>,
+) -> AnyElement {
     if prepared.runs.is_empty() {
         return text.to_string().into_any_element();
     }
@@ -910,10 +917,20 @@ fn message_text(text: &str, id: ElementId, prepared: PreparedText) -> AnyElement
         .iter()
         .map(|link| link.range.clone())
         .collect();
+    let view = view.clone();
     InteractiveText::new(id, styled)
-        .on_click(ranges, move |index, _window, cx| {
-            if let Some(link) = prepared.links.get(index) {
-                cx.open_url(&link.target());
+        .on_click(ranges, move |index, window, cx| {
+            let Some(link) = prepared.links.get(index) else {
+                return;
+            };
+            match &link.kind {
+                LinkKind::Web => cx.open_url(&link.target()),
+                LinkKind::Tamuco(target) => {
+                    let target = target.clone();
+                    let _ = view.update(cx, |main, cx| {
+                        main.open_tamuco_link(target, window, cx);
+                    });
+                }
             }
         })
         .into_any_element()
@@ -1176,6 +1193,7 @@ fn message_row(
                             text,
                             ElementId::Name(format!("message-text-{}", message.uuid).into()),
                             prepared,
+                            view,
                         )),
                 )
                 .child(
@@ -1212,6 +1230,7 @@ fn message_row(
                             text,
                             ElementId::Name(format!("message-text-{}", message.uuid).into()),
                             prepared,
+                            view,
                         )),
                 )
                 .child(
@@ -1247,6 +1266,7 @@ fn message_row(
                     text,
                     ElementId::Name(format!("message-text-{}", message.uuid).into()),
                     prepared,
+                    view,
                 )),
         );
     }
