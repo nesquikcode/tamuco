@@ -19,6 +19,7 @@ use crate::client::layout::{Layout, ShellMode};
 use crate::client::net::{NetGlobal, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
+use crate::client::update;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::topbar;
 
@@ -654,10 +655,11 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
     cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
         let mut seen = net.revision();
         let mut seen_thumbnails = thumbnail::chat_image_revision();
+        let mut seen_updates = update::revision();
         loop {
-            let tick = if thumbnail::chat_decode_active() {
-                // A decode is running: look for its completion soon, but do not
-                // repaint on the tick itself.
+            let tick = if thumbnail::chat_decode_active() || update::is_downloading() {
+                // A decode or installer download is running: look for its
+                // completion soon, but do not repaint on the tick itself.
                 Duration::from_millis(100)
             } else {
                 Duration::from_millis(500)
@@ -674,6 +676,7 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
                 // poll alive without forcing a second, uncached repaint.
                 seen = net.revision();
                 seen_thumbnails = thumbnail::chat_image_revision();
+                seen_updates = update::revision();
                 continue;
             }
             // Background workers mutate `NetState` without notifying any view,
@@ -683,9 +686,11 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
             // gpui-pre's `view.rs`).
             let revision = net.revision();
             let thumbnails = thumbnail::chat_image_revision();
-            if revision != seen || thumbnails != seen_thumbnails {
+            let updates = update::revision();
+            if revision != seen || thumbnails != seen_thumbnails || updates != seen_updates {
                 seen = revision;
                 seen_thumbnails = thumbnails;
+                seen_updates = updates;
                 cx.refresh();
             }
         }

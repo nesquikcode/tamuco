@@ -15,7 +15,7 @@
 
 use std::sync::{
     Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use crate::client::config::UpdateChannel;
@@ -105,12 +105,32 @@ pub fn status() -> UpdateStatus {
     state().status.lock().unwrap().clone()
 }
 
+/// Bumped whenever [`UpdateStatus`] changes. Background workers update the
+/// status without notifying any view, so the idle poll compares this counter
+/// (like the net and thumbnail revisions) and repaints once per change.
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter of completed status changes; see the revision static.
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
+/// True while an installer is downloading. The idle poll shortens its tick so
+/// the percent text follows the download instead of jumping from 0% to install.
+pub fn is_downloading() -> bool {
+    matches!(
+        *state().status.lock().unwrap(),
+        UpdateStatus::Downloading { .. }
+    )
+}
+
 pub fn channel() -> UpdateChannel {
     *state().channel.lock().unwrap()
 }
 
 fn set_status(status: UpdateStatus) {
     *state().status.lock().unwrap() = status;
+    REVISION.fetch_add(1, Ordering::Release);
 }
 
 /// Updates the channel preference and forgets the previous result, so the
