@@ -1,0 +1,46 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mucli-cli"
+dynamic = ["version"]
+description = "Install, update, configure and run the tamuco server as a user service."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{ name = "nesquikcode" }]
+keywords = ["tamuco", "server", "cli", "service"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: System :: Installation/Setup",
+    "Topic :: System :: Systems Administration",
+]
+dependencies = []
+
+[project.scripts]
+mucli = "mucli.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/nesquikcode/tamuco"
+Documentation = "https://github.com/nesquikcode/tamuco/blob/main/mucli/README.md"
+Source = "https://github.com/nesquikcode/tamuco"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "mucli.__version__" }

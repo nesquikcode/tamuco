@@ -1,0 +1,88 @@
+name: mucli
+
+# Tests the pure-Python CLI and publishes the `mucli-cli` distribution.
+#
+# Publishing uses PyPI Trusted Publishing. Configure these manually once:
+#   * PyPI project `mucli-cli` (the plain `mucli` name is already taken)
+#   * PyPI "trusted publisher" for this repository's `mucli.yml` workflow
+#     (environment `pypi`)
+#   * the GitHub `pypi` environment
+#
+# `mucli-v*` tags build and publish; other pushes/PRs only run the tests.
+
+on:
+  push:
+    branches: [main]
+    tags: ["mucli-v*"]
+    paths:
+      - "mucli/**"
+      - ".github/workflows/mucli.yml"
+  pull_request:
+    paths:
+      - "mucli/**"
+      - ".github/workflows/mucli.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.9", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install mucli
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e mucli
+      - name: Run tests
+        run: python -m unittest discover -s mucli/tests -v
+
+  build:
+    name: build sdist/wheel
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/mucli-v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build
+        run: |
+          python -m pip install --upgrade build
+          python -m build --outdir dist mucli
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mucli-dist
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: publish to PyPI
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/mucli-v')
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/mucli-cli
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mucli-dist
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

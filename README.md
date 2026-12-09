@@ -103,6 +103,26 @@ the working directory), themes in `themes/`, per-server Noise keys in
 be edited with a file manager; keys and the file cache stay in the
 private internal app dir.
 
+## mucli
+
+[`mucli`](mucli/README.md) is a pure-Python CLI (**`pipx install mucli-cli`**)
+that installs, updates, configures and runs the server as a per-user service
+(systemd user unit on Linux, Scheduled Task on Windows). It downloads
+`server`/`server.exe` from this repository's GitHub releases, verifies
+`SHA256SUMS.txt`, and keeps every run in the install home because the server's
+files are working-directory relative:
+
+```bash
+pipx install mucli-cli
+mucli install
+mucli service install --now
+mucli status
+```
+
+Only Linux/Windows x86_64 server artifacts exist. See
+[`mucli/README.md`](mucli/README.md) for update, rollback, auto-update, paths
+and exit codes.
+
 ## Configuration
 
 The client config is plain JSON; unknown fields are ignored and missing
