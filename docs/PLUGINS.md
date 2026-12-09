@@ -3,7 +3,8 @@
 Status: **API v1 and the stable cdylib ABI implemented**. The wire reservation,
 server host, client host, UI event delivery and the dynamic loader exist in
 code. `PluginHost::new(Vec<Box<dyn Plugin>>)` remains the seam every loader
-targets; the shipped loader scans a directory of native modules.
+targets; the shipped loader scans a directory of native modules. Starter
+templates live in separate repositories (§3.5); nothing here depends on them.
 
 Decision (2026-12-07, updated 2026-12-09):
 
@@ -195,6 +196,32 @@ Explicitly deferred: exact manifest *file* format (the ABI manifest is read from
 the module), package signing, dependency resolution between plugins, remote
 install/update flow, hot reload and sandboxing.
 
+### 3.5 Template repositories
+
+Starter plugins are **separate repositories**, not part of this one. Two
+templates are planned; names and URLs are to be confirmed by the maintainers:
+
+- `tamuco-plugin-minimal` — client shape: manifest, one command, one event hook
+  and a settings section.
+- `tamuco-plugin-chat-filter` — server shape: message hook using
+  `messages.read` (and `messages.write` for the rewrite) with unit tests for its
+  pure filtering logic.
+
+Rules:
+
+- Both depend on `tamuco-plugin-sdk` as a **git** dependency pinned to the ABI
+  v1 commit of this repository (`rev = "e3f2255"`); the SDK is not published on
+  crates.io. Moving the ABI means bumping that rev in each template.
+- Each template is an independent Cargo package with its own `Cargo.lock`,
+  `.gitignore` and a GitHub Actions workflow that builds the cdylib on Windows,
+  Linux and macOS. No workspace inheritance and no build coupling with this
+  repo: CI here does not build them, and a template break only shows up in its
+  own workflow.
+- Local development against a checkout uses a
+  `[patch."https://github.com/nesquikcode/tamuco"]` entry (or a plain
+  `path = "../tamuco/crates/tamuco-plugin-sdk"` dependency); the patch is
+  removed before publishing.
+
 ## 4. Open API v1 (the contract)
 
 ### 4.1 Server side
@@ -355,7 +382,8 @@ Still missing on purpose: settings UI rendering, composer command buttons,
 message badges, local client-only transforms, hot reload, a manifest file
 parser, signing and sandboxing. The client loader API is implemented but
 `MainView::new` still constructs `PluginHost::empty()`; wiring it is a one-line
-change owned by the client UI module.
+change owned by the client UI module. Starter templates are maintained in
+separate repositories (§3.5), on the same pinned SDK revision.
 
 ## 9. Non-goals for this round
 
