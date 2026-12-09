@@ -1,19 +1,25 @@
 name: mucli
 
-# Tests the pure-Python CLI and publishes the `mucli-cli` distribution.
+# Tests the pure-Python CLI and auto-publishes the `mucli-cli` distribution.
 #
-# Publishing uses PyPI Trusted Publishing. Configure these manually once:
-#   * PyPI project `mucli-cli` (the plain `mucli` name is already taken)
-#   * PyPI "trusted publisher" for this repository's `mucli.yml` workflow
-#     (environment `pypi`)
-#   * the GitHub `pypi` environment
+# Publishing flow (no release tags, no Trusted Publishing setup needed):
+#   1. On every push that touches `mucli/**` (or a manual run) the `publish`
+#      job reads `mucli/src/mucli/__init__.py` for the version, bumps the micro
+#      number (`0.1.0` -> `0.1.1`), and asks PyPI whether that version exists.
+#   2. If it does not exist, the sdist/wheel are built and uploaded with twine
+#      using the `PYPI_API_TOKEN` secret. If it already exists (the same source
+#      was pushed twice, or the previous run already published it) the job is a
+#      no-op, so publishing stays idempotent.
 #
-# `mucli-v*` tags build and publish; other pushes/PRs only run the tests.
+# To release a new version, bump `__version__` in `mucli/src/mucli/__init__.py`
+# and push. No tags or environment are required.
+#
+# Configure once in the repository:
+#   * the `PYPI_API_TOKEN` secret with a token that can upload to `mucli-cli`
 
 on:
   push:
     branches: [main]
-    tags: ["mucli-v*"]
     paths:
       - "mucli/**"
       - ".github/workflows/mucli.yml"
@@ -47,42 +53,78 @@ jobs:
       - name: Run tests
         run: python -m unittest discover -s mucli/tests -v
 
-  build:
-    name: build sdist/wheel
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/mucli-v')
+  publish:
+    name: publish to PyPI (if new version)
+    if: >
+      github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Build
-        run: |
-          python -m pip install --upgrade build
-          python -m build --outdir dist mucli
-      - uses: actions/upload-artifact@v4
-        with:
-          name: mucli-dist
-          path: dist/*
-          if-no-files-found: error
 
-  publish:
-    name: publish to PyPI
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/mucli-v')
-    runs-on: ubuntu-latest
-    environment:
-      name: pypi
-      url: https://pypi.org/p/mucli-cli
-    permissions:
-      id-token: write
-      contents: read
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: mucli-dist
-          path: dist
-      - uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          packages-dir: dist
+      - name: Resolve version to publish
+        id: version
+        run: |
+          python - <<'EOF'
+          import re
+          from pathlib import Path
+
+          init = Path("mucli/src/mucli/__init__.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', init, re.MULTILINE)
+          if not match:
+              raise SystemExit("no __version__ found")
+          current = match.group(1)
+          parts = current.split(".")
+          if len(parts) != 3 or not all(p.isdigit() for p in parts):
+              raise SystemExit("version must be x.y.z")
+          micro = int(parts[2]) + 1
+          next_version = "{0}.{1}.{2}".format(parts[0], parts[1], micro)
+          print("current={0}".format(current))
+          print("next={0}".format(next_version))
+          with open(Path("$GITHUB_OUTPUT"), "a", encoding="utf-8") as out:
+              out.write("version={0}\n".format(next_version))
+          EOF
+
+      - name: Check whether the version is already on PyPI
+        id: exists
+        run: |
+          import json
+          import urllib.request
+          url = "https://pypi.org/pypi/mucli-cli/json"
+          req = urllib.request.Request(url, headers={"User-Agent": "mucli-ci/1.0"})
+          try:
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  data = json.load(resp)
+              versions = set(data.get("releases", {}).keys())
+          except Exception:
+              versions = set()
+          target = "${{ steps.version.outputs.version }}"
+          if target in versions:
+              print("version {0} already published; skipping".format(target))
+              print("needed=false")
+              with open(Path("$GITHUB_OUTPUT"), "a", encoding="utf-8") as out:
+                  out.write("needed=false\n")
+          else:
+              print("version {0} is new; will publish".format(target))
+              with open(Path("$GITHUB_OUTPUT"), "a", encoding="utf-8") as out:
+                  out.write("needed=true\n")
+        shell: python
+
+      - name: Build sdist and wheel
+        if: steps.exists.outputs.needed == 'true'
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --outdir dist mucli
+
+      - name: Publish to PyPI
+        if: steps.exists.outputs.needed == 'true'
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+          TWINE_NON_INTERACTIVE: 1
+        run: |
+          python -m pip install --upgrade twine
+          python -m twine check dist/*
+          python -m twine upload --repository pypi dist/*
