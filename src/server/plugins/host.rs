@@ -58,8 +58,14 @@ pub enum PluginDispatch {
     Unknown,
     /// The plugin consumed the packet without a reply.
     Handled,
-    Reply { plugin_id: PluginId, payload: Vec<u8> },
-    Error { plugin_id: PluginId, reason: String },
+    Reply {
+        plugin_id: PluginId,
+        payload: Vec<u8>,
+    },
+    Error {
+        plugin_id: PluginId,
+        reason: String,
+    },
 }
 
 /// One dynamically loaded module. `Send` is required so the host can be

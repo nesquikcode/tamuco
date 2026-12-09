@@ -4,6 +4,7 @@ use gpui::{App, ClipboardEntry, ClipboardItem, Context, KeyDownEvent, WeakEntity
 use std::path::PathBuf;
 
 use crate::client::config::ClientConfig;
+use crate::client::formatting;
 use crate::client::frames::chat;
 use crate::client::frames::chat_dialog;
 use crate::client::frames::server_dialog;
@@ -180,8 +181,22 @@ impl MainView {
         target: EditTarget,
         edit: impl FnOnce(&mut String, &mut TextCursor, TextLimit, fn(char) -> bool) -> R,
     ) -> Option<R> {
-        let (text, cursor, limit, accept) = self.edit_field(target)?;
-        Some(edit(text, cursor, limit, accept))
+        let (before, result) = {
+            let (text, cursor, limit, accept) = self.edit_field(target)?;
+            // Only the message field carries author formatting; every other
+            // field edits plain text and pays nothing extra.
+            let before = (target == EditTarget::Message).then(|| text.clone());
+            let result = edit(text, cursor, limit, accept);
+            (before, result)
+        };
+        if let Some(before) = before {
+            self.message_formatting = formatting::transform_after_edit(
+                &self.message_formatting,
+                &before,
+                &self.message_draft,
+            );
+        }
+        Some(result)
     }
 
     /// Focuses a field without touching where the caret is.
@@ -505,6 +520,21 @@ impl MainView {
                 let _ = self.with_edit(menu.target, |text, cursor, _, _| {
                     text_edit::select_all(text, cursor)
                 });
+            }
+            EditCommand::Format(toggle) => {
+                if menu.target == EditTarget::Message {
+                    let range = self
+                        .with_edit(menu.target, |text, cursor, _, _| {
+                            let selection = cursor.range();
+                            text_edit::byte_index(text, selection.start)
+                                ..text_edit::byte_index(text, selection.end)
+                        })
+                        .unwrap_or(0..0);
+                    if range.start < range.end {
+                        self.message_formatting =
+                            formatting::toggle(&self.message_formatting, range, toggle);
+                    }
+                }
             }
         }
         if matches!(menu.target, EditTarget::ThemeColor(_)) {

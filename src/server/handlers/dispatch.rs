@@ -368,7 +368,9 @@ pub fn handle_packet(
         // Plugin packets are intercepted by the session loop; reaching this
         // dispatcher means the connection is out of sync.
         Client::PluginHello { .. } | Client::Plugin { .. } => {
-            log.warn(&format!("{uuid}: plugin packet reached the core dispatcher"));
+            log.warn(&format!(
+                "{uuid}: plugin packet reached the core dispatcher"
+            ));
             PacketOutcome::Close
         }
 

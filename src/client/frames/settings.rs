@@ -8,6 +8,7 @@
 pub mod appearance;
 pub mod memory;
 pub mod page;
+pub mod plugins;
 pub mod theme;
 
 pub use memory::{CACHE_PAGE, CacheView};

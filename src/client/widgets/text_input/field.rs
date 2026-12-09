@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ElementId, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
-    RenderOnce, SharedString, StyledText, TextLayout, Window, canvas, div, prelude::*, px,
+    RenderOnce, SharedString, StyledText, TextLayout, TextRun, Window, canvas, div, prelude::*, px,
 };
 
 use crate::client::theme::Theme;
@@ -61,6 +61,8 @@ pub struct TextField {
     radius: f32,
     grow: bool,
     multiline: bool,
+    /// Optional per-range styling. Empty leaves the text on the inherited style.
+    runs: Vec<TextRun>,
     on_activate: Option<FieldHandler>,
     on_drag: Option<DragHandler>,
     on_context: Option<FieldHandler>,
@@ -92,6 +94,7 @@ impl TextField {
             radius: 6.0,
             grow: false,
             multiline: false,
+            runs: Vec::new(),
             on_activate: None,
             on_drag: None,
             on_context: None,
@@ -162,6 +165,13 @@ impl TextField {
         self
     }
 
+    /// Paints the value with the given styled runs. Their lengths must sum to
+    /// the value length; the caller builds them from the same text and spans.
+    pub fn runs(mut self, runs: Vec<TextRun>) -> Self {
+        self.runs = runs;
+        self
+    }
+
     /// Called on a left mouse-down with the character index under the pointer.
     pub fn on_activate<F>(mut self, handler: F) -> Self
     where
@@ -210,6 +220,7 @@ impl RenderOnce for TextField {
             radius,
             grow,
             multiline,
+            runs,
             on_activate,
             on_drag,
             on_context,
@@ -313,6 +324,11 @@ impl RenderOnce for TextField {
             let chars: Vec<char> = value.chars().collect();
 
             if multiline && !masked {
+                let text = if runs.is_empty() {
+                    StyledText::new(value.clone())
+                } else {
+                    StyledText::new(value.clone()).with_runs(runs)
+                };
                 area = area.child(
                     div()
                         .w_full()
@@ -320,7 +336,7 @@ impl RenderOnce for TextField {
                         .text_size(px(font_size))
                         .text_color(text_color)
                         .child(WrappedTextField {
-                            text: StyledText::new(value.clone()),
+                            text,
                             value: value.clone(),
                             cursor,
                             focused,

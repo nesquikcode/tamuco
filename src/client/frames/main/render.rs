@@ -1,10 +1,11 @@
 //! Frame rendering for the root view plus the status bar, hex helper and
 //! background status-refresh poll it uses.
-use gpui::{AsyncApp, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px};
+use gpui::{AsyncApp, Context, IntoElement, Render, WeakEntity, Window, div, prelude::*, px, rgba};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::client::config::ClientConfig;
+use crate::client::formatting;
 use crate::client::frames::account_dialog;
 use crate::client::frames::chat::{self, AudioUiState};
 use crate::client::frames::chat_dialog;
@@ -24,6 +25,41 @@ use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::topbar;
 
 use super::*;
+
+/// Preset author colours offered by the message context menu. The values stay
+/// readable on both the composer input background and the menu panel.
+const FORMAT_COLORS: [formatting::Rgba8; 5] = [
+    formatting::Rgba8 {
+        r: 0xf2,
+        g: 0x7d,
+        b: 0x7d,
+        a: 0xff,
+    },
+    formatting::Rgba8 {
+        r: 0xf0,
+        g: 0xb2,
+        b: 0x32,
+        a: 0xff,
+    },
+    formatting::Rgba8 {
+        r: 0x7e,
+        g: 0xd3,
+        b: 0x8a,
+        a: 0xff,
+    },
+    formatting::Rgba8 {
+        r: 0x79,
+        g: 0xc0,
+        b: 0xff,
+        a: 0xff,
+    },
+    formatting::Rgba8 {
+        r: 0xd2,
+        g: 0xa8,
+        b: 0xff,
+        a: 0xff,
+    },
+];
 
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -215,6 +251,7 @@ impl Render for MainView {
                     audio_state.as_ref(),
                     &self.audio_slider_bounds,
                     &self.message_draft,
+                    &self.message_formatting,
                     self.message_cursor,
                     self.message_focused,
                     &self.message_attachments,
@@ -384,6 +421,7 @@ impl Render for MainView {
                 self.theme_edit.as_ref(),
                 self.settings_error.as_deref(),
                 self.cache_view(),
+                &self.plugins,
                 appear,
                 cx,
             ));
@@ -462,6 +500,7 @@ impl Render for MainView {
                         self.theme_edit.as_ref(),
                         self.settings_error.as_deref(),
                         self.cache_view(),
+                        &self.plugins,
                         closing_appear,
                         cx,
                     ));
@@ -503,14 +542,61 @@ impl Render for MainView {
         }
 
         if let Some(menu) = self.context_menu {
-            let (has_selection, has_text) = self
+            let (has_selection, has_text, selection) = self
                 .with_edit(menu.target, |text, cursor, _, _| {
-                    (cursor.has_selection(), !text.is_empty())
+                    let range = cursor.range();
+                    (
+                        cursor.has_selection(),
+                        !text.is_empty(),
+                        crate::client::widgets::text_edit::byte_index(text, range.start)
+                            ..crate::client::widgets::text_edit::byte_index(text, range.end),
+                    )
                 })
-                .unwrap_or((false, false));
+                .unwrap_or((false, false, 0..0));
+            let can_format = menu.target == EditTarget::Message && has_selection;
+            let current_color = formatting::color_of(&self.message_formatting, selection);
 
             let menu_width = 168.0;
-            let menu_height = 4.0 * 30.0 + 8.0;
+            let mut items: Vec<(&'static str, &'static str, EditCommand, bool)> = vec![
+                ("ctx-cut", "Cut", EditCommand::Cut, has_selection),
+                ("ctx-copy", "Copy", EditCommand::Copy, has_selection),
+                ("ctx-paste", "Paste", EditCommand::Paste, true),
+                (
+                    "ctx-select-all",
+                    "Select all",
+                    EditCommand::SelectAll,
+                    has_text,
+                ),
+            ];
+            if can_format {
+                items.push((
+                    "ctx-bold",
+                    "Bold",
+                    EditCommand::Format(formatting::Toggle::Bold),
+                    true,
+                ));
+                items.push((
+                    "ctx-italic",
+                    "Italic",
+                    EditCommand::Format(formatting::Toggle::Italic),
+                    true,
+                ));
+                items.push((
+                    "ctx-mono",
+                    "Mono",
+                    EditCommand::Format(formatting::Toggle::Mono),
+                    true,
+                ));
+                items.push((
+                    "ctx-clear",
+                    "Clear",
+                    EditCommand::Format(formatting::Toggle::Clear),
+                    true,
+                ));
+            }
+            // Each row is 30 px in the clamp calculation; the separator and the
+            // swatch strip add the same fixed height they paint.
+            let menu_height = items.len() as f32 * 30.0 + 8.0 + if can_format { 39.0 } else { 0.0 };
             let x = menu
                 .x
                 .min((layout.width - menu_width - 8.0).max(8.0))
@@ -548,17 +634,6 @@ impl Render for MainView {
                 .border_color(theme.colors.divider.rgba())
                 .occlude();
 
-            let items = [
-                ("ctx-cut", "Cut", EditCommand::Cut, has_selection),
-                ("ctx-copy", "Copy", EditCommand::Copy, has_selection),
-                ("ctx-paste", "Paste", EditCommand::Paste, true),
-                (
-                    "ctx-select-all",
-                    "Select all",
-                    EditCommand::SelectAll,
-                    has_text,
-                ),
-            ];
             for (id, label, command, enabled) in items {
                 let mut item = div()
                     .id(id)
@@ -584,6 +659,51 @@ impl Render for MainView {
                 }
                 panel = panel.child(item.child(label));
             }
+
+            if can_format {
+                panel = panel.child(
+                    div()
+                        .h(px(1.0))
+                        .mx(px(8.0))
+                        .my(px(4.0))
+                        .bg(theme.colors.divider.rgba()),
+                );
+                let mut palette = div()
+                    .id("ctx-palette")
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .h(px(30.0))
+                    .px(px(10.0));
+                for (index, color) in FORMAT_COLORS.into_iter().enumerate() {
+                    let selected = current_color == Some(color);
+                    palette = palette.child(
+                        div()
+                            .id(format!("ctx-color-{index}"))
+                            .size(px(18.0))
+                            .rounded(px(4.0))
+                            .border_2()
+                            .border_color(if selected {
+                                theme.colors.text_primary.rgba()
+                            } else {
+                                theme.colors.chat_list.rgba()
+                            })
+                            .bg(rgba(color.to_packed()))
+                            .cursor_pointer()
+                            .hover(|style| style.border_color(theme.colors.text_secondary.rgba()))
+                            .on_click(cx.listener(
+                                move |view, _event: &gpui::ClickEvent, _window, cx| {
+                                    view.context_menu_action(
+                                        EditCommand::Format(formatting::Toggle::Color(color)),
+                                        cx,
+                                    )
+                                },
+                            )),
+                    );
+                }
+                panel = panel.child(palette);
+            }
             root = root.child(panel);
         }
 
@@ -600,6 +720,7 @@ impl Render for MainView {
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
             || self.menu_anim.is_animating(now)
+            || self.drawer_drag.is_dragging()
             || self
                 .media_viewer
                 .as_ref()

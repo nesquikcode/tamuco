@@ -44,10 +44,10 @@ impl Plugin for Fake {
         ctx: &mut Context<'_>,
         message: &mut NewMessage,
     ) -> HookOutcome {
-        self.seen.lock().unwrap().push(format!(
-            "{}:{}:{}",
-            ctx.caller, ctx.now_ms, message.text
-        ));
+        self.seen
+            .lock()
+            .unwrap()
+            .push(format!("{}:{}:{}", ctx.caller, ctx.now_ms, message.text));
         message.text.push_str(" [edited]");
         HookOutcome::Accept
     }
@@ -73,11 +73,13 @@ fn message(chat: Uuid, text: &str) -> NewMessage {
 #[test]
 fn rejects_duplicate_ids_and_wrong_api() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    assert!(PluginHost::new(vec![
-        Box::new(Fake::new(1, Arc::clone(&seen))),
-        Box::new(Fake::new(1, Arc::clone(&seen))),
-    ])
-    .is_err());
+    assert!(
+        PluginHost::new(vec![
+            Box::new(Fake::new(1, Arc::clone(&seen))),
+            Box::new(Fake::new(1, Arc::clone(&seen))),
+        ])
+        .is_err()
+    );
 
     struct WrongApi(PluginManifest);
     impl Plugin for WrongApi {
@@ -115,11 +117,7 @@ fn advertises_required_ids_and_reports_misses() {
 #[test]
 fn moderation_hook_rewrites_and_rejects() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut host = PluginHost::new(vec![Box::new(Fake::new(
-        1,
-        Arc::clone(&seen),
-    ))])
-    .unwrap();
+    let mut host = PluginHost::new(vec![Box::new(Fake::new(1, Arc::clone(&seen)))]).unwrap();
     let mut state = crate::server::data::ServerVars::new();
     let mut msg = message(Uuid::new_v4(), "hello");
 
@@ -223,7 +221,8 @@ fn capability_gating_hides_operations() {
 
     let mut state = crate::server::data::ServerVars::new();
     let mut host = PluginHost::new(vec![Box::new(Probe(PluginManifest::new(
-        4, "probe-no-cap",
+        4,
+        "probe-no-cap",
     )))])
     .unwrap();
     assert_eq!(
@@ -266,11 +265,7 @@ fn capability_gating_hides_operations() {
 #[test]
 fn routes_packets_and_reports_unknown_and_oversize() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let mut host = PluginHost::new(vec![Box::new(Fake::new(
-        5,
-        Arc::clone(&seen),
-    ))])
-    .unwrap();
+    let mut host = PluginHost::new(vec![Box::new(Fake::new(5, Arc::clone(&seen)))]).unwrap();
     let mut state = crate::server::data::ServerVars::new();
 
     assert_eq!(
@@ -333,10 +328,7 @@ fn panicking_plugin_does_not_abort_the_hook() {
         }
     }
 
-    let mut host = PluginHost::new(vec![Box::new(Panic(PluginManifest::new(
-        6, "panic",
-    )))])
-    .unwrap();
+    let mut host = PluginHost::new(vec![Box::new(Panic(PluginManifest::new(6, "panic")))]).unwrap();
     let mut state = crate::server::data::ServerVars::new();
     let mut msg = message(Uuid::new_v4(), "hello");
     assert_eq!(
@@ -363,8 +355,13 @@ fn send_message_is_disabled_without_write_capability() {
             let Ok(content) = SizedContent::new(String::new()) else {
                 return PluginReply::Error("empty content rejected".to_string());
             };
-            match ctx.send_message(Uuid::new_v4(), Uuid::new_v4(), content, Vec::new(), Vec::new())
-            {
+            match ctx.send_message(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                content,
+                Vec::new(),
+                Vec::new(),
+            ) {
                 Ok(_) => PluginReply::Reply(b"sent".to_vec()),
                 Err(reason) => PluginReply::Error(reason),
             }
@@ -372,7 +369,8 @@ fn send_message_is_disabled_without_write_capability() {
     }
 
     let mut state = crate::server::data::ServerVars::new();
-    let mut host = PluginHost::new(vec![Box::new(Caller(PluginManifest::new(8, "caller")))]).unwrap();
+    let mut host =
+        PluginHost::new(vec![Box::new(Caller(PluginManifest::new(8, "caller")))]).unwrap();
     assert_eq!(
         host.handle_packet(
             Uuid::new_v4(),

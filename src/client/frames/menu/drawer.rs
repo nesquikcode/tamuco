@@ -4,7 +4,7 @@
 use gpui::{Context, IntoElement, Rgba, div, prelude::*, px};
 
 use crate::client::config::ClientConfig;
-use crate::client::frames::main::MainView;
+use crate::client::frames::main::{MainView, drawer_width};
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
 
@@ -24,10 +24,7 @@ pub fn render(
     #[cfg(not(feature = "debug-overlay"))]
     let _ = debug_overlay_open;
     let progress = progress.clamp(0.0, 1.0);
-    let panel_width = (layout.width * 0.84)
-        .clamp(260.0, 360.0)
-        .min((layout.width - 24.0).max(0.0))
-        .max(200.0);
+    let panel_width = drawer_width(layout.width);
     let offset = (1.0 - progress) * panel_width;
 
     let card = card(config, theme, server_index, cx);

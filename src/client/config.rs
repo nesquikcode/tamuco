@@ -23,6 +23,7 @@ mod tests;
 pub const DEFAULT_CONFIG_PATH: &str = "tamuco-client.json";
 pub const DEFAULT_THEMES_DIR: &str = "themes";
 pub const DEFAULT_THEME_NAME: &str = "default";
+pub const DEFAULT_PLUGINS_DIR: &str = "plugins";
 pub const DEFAULT_SERVER_PORT: u16 = 8080;
 
 pub const DEFAULT_WINDOW_WIDTH_PERCENT: f32 = 50.0;
@@ -45,6 +46,10 @@ pub struct ClientConfig {
     /// it with `ServerConfig::profile`.
     pub profile: ProfileConfig,
     pub servers: Vec<ServerConfig>,
+
+    /// Native plugin discovery. Disabled by default so an existing install
+    /// keeps loading exactly zero plugins until the user opts in.
+    pub plugins: PluginsConfig,
 
     /// Address (`host:port`) of the server selected on the previous run. It is
     /// resolved back to an index on startup, so a reordered list still opens
@@ -75,6 +80,7 @@ impl Default for ClientConfig {
             updates: UpdatesConfig::default(),
             profile: ProfileConfig::default(),
             servers: Vec::new(),
+            plugins: PluginsConfig::default(),
             last_server: None,
             legacy_nickname: None,
             legacy_avatar: None,
@@ -96,6 +102,27 @@ pub struct ProfileConfig {
 impl ProfileConfig {
     pub fn is_empty(&self) -> bool {
         self.nickname.is_none() && self.avatar.is_none()
+    }
+}
+
+/// Native plugin discovery and trust settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Load plugins at startup. Off by default: a config without a `plugins`
+    /// section behaves exactly like a build with no loader.
+    pub enabled: bool,
+    /// Directory scanned for `.dll`/`.so`/`.dylib` modules. A relative path is
+    /// resolved next to the config file, like the theme and avatar paths.
+    pub directory: PathBuf,
+}
+
+impl Default for PluginsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: PathBuf::from(DEFAULT_PLUGINS_DIR),
+        }
     }
 }
 

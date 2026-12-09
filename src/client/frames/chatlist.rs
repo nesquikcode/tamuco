@@ -1,13 +1,13 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use gpui::{Div, ListState, Rgba, WeakEntity, div, list, prelude::*, px};
+use gpui::{Div, ListState, Rgba, WeakEntity, canvas, div, list, prelude::*, px};
 use uuid::Uuid;
 
 use crate::client::avatar;
 use crate::client::config::{ClientConfig, EffectiveProfile};
 use crate::client::display;
-use crate::client::frames::main::{MainView, view_listener};
+use crate::client::frames::main::{MainView, drawer_width, register_drawer_gesture, view_listener};
 use crate::client::layout::Layout;
 use crate::client::net::NetState;
 use crate::client::theme::Theme;
@@ -160,7 +160,7 @@ fn panel(
         .into_any_element()
     };
 
-    div()
+    let mut panel = div()
         .flex()
         .flex_col()
         .relative()
@@ -210,7 +210,39 @@ fn panel(
                             .child(plus_icon(30.0, theme.colors.text_primary.rgba())),
                     )
                 }),
-        )
+        );
+
+    if !desktop {
+        // The mobile chat list is the surface the settings-drawer swipe starts
+        // on. The canvas paints nothing and has no hitbox, so rows keep their
+        // clicks and the list keeps its scroll; it only registers the window
+        // listener that follows touch pans (see `register_drawer_gesture`).
+        let view = view.clone();
+        let panel_width = drawer_width(width);
+        panel = panel.child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    // The open drawer covers the top bar as well, so the swipe
+                    // surface starts at the window top rather than the list's.
+                    let height = f32::from(window.viewport_size().height);
+                    let left = f32::from(bounds.origin.x);
+                    register_drawer_gesture(
+                        window,
+                        &view,
+                        (left, 0.0, panel_width, height),
+                        panel_width,
+                    );
+                },
+            )
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .size_full(),
+        );
+    }
+
+    panel
 }
 
 fn empty_hint() -> &'static str {

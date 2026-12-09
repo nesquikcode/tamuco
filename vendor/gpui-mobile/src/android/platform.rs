@@ -1118,9 +1118,54 @@ impl Platform for AndroidPlatform {
     }
 
     fn open_url(&self, url: &str) {
-        // A full implementation would call startActivity with an ACTION_VIEW
-        // Intent via JNI.  For now, log the request.
-        log::info!("AndroidPlatform::open_url({url}) — Intent launch not yet implemented");
+        // Launch the system handler for the URL: `startActivity` with an
+        // ACTION_VIEW intent. This mirrors the `url_launcher` package, inlined
+        // here because that package is an optional feature this build omits.
+        use crate::android::jni::{self as jni_helpers, JniExt};
+        use jni::objects::JValue;
+
+        let result = jni_helpers::with_env(|env| {
+            let activity = jni_helpers::activity(env)?;
+
+            // Uri.parse(url)
+            let jurl = env.new_string(url).e()?;
+            let uri = env
+                .call_static_method(
+                    jni::jni_str!("android/net/Uri"),
+                    jni::jni_str!("parse"),
+                    jni::jni_sig!("(Ljava/lang/String;)Landroid/net/Uri;"),
+                    &[JValue::Object(&jurl)],
+                )
+                .and_then(|value| value.l())
+                .e()?;
+            if uri.is_null() {
+                return Err(format!("Uri.parse returned null for {url}"));
+            }
+
+            // new Intent(Intent.ACTION_VIEW, uri)
+            let action = env.new_string("android.intent.action.VIEW").e()?;
+            let intent = env
+                .new_object(
+                    jni::jni_str!("android/content/Intent"),
+                    jni::jni_sig!("(Ljava/lang/String;Landroid/net/Uri;)V"),
+                    &[JValue::Object(&action), JValue::Object(&uri)],
+                )
+                .e()?;
+
+            // activity.startActivity(intent)
+            env.call_method(
+                &activity,
+                jni::jni_str!("startActivity"),
+                jni::jni_sig!("(Landroid/content/Intent;)V"),
+                &[JValue::Object(&intent)],
+            )
+            .e()?;
+            Ok(())
+        });
+
+        if let Err(err) = result {
+            log::warn!("AndroidPlatform::open_url({url}) failed: {err}");
+        }
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {

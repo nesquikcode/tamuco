@@ -11,8 +11,18 @@ pub struct ServerConfig {
     pub host: String,
     pub port: u16,
 
+    /// Directory scanned for native server plugins at startup. Relative paths
+    /// are resolved by the operating system against the server's working
+    /// directory; the default keeps the historical layout next to the config.
+    #[serde(default = "default_plugins_dir")]
+    pub plugins_dir: PathBuf,
+
     #[serde(skip)]
     pub path: Option<PathBuf>,
+}
+
+fn default_plugins_dir() -> PathBuf {
+    PathBuf::from("plugins")
 }
 
 impl ServerConfig {
@@ -46,6 +56,7 @@ impl ServerConfig {
         let mut config = ServerConfig {
             host: String::from("0.0.0.0"),
             port: 8080,
+            plugins_dir: default_plugins_dir(),
             path: Some(path.clone()),
         };
         config.save(Some(path));

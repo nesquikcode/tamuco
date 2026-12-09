@@ -22,6 +22,7 @@ use gpui::{Context, Div, ListState, Rgba, div, prelude::*, px};
 use uuid::Uuid;
 
 use crate::client::display::format_size;
+use crate::client::formatting;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
@@ -54,6 +55,7 @@ pub fn render(
     audio_state: Option<&AudioUiState>,
     slider_bounds: &SliderBounds,
     draft: &str,
+    spans: &[formatting::Span],
     cursor: TextCursor,
     focused: bool,
     attachments: &[PendingAttachment],
@@ -104,6 +106,7 @@ pub fn render(
         .child(composer::input_area(
             theme,
             draft,
+            spans,
             cursor,
             focused,
             attachments,

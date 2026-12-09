@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, Div, Image, ObjectFit, PathBuilder, Pixels, Rgba, Window, canvas, div, img,
-    point, prelude::*, px,
+    Bounds, Context, Div, FontStyle, FontWeight, Image, ObjectFit, PathBuilder, Pixels, Rgba,
+    SharedString, TextRun, Window, canvas, div, img, point, prelude::*, px, rgba,
 };
 use sha2::Digest;
 
@@ -15,6 +15,7 @@ use super::attachments::size_chip;
 use super::*;
 use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::avatar;
+use crate::client::formatting;
 use crate::client::frames::main::{
     EditTarget, MainView, field_activate, field_context, field_drag,
 };
@@ -182,6 +183,7 @@ pub fn pending_attachment(path: &Path) -> Result<PendingAttachment, String> {
 pub(super) fn input_area(
     theme: &Theme,
     draft: &str,
+    spans: &[formatting::Span],
     cursor: TextCursor,
     focused: bool,
     attachments: &[PendingAttachment],
@@ -266,6 +268,7 @@ pub(super) fn input_area(
                     .content_types(EditTarget::Message.content_types())
                     .grow()
                     .multiline()
+                    .runs(draft_runs(draft, spans, theme.colors.text_primary.rgba()))
                     .height(theme.metrics.message_input_height)
                     .max_height(theme.metrics.message_input_height * 4.5)
                     .padding(theme.metrics.small_spacing + 2.0)
@@ -317,6 +320,66 @@ pub(super) fn input_area(
                     .child("→"),
             ),
     )
+}
+
+/// Family of the bundled monospace face used for `Mono` spans.
+const MONO_FONT_FAMILY: &str = "Lilex";
+
+/// Builds the input field's styled runs from the composer's canonical spans.
+///
+/// Runs cover the whole draft (`StyledText::with_runs` requires their lengths to
+/// sum to the text length), so unstyled segments get the inherited face and the
+/// ordinary text colour. Spans that are stale or off a char boundary are ignored
+/// instead of panicking the text system.
+fn draft_runs(draft: &str, spans: &[formatting::Span], color: Rgba) -> Vec<TextRun> {
+    if spans.is_empty() || draft.is_empty() {
+        return Vec::new();
+    }
+    let mut boundaries = Vec::with_capacity(spans.len() * 2 + 2);
+    boundaries.push(0);
+    boundaries.push(draft.len());
+    for span in spans {
+        if span.range.start < span.range.end
+            && span.range.end <= draft.len()
+            && draft.is_char_boundary(span.range.start)
+            && draft.is_char_boundary(span.range.end)
+        {
+            boundaries.push(span.range.start);
+            boundaries.push(span.range.end);
+        }
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut runs = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut run = TextRun::default();
+        run.len = end - start;
+        run.color = color.into();
+        if let Some(span) = spans
+            .iter()
+            .find(|span| span.range.start <= start && end <= span.range.end)
+        {
+            if span.attrs.bold {
+                run.font.weight = FontWeight::BOLD;
+            }
+            if span.attrs.italic {
+                run.font.style = FontStyle::Italic;
+            }
+            if span.attrs.mono {
+                run.font.family = SharedString::from(MONO_FONT_FAMILY);
+            }
+            if let Some(color) = span.attrs.color {
+                run.color = rgba(color.to_packed()).into();
+            }
+        }
+        runs.push(run);
+    }
+    runs
 }
 
 fn attachment_chip(

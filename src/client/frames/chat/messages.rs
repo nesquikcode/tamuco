@@ -7,8 +7,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, Bounds, Div, ElementId, FontId, ListState, PathBuilder, Pixels, Rgba,
-    SharedString, WeakEntity, Window, canvas, div, ease_in_out, list, point, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Bounds, Div, ElementId, FontId, FontStyle, FontWeight,
+    Hsla, InteractiveText, ListState, PathBuilder, Pixels, Rgba, SharedString, StyledText, TextRun,
+    UnderlineStyle, WeakEntity, Window, canvas, div, ease_in_out, hsla, list, point, prelude::*,
+    px, rgba,
 };
 use uuid::Uuid;
 
@@ -16,7 +18,9 @@ use super::attachments::{attachment_content_width, attachments_container, media_
 use super::*;
 use crate::client::avatar;
 use crate::client::display;
+use crate::client::formatting;
 use crate::client::frames::main::view_listener;
+use crate::client::links::Link;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
 use crate::protocol::chat::{ClientChatMember, ClientMessage};
@@ -224,22 +228,32 @@ pub(super) struct WrappedText {
 }
 
 /// Identity of one `wrapped_text_metrics` result: shaping depends on the text,
-/// the pixel size, the wrap width and the resolved font, and on nothing else.
+/// the pixel size, the wrap width, the resolved font and the run formatting
+/// (bold and mono faces advance differently), and on nothing else.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct WrappedWidthKey {
     text: SharedString,
     font_size_bits: u32,
     max_width_bits: u32,
     font_id: FontId,
+    /// Fingerprint of the run list handed to shaping; `0` for plain text.
+    formatting_hash: u64,
 }
 
 impl WrappedWidthKey {
-    pub(super) fn new(text: SharedString, font_size: f32, max_width: f32, font_id: FontId) -> Self {
+    pub(super) fn new(
+        text: SharedString,
+        font_size: f32,
+        max_width: f32,
+        font_id: FontId,
+        formatting_hash: u64,
+    ) -> Self {
         Self {
             text,
             font_size_bits: font_size.to_bits(),
             max_width_bits: max_width.to_bits(),
             font_id,
+            formatting_hash,
         }
     }
 }
@@ -289,11 +303,16 @@ thread_local! {
 /// short. The row ends are the glyph positions recorded at each wrap boundary,
 /// the same values gpui uses for painting and hit testing. The row count and
 /// the last row's width let the message timestamp share that row when it fits.
+///
+/// `runs` must be the exact run list the bubble paints, so a bold or mono span
+/// wraps at the width it will actually occupy. `None` keeps the previous
+/// single-run path used by the nick, the timestamp and other plain labels.
 fn wrapped_text_metrics(
     window: &Window,
     text: &str,
     font_size: f32,
     max_width: f32,
+    runs: Option<&[TextRun]>,
 ) -> WrappedText {
     if text.is_empty() || max_width <= 0.0 {
         return WrappedText::default();
@@ -301,28 +320,48 @@ fn wrapped_text_metrics(
 
     let font_size = px(font_size.max(1.0));
     let style = window.text_style();
-    let run = style.to_run(text.len());
-    let font_id = window.text_system().resolve_font(&run.font);
+    let plain = style.to_run(text.len());
+    let (run_slice, formatting_hash) = match runs {
+        Some(runs) => (runs, runs_fingerprint(runs)),
+        None => (std::slice::from_ref(&plain), 0),
+    };
+    let font_id = window.text_system().resolve_font(&plain.font);
     let key = WrappedWidthKey::new(
         SharedString::from(text.to_string()),
         f32::from(font_size),
         max_width,
         font_id,
+        formatting_hash,
     );
     if let Some(metrics) = WRAPPED_WIDTHS.with(|cache| cache.borrow().get(&key)) {
         return metrics;
     }
 
-    let metrics = measure_wrapped_text(window, text, &run, font_size, max_width);
+    let metrics = measure_wrapped_text(window, text, run_slice, font_size, max_width);
 
     WRAPPED_WIDTHS.with(|cache| cache.borrow_mut().insert(key, metrics));
     metrics
 }
 
+/// Fingerprint of the shaping-relevant run fields: length and the resolved
+/// faces. The colour and underline do not move a glyph, so they are left out
+/// to keep the cache warm across hover/link changes.
+fn runs_fingerprint(runs: &[TextRun]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for run in runs {
+        run.len.hash(&mut hasher);
+        run.font.family.hash(&mut hasher);
+        run.font.weight.hash(&mut hasher);
+        run.font.style.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 fn measure_wrapped_text(
     window: &Window,
     text: &str,
-    run: &gpui::TextRun,
+    runs: &[TextRun],
     font_size: Pixels,
     max_width: f32,
 ) -> WrappedText {
@@ -339,7 +378,7 @@ fn measure_wrapped_text(
         let Ok(lines) = window.text_system().shape_text(
             SharedString::from(text.to_string()),
             font_size,
-            std::slice::from_ref(run),
+            runs,
             Some(px(width)),
             None,
         ) else {
@@ -417,12 +456,27 @@ fn pending_row(
 
     let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
     let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
-    let text = message.content.text.trim();
+    let raw_text = message.content.text.as_str();
+    let text = raw_text.trim();
+    let text_start = raw_text.len() - raw_text.trim_start().len();
+    let spans = if message.formatting.is_empty() {
+        Vec::new()
+    } else {
+        formatting::parse_slice(
+            &message.formatting,
+            raw_text,
+            text_start..text_start + text.len(),
+        )
+    };
+    // The optimistic bubble paints the author's formatting exactly like the
+    // echoed row will; links still style and open.
+    let prepared = prepare_text(text, true, theme, &spans, window);
     let text_width = wrapped_text_metrics(
         window,
         text,
         message_font_size,
         (bubble_max_width - edge * 2.0).max(32.0),
+        prepared.metrics_runs(),
     )
     .widest;
     // The status row (spinner, gap and label) sits under the text and must not
@@ -432,6 +486,7 @@ fn pending_row(
         "Отправка…",
         theme.metrics.small_font_size,
         bubble_max_width,
+        None,
     )
     .widest
         + 18.0;
@@ -452,7 +507,11 @@ fn pending_row(
                 .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
-                .child(text.to_string()),
+                .child(message_text(
+                    text,
+                    ElementId::Name(format!("pending-text-{}", message.client_msg_id).into()),
+                    prepared,
+                )),
         );
     }
 
@@ -713,6 +772,153 @@ fn message_time_label_div(color: Rgba, font_size: f32, line_height: f32, label: 
         .child(label)
 }
 
+/// Runs and link targets for one text child, built once so that the width
+/// measurement and the painted `StyledText` shape the very same list.
+///
+/// An empty `runs` list is the plain-text sentinel: the child is a bare string
+/// and the measurement keeps the single inherited run, so rows without links
+/// or formatting pay nothing extra.
+struct PreparedText {
+    runs: Vec<TextRun>,
+    links: Vec<Link>,
+}
+
+impl PreparedText {
+    /// The run list for `wrapped_text_metrics`, if this text is styled at all.
+    fn metrics_runs(&self) -> Option<&[TextRun]> {
+        (!self.runs.is_empty()).then_some(self.runs.as_slice())
+    }
+}
+
+/// Builds the styled runs of `text` from the parsed formatting `spans` and the
+/// detected links. Link colour and underline win over the author colour;
+/// bold, italic and mono still apply inside a link.
+fn prepare_text(
+    text: &str,
+    own: bool,
+    theme: &Theme,
+    spans: &[formatting::Span],
+    window: &Window,
+) -> PreparedText {
+    let links = crate::client::links::scan(text);
+    if spans.is_empty() && links.is_empty() {
+        return PreparedText {
+            runs: Vec::new(),
+            links,
+        };
+    }
+
+    let base = window.text_style();
+    let text_color: Hsla = theme.colors.text_primary.rgba().into();
+    // The accent vanishes on our own accent-coloured bubble, so links there
+    // take a lighter blue that still reads as a link.
+    let link_color: Hsla = if own {
+        hsla(0.58, 0.9, 0.72, 1.0)
+    } else {
+        theme.colors.accent.rgba().into()
+    };
+    let underline = Some(UnderlineStyle {
+        thickness: px(1.0),
+        color: Some(link_color),
+        wavy: false,
+    });
+
+    // Every span and link edge splits the text, so each run has one attribute
+    // set for its whole length and the lengths still sum to `text.len()`.
+    let mut boundaries = Vec::with_capacity(spans.len() * 2 + links.len() * 2 + 2);
+    boundaries.push(0);
+    boundaries.push(text.len());
+    for span in spans {
+        boundaries.push(span.range.start);
+        boundaries.push(span.range.end);
+    }
+    for link in &links {
+        boundaries.push(link.range.start);
+        boundaries.push(link.range.end);
+    }
+    boundaries.sort_unstable();
+    boundaries.dedup();
+
+    let mut runs = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    for pair in boundaries.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        if start >= end {
+            continue;
+        }
+        let mut run = base.to_run(end - start);
+        run.color = text_color;
+        // The spans are canonical and non-overlapping, so at most one covers
+        // this segment; the boundary split guarantees it covers it fully.
+        if let Some(span) = spans
+            .iter()
+            .find(|span| span.range.start <= start && end <= span.range.end)
+        {
+            apply_attributes(&mut run, &span.attrs);
+            if let Some(color) = span.attrs.color {
+                run.color = rgba(color.to_packed()).into();
+            }
+        }
+        if links
+            .iter()
+            .any(|link| link.range.start <= start && end <= link.range.end)
+        {
+            run.color = link_color;
+            run.underline = underline;
+        }
+        runs.push(run);
+    }
+
+    PreparedText { runs, links }
+}
+
+/// Applies bold, italic and mono to a run. The family is left alone unless the
+/// span is mono, so ordinary text keeps the inherited face.
+fn apply_attributes(run: &mut TextRun, attrs: &formatting::Attributes) {
+    if attrs.bold {
+        run.font.weight = FontWeight::BOLD;
+    }
+    if attrs.italic {
+        run.font.style = FontStyle::Italic;
+    }
+    if attrs.mono {
+        run.font.family = SharedString::from(MONO_FONT_FAMILY);
+    }
+    // TODO: `attrs.size` is parsed, clamped and round-tripped, but gpui 0.3.12
+    // `TextRun` carries no font size and the bubble sets one size for the whole
+    // text column, so a `Size` span cannot be painted yet. When the renderer
+    // gains per-run sizes, apply `attrs.size` here.
+}
+
+/// Family of the bundled monospace face used for `Mono` spans.
+const MONO_FONT_FAMILY: &str = "Lilex";
+
+/// Text child of a bubble: links are underlined and painted in the link colour,
+/// a completed tap on one opens it in the system browser, and the author's
+/// bold/italic/mono/colour spans are painted in place.
+fn message_text(text: &str, id: ElementId, prepared: PreparedText) -> AnyElement {
+    if prepared.runs.is_empty() {
+        return text.to_string().into_any_element();
+    }
+
+    let styled = StyledText::new(text.to_string()).with_runs(prepared.runs);
+    if prepared.links.is_empty() {
+        return styled.into_any_element();
+    }
+
+    let ranges = prepared
+        .links
+        .iter()
+        .map(|link| link.range.clone())
+        .collect();
+    InteractiveText::new(id, styled)
+        .on_click(ranges, move |index, _window, cx| {
+            if let Some(link) = prepared.links.get(index) {
+                cx.open_url(&link.target());
+            }
+        })
+        .into_any_element()
+}
+
 fn message_row(
     theme: &Theme,
     message: &ClientMessage,
@@ -761,7 +967,21 @@ fn message_row(
     // tile is sized independently by its own aspect ratio.
     let attachment_max_width = media_max_width.min(bubble_max_width - 4.0).max(64.0);
     let attachment_width = attachment_content_width(&message.attachments, attachment_max_width);
-    let text = message.content.text.trim();
+    let raw_text = message.content.text.as_str();
+    let text = raw_text.trim();
+    let text_start = raw_text.len() - raw_text.trim_start().len();
+    // Protocol ranges describe the untrimmed message; clip them onto the
+    // trimmed text the row actually lays out.
+    let spans = if message.formatting.is_empty() {
+        Vec::new()
+    } else {
+        formatting::parse_slice(
+            &message.formatting,
+            raw_text,
+            text_start..text_start + text.len(),
+        )
+    };
+    let prepared = prepare_text(text, own, theme, &spans, window);
     let time_font_size = (theme.metrics.small_font_size * 0.85).max(9.0);
     let time_line_height = time_font_size;
     let time_label = message_time_label(message.sent_at);
@@ -775,7 +995,7 @@ fn message_row(
         // Measure the label the row actually paints, not a guessed "00:00":
         // a proportional face can render the real digits a pixel wider, and
         // that pixel came out of the text column and wrapped the last word.
-        wrapped_text_metrics(window, &time_label, time_font_size, bubble_max_width).widest
+        wrapped_text_metrics(window, &time_label, time_font_size, bubble_max_width, None).widest
     } else {
         0.0
     };
@@ -795,16 +1015,28 @@ fn message_row(
         edge
     };
     let nick_width = if has_nick {
-        wrapped_text_metrics(window, &author, time_font_size, inner_max_width).widest
+        wrapped_text_metrics(window, &author, time_font_size, inner_max_width, None).widest
     } else {
         0.0
     };
     // A nick wider than the text widens the bubble, which re-wraps the text;
     // re-shape at that width so the row geometry matches the final layout.
-    let mut metrics = wrapped_text_metrics(window, text, message_font_size, inner_max_width);
+    let mut metrics = wrapped_text_metrics(
+        window,
+        text,
+        message_font_size,
+        inner_max_width,
+        prepared.metrics_runs(),
+    );
     let mut text_column_width = metrics.widest.max(nick_width);
     if !text.is_empty() && !has_attachments && text_column_width > metrics.widest + 0.5 {
-        metrics = wrapped_text_metrics(window, text, message_font_size, text_column_width);
+        metrics = wrapped_text_metrics(
+            window,
+            text,
+            message_font_size,
+            text_column_width,
+            prepared.metrics_runs(),
+        );
         text_column_width = metrics.widest.max(nick_width);
     }
     let placement = time_placement(
@@ -900,7 +1132,11 @@ fn message_row(
                         .line_height(px(line_height))
                         .text_size(px(message_font_size))
                         .text_color(text_color)
-                        .child(text.to_string()),
+                        .child(message_text(
+                            text,
+                            ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                            prepared,
+                        )),
                 )
                 .child(
                     message_time_label_div(
@@ -932,7 +1168,11 @@ fn message_row(
                         .line_height(px(line_height))
                         .text_size(px(message_font_size))
                         .text_color(text_color)
-                        .child(text.to_string()),
+                        .child(message_text(
+                            text,
+                            ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                            prepared,
+                        )),
                 )
                 .child(
                     message_time_label_div(
@@ -963,7 +1203,11 @@ fn message_row(
                 .line_height(px(line_height))
                 .text_size(px(message_font_size))
                 .text_color(text_color)
-                .child(text.to_string()),
+                .child(message_text(
+                    text,
+                    ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                    prepared,
+                )),
         );
     }
 

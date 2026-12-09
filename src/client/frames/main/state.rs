@@ -3,19 +3,37 @@
 //! first-connection recovery prompts.
 use gpui::{Context, FollowMode, ListAlignment, ListState, Window, px};
 use std::cell::Cell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 use uuid::Uuid;
 
 use crate::client::animation::{AnimationSpec, Easing, Tween};
-use crate::client::config::ClientConfig;
+use crate::client::config::{ClientConfig, PluginsConfig};
 use crate::client::net::{NetGlobal, NetState, PendingMessage};
-use crate::client::plugins::{Command, PluginHost, ServerEvent};
+use crate::client::plugins::{Command, ServerEvent, load_from_config};
 use crate::client::widgets::text_edit::TextCursor;
+use crate::logging::logger::{LogLevel, Logger};
 use crate::protocol::chat::{ClientChat, ClientMessage};
 
 use super::render::refresh_statuses;
 use super::*;
+
+/// Directory scanned for native plugin libraries. A relative path is resolved
+/// next to the config file, like themes and avatars; the process working
+/// directory is never used.
+fn plugin_directory(config: &ClientConfig) -> PathBuf {
+    let directory = &config.plugins.directory;
+    if directory.is_absolute() {
+        return directory.clone();
+    }
+
+    config
+        .config_path()
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| directory.clone(), |parent| parent.join(directory))
+}
 
 impl MainView {
     pub fn new(cx: &mut Context<Self>) -> Self {
@@ -25,6 +43,23 @@ impl MainView {
         // fallback in `active_server_index` keeps the first entry for a config
         // without a remembered address.
         let selected_server = cx.global::<ClientConfig>().last_server_index();
+
+        // Native plugins are loaded before the first frame so the handshake
+        // advertises what this build really has. Startup commands are queued:
+        // constructing the view has no window or chat to act on.
+        let (plugins, pending_plugin_commands) = {
+            let config = cx.global::<ClientConfig>();
+            let logger = Logger::new("plugins", LogLevel::WARN);
+            let mut plugins = load_from_config(
+                &PluginsConfig {
+                    enabled: config.plugins.enabled,
+                    directory: plugin_directory(config),
+                },
+                &logger,
+            );
+            let commands = plugins.startup();
+            (plugins, commands)
+        };
 
         // Messages keep the newest rows at the tail. The scroll handler only
         // records that the viewport reached the history control; the next
@@ -58,6 +93,7 @@ impl MainView {
             cache_limit: settings::CACHE_PAGE,
             menu_open: false,
             menu_anim: Tween::new(0.0),
+            drawer_drag: DrawerDrag::default(),
             #[cfg(feature = "debug-overlay")]
             debug_overlay_open: false,
             recovery_server: None,
@@ -75,6 +111,7 @@ impl MainView {
             closing_overlay: None,
             recovery_request: None,
             message_draft: String::new(),
+            message_formatting: Vec::new(),
             message_focused: false,
             message_cursor: TextCursor::default(),
             recovery_cursor: TextCursor::default(),
@@ -96,7 +133,8 @@ impl MainView {
             media_viewer: None,
             media_viewer_focus: false,
             key_focus: cx.focus_handle(),
-            plugins: PluginHost::empty(),
+            plugins,
+            pending_plugin_commands,
         };
 
         // The host is built before the first frame, so the network layer gets
@@ -114,6 +152,7 @@ impl MainView {
     /// client already paints every vsync and reads fresh net state in `render`.
     pub(super) fn is_animating(&self, now: Instant) -> bool {
         self.menu_anim.is_animating(now)
+            || self.drawer_drag.is_dragging()
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
             || self.chat_slide.is_animating(now)
@@ -206,7 +245,7 @@ impl MainView {
 
     /// Whether any live overlay page is mounted. A dialog may close while the
     /// servers/settings page below it stays open.
-    fn has_open_overlay(&self) -> bool {
+    pub(super) fn has_open_overlay(&self) -> bool {
         self.server_settings_open
             || self.settings_page.is_some()
             || self.account_dialog.is_some()
@@ -383,16 +422,15 @@ impl MainView {
     }
 
     /// Drains the server plugin packets the network workers queued and applies
-    /// the commands the host returns, in order. Runs at the start of every
+    /// the commands the host returns, in order, together with the startup
+    /// commands queued while the view was built. Runs at the start of every
     /// frame so a notice or composer edit lands before the frame reads the
     /// chats and draft. The net layer caps its own queue, so one drain is
     /// already bounded.
     pub(super) fn sync_plugins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let net = cx.global::<NetGlobal>().net.clone();
         let pushes = net.take_plugin_pushes();
-        if pushes.is_empty() {
-            return;
-        }
+        let mut commands = std::mem::take(&mut self.pending_plugin_commands);
 
         for push in pushes {
             let event = ServerEvent {
@@ -400,38 +438,130 @@ impl MainView {
                 plugin_id: push.plugin_id,
                 payload: push.payload,
             };
-            let commands = self.plugins.on_server_event(&event);
-            for command in commands {
-                match command {
-                    Command::Notify { text } => self.message_error = Some(text),
-                    Command::OpenChat { chat } => {
-                        // Only switch to a chat the selected server still knows.
-                        let exists = {
-                            let config = cx.global::<ClientConfig>();
-                            self.active_server_index(config).is_some_and(|index| {
-                                net.chats(index).iter().any(|known| known.uuid == chat)
-                            })
-                        };
-                        if exists {
-                            self.select_chat(chat, window, cx);
-                        }
-                    }
-                    Command::SetComposerText { chat, text } => {
-                        if self.selected_chat == Some(chat) {
-                            self.message_draft = text;
-                            self.message_cursor = TextCursor::at_end(&self.message_draft);
-                        }
-                    }
-                    Command::SendText { chat, text } => {
-                        if self.selected_chat == Some(chat) {
-                            self.message_draft = text;
-                            self.message_cursor = TextCursor::at_end(&self.message_draft);
-                            self.submit_message(window, cx);
-                        }
-                    }
-                    Command::RefreshChats => {}
+            commands.extend(self.plugins.on_server_event(&event));
+        }
+
+        for command in commands {
+            self.apply_plugin_command(command, window, cx);
+        }
+    }
+
+    /// Applies one plugin command through the normal UI paths. Server packets,
+    /// startup commands and settings buttons all end up here, so every source
+    /// behaves the same.
+    pub(crate) fn apply_plugin_command(
+        &mut self,
+        command: Command,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !command_applies_to_chat(&command, self.selected_chat) {
+            return;
+        }
+
+        match command {
+            Command::Notify { text } => self.message_error = Some(text),
+            Command::OpenChat { chat } => {
+                // Only switch to a chat the selected server still knows.
+                let exists = {
+                    let net = cx.global::<NetGlobal>().net.clone();
+                    let config = cx.global::<ClientConfig>();
+                    self.active_server_index(config).is_some_and(|index| {
+                        net.chats(index).iter().any(|known| known.uuid == chat)
+                    })
+                };
+                if exists {
+                    self.select_chat(chat, window, cx);
                 }
             }
+            Command::SetComposerText { text, .. } => {
+                self.message_draft = text;
+                self.message_formatting.clear();
+                self.message_cursor = TextCursor::at_end(&self.message_draft);
+            }
+            Command::SendText { text, .. } => {
+                self.message_draft = text;
+                self.message_formatting.clear();
+                self.message_cursor = TextCursor::at_end(&self.message_draft);
+                self.submit_message(window, cx);
+            }
+            Command::RefreshChats => {}
         }
+    }
+}
+
+/// Whether a command may be applied to the chat the user is currently in.
+/// Composer and send commands that name another chat would either leak text
+/// into the open conversation or silently do nothing, so they are dropped.
+fn command_applies_to_chat(command: &Command, selected: Option<Uuid>) -> bool {
+    match command {
+        Command::SendText { chat, .. } | Command::SetComposerText { chat, .. } => {
+            selected == Some(*chat)
+        }
+        Command::OpenChat { .. } | Command::Notify { .. } | Command::RefreshChats => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relative_plugin_directory_resolves_next_to_the_config() {
+        let mut config = ClientConfig::default();
+        config.path = Some(PathBuf::from("conf/tamuco-client.json"));
+        config.plugins.directory = PathBuf::from("mods");
+
+        assert_eq!(
+            plugin_directory(&config),
+            PathBuf::from("conf").join("mods")
+        );
+    }
+
+    #[test]
+    fn absolute_plugin_directory_is_kept() {
+        let mut config = ClientConfig::default();
+        config.path = Some(PathBuf::from("conf/tamuco-client.json"));
+        let absolute = std::env::temp_dir().join("tamuco-plugins");
+        config.plugins.directory = absolute.clone();
+
+        assert_eq!(plugin_directory(&config), absolute);
+    }
+
+    #[test]
+    fn chat_commands_are_dropped_for_an_unrelated_chat() {
+        let chat = Uuid::new_v4();
+        let other = Uuid::new_v4();
+
+        assert!(command_applies_to_chat(
+            &Command::Notify { text: "hi".into() },
+            None
+        ));
+        assert!(command_applies_to_chat(&Command::RefreshChats, None));
+        assert!(command_applies_to_chat(
+            &Command::OpenChat { chat },
+            Some(other)
+        ));
+        assert!(!command_applies_to_chat(
+            &Command::SetComposerText {
+                chat,
+                text: "draft".into()
+            },
+            Some(other)
+        ));
+        assert!(command_applies_to_chat(
+            &Command::SetComposerText {
+                chat,
+                text: "draft".into()
+            },
+            Some(chat)
+        ));
+        assert!(!command_applies_to_chat(
+            &Command::SendText {
+                chat,
+                text: "send".into()
+            },
+            None
+        ));
     }
 }

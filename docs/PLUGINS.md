@@ -1,15 +1,16 @@
 # Plugin architecture
 
-Status: **API v1 implemented; loader deferred**. The wire reservation, server
-host, client host and UI event delivery exist in code. How plugin modules are
-obtained (config list, `cdylib`, WASM, separate process) is intentionally
-unspecified; `PluginHost::new(Vec<Box<dyn Plugin>>)` is the seam every loader
-will target.
+Status: **API v1 and the stable cdylib ABI implemented**. The wire reservation,
+server host, client host, UI event delivery and the dynamic loader exist in
+code. `PluginHost::new(Vec<Box<dyn Plugin>>)` remains the seam every loader
+targets; the shipped loader scans a directory of native modules.
 
-Decision (2026-12-07):
+Decision (2026-12-07, updated 2026-12-09):
 
-- How plugins are **loaded** is intentionally unspecified. No manifest format,
-  no dylib/wasm/process choice is committed.
+- How plugins are **loaded** is now defined for the first implementation: an
+  in-process `cdylib` with a C-ABI vtable and an explicit ABI version check.
+  The API boundary stays independent of the loader, so a WASM or
+  out-of-process host can replace the loader without changing plugin code.
 - What must exist is an **open API** for working with the client and the server.
   Everything below describes that contract and the structural rules that keep
   it implementable later.
@@ -128,8 +129,71 @@ load; the plugin name is the stable identity, the id is only the wire tag.
   a capability can still host the same plugin module.
 - If no plugin loads, the core starts and behaves exactly as today.
 
-Explicitly deferred: exact manifest schema, package signing, dependency
-resolution between plugins, remote install/update flow.
+### 3.3 Loader (implemented)
+
+- Shared discovery lives in `plugin_loader`; the client and server adapters live
+  in `client::plugins::loader` and `server::plugins::loader`.
+- The loader scans one directory (sorted by path for stable hook order) for the
+  platform extension: `.dll` on Windows, `.so` on Linux/Android, `.dylib` on
+  macOS. It resolves the entry symbol, validates the ABI prefix, creates one
+  handle and wraps it into the side's `Plugin` trait.
+- The `libloading::Library` is kept inside the wrapper and destroyed only after
+  the plugin handle. A plugin object can never outlive its library.
+- A missing directory, an empty directory, a library with no entry symbol, a
+  version mismatch, an unknown capability or a constructor failure is logged
+  and skipped. `load_host` falls back to `PluginHost::empty()`, so startup never
+  aborts because of a plugin.
+- Config: the client section is `plugins` in `tamuco-client.json`
+  (`{ "enabled": false, "directory": "plugins" }`); a relative path is resolved
+  next to the config file. `client::plugins::load_from_config` returns an empty
+  host when `enabled` is false. The server field is `plugins_dir` in
+  `remuco-server.config` (default `"plugins"`). Discovery is disabled by default
+  on the client.
+- Android uses the same loader; the SDK crate is pure Rust and `libloading`
+  wraps the platform `dlopen`. If a future NDK refuses the dependency, the
+  loader modules are gated to non-Android and `PluginHost` is unchanged.
+
+### 3.4 Stable ABI (v1)
+
+The ABI lives in the standalone workspace crate `crates/tamuco-plugin-sdk`. It
+does **not** depend on `tamuco`, so a plugin never links the host.
+
+- Entry symbol: `tamuco_plugin_v1`, a function with the signature
+  `unsafe extern "C" fn() -> *const PluginVTable`.
+- `PluginVTable` is `#[repr(C)]` with `abi_version: u16`, a reserved `u16`, a
+  `size: u32` and `create`, `destroy`, `call` function pointers over an opaque
+  `*mut c_void` handle.
+- `abi_version` is `1`. A host refuses a different version and a vtable smaller
+  than its own prefix; appended vtable fields and new operation numbers are the
+  only allowed changes. The manifest also carries `api` and is checked against
+  `PLUGIN_API_VERSION`.
+- No Rust trait objects, `String`, `Vec` or references cross the C boundary.
+  Requests and answers are postcard blobs. Strings and collections live inside
+  the blobs.
+- Buffer protocol: the host first calls with `output = null, output_cap = 0`;
+  the plugin returns the full answer length and writes nothing. The host rejects
+  lengths above `MAX_BLOB` (64 KiB), allocates that many bytes and calls again.
+  A negative return is an error code; an unknown operation returns
+  `UNKNOWN_OP`. Inputs and answers are hard-capped on both sides.
+- Panics: the SDK shim wraps every operation and the destructor in
+  `catch_unwind`, returning `PANIC` instead of unwinding into the host.
+- `Manifest { id, name, api, required, capabilities: Vec<String> }` is read
+  before any hook. Unknown capability strings are rejected by the host; the
+  plugin is skipped with a log line.
+- Plugin authors implement the safe `PluginImpl` trait and call
+  `export_plugin!(Type)`. The macro builds the vtable and exports the symbol.
+
+Capability enforcement stays at the host wrapper boundary. On the client, a
+`SendText` command is dropped unless the manifest holds `messages.write`, and a
+`SetComposerText` is dropped without `ui.composer`; settings are only requested
+with `ui.settings`. On the server, a draft rewrite requires `messages.write`, a
+rejection requires `messages.reject`, and the ABI exposes no state access, so
+capability-gated `Context` operations remain available only to in-process
+plugins.
+
+Explicitly deferred: exact manifest *file* format (the ABI manifest is read from
+the module), package signing, dependency resolution between plugins, remote
+install/update flow, hot reload and sandboxing.
 
 ## 4. Open API v1 (the contract)
 
@@ -261,12 +325,15 @@ Capability strings (granted at construction, enforced by the façade):
 3. **Server API + host** – done: `server::plugins` (`Plugin`, `PluginHost`,
    `Context`, capabilities, panic isolation), hooks wired into message accept,
    chat creation and packet dispatch; adverts + required-plugin enforcement.
-   The dynamic loader is still a stub (`PluginHost::empty()` in `main`).
+   The dynamic loader is implemented and the server binary uses
+   `server::plugins::load_host`.
 4. **Client API + delivery** – done: `client::plugins` (`Plugin`, `Command`,
    `ServerEvent`, `SettingsSection`), `NetState` push queue/adverts/hello,
    `MainView` host that drains events and applies commands.
-5. **Loader + UI slots** – next: `cdylib` loader, settings section rendering,
-   composer command buttons, message badges, one example of each kind.
+5. **Loader + stable ABI** – done: `tamuco-plugin-sdk`, `libloading` scan and
+   wrappers, example plugin, config keys. Settings section rendering, composer
+   command buttons, message badges and wiring the client loader into
+   `MainView::new` are next.
 6. **Sandbox option** – replaceable loader (WASM/out-of-process) if needed.
 
 ## 8. Implemented surface (v1)
@@ -276,17 +343,26 @@ Capability strings (granted at construction, enforced by the façade):
 | `protocol::plugin` | `PluginId`, `PluginAdvert`, `PluginManifest`, `Capability`, `PLUGIN_API_VERSION`, `MAX_PLUGIN_PAYLOAD`, `MAX_PLUGIN_ADVERTS`, `payload_fits` |
 | `server::plugins` | `Plugin`, `PluginHost`, `Context`, `NewMessage`, `HookOutcome`, `PluginReply`, `PluginDispatch` |
 | `client::plugins` | `Plugin`, `PluginHost`, `ServerEvent`, `Command`, `SettingsSection`, `SettingsRow` |
+| `client::plugins::loader` | `load_plugins`, `load_host`, `load_from_config` (scan, ABI validation, capability filtering, `SendText` guard) |
+| `server::plugins::loader` | `load_plugins`, `load_host` (same scan, capability-guarded draft rewrite/reject) |
+| `plugin_loader` | shared library scan, entry-symbol resolution, version/size check, `NativePlugin` lifetime |
+| `tamuco-plugin-sdk` | ABI types, `PluginVTable`, postcard invocation, buffer negotiation, `PluginImpl`, `export_plugin!` |
+| `tamuco-plugin-example` | `cdylib` example: manifest, settings section, server-event echo |
 | `client::net` | `PluginPush`, `PluginAdvertsState`, `take_plugin_pushes`, `plugin_adverts`, `plugin_required`, `set_installed_plugins` |
 | `client::frames::main` | `sync_plugins` drains pushes per frame and applies `Notify`/`OpenChat`/`SetComposerText`/`SendText`/`RefreshChats` |
 
-Still missing on purpose: module loading, manifest files, settings UI rendering,
-local client-only transforms, a sample plugin, hot reload.
+Still missing on purpose: settings UI rendering, composer command buttons,
+message badges, local client-only transforms, hot reload, a manifest file
+parser, signing and sandboxing. The client loader API is implemented but
+`MainView::new` still constructs `PluginHost::empty()`; wiring it is a one-line
+change owned by the client UI module.
 
 ## 9. Non-goals for this round
 
-- No loader, manifest parser, ABI or sandbox **implementation** yet (the design
-  in §3 is the target, not current code).
+- No sandbox, signing, manifest *file* parser, dependency resolution or hot
+  reload yet (the in-memory ABI manifest and the directory loader are the
+  current contract).
 - No settings/composer/badge rendering; no local client-only transforms; no
-  sample plugin; no hot reload.
+  UI used by the example plugin beyond the declarative settings section.
 - No change to persistence formats and no change to the behaviour of a server
   or client that loads zero plugins.

@@ -1,0 +1,12 @@
+[package]
+name = "tamuco-plugin-sdk"
+version = "0.1.0"
+edition = "2024"
+
+# The SDK deliberately does not depend on the `tamuco` crate. Plugins are built
+# against this stable ABI crate only, so a plugin cannot (and must not) link the
+# host application.
+
+[dependencies]
+postcard = { version = "1.2.0", features = ["alloc"] }
+serde = { version = "1.0.229", features = ["derive"] }

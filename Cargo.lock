@@ -1249,6 +1249,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "embedded-io"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef1a6892d9eef45c8fa6b9e0086428a2cca8491aca8f787c534a3d6d0bcb3ced"
+
+[[package]]
+name = "embedded-io"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
 name = "enumn"
 version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3544,6 +3556,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5431b3dcfdf6d1985c87d11f267a171c0dec0a8cd544c6727b747d36365f1fca"
 dependencies = [
  "cobs",
+ "embedded-io 0.4.0",
+ "embedded-io 0.6.1",
  "heapless 0.7.17",
  "serde",
 ]
@@ -4762,14 +4776,17 @@ version = "0.1.0"
 dependencies = [
  "android-activity",
  "android_logger",
+ "chacha20poly1305",
  "ctrlc",
  "gpui-mobile",
  "gpui-pre",
  "gpui-pre-windows",
+ "hkdf",
  "hmac",
  "image",
  "jiff",
  "jni",
+ "libloading",
  "log",
  "postcard",
  "rand 0.10.4",
@@ -4780,8 +4797,25 @@ dependencies = [
  "smol",
  "snow",
  "strum",
+ "tamuco-plugin-sdk",
  "ureq",
  "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "tamuco-plugin-example"
+version = "0.1.0"
+dependencies = [
+ "tamuco-plugin-sdk",
+]
+
+[[package]]
+name = "tamuco-plugin-sdk"
+version = "0.1.0"
+dependencies = [
+ "postcard",
+ "serde",
 ]
 
 [[package]]

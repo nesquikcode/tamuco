@@ -2,6 +2,7 @@
 use gpui::{Context, FollowMode, Window};
 
 use crate::client::config::ClientConfig;
+use crate::client::formatting;
 use crate::client::net::NetGlobal;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::protocol::chat::SizedContent;
@@ -70,6 +71,11 @@ impl MainView {
         if text.is_empty() && self.message_attachments.is_empty() {
             return;
         }
+        // Protocol ranges describe the trimmed text the reader renders.
+        let formatting = formatting::to_protocol(&formatting::trimmed(
+            &self.message_formatting,
+            &self.message_draft,
+        ));
 
         let server_index = {
             let config = cx.global::<ClientConfig>();
@@ -105,11 +111,12 @@ impl MainView {
             server_index,
             chat,
             SizedContent { text },
-            Vec::new(),
+            formatting,
             attachments,
         );
 
         self.message_draft.clear();
+        self.message_formatting.clear();
         self.message_cursor = TextCursor::default();
         self.message_attachments.clear();
         self.message_error = None;

@@ -6,11 +6,13 @@ pub mod audio;
 pub mod avatar;
 pub mod config;
 pub mod display;
+pub mod formatting;
 pub mod keyboard;
 pub mod layout;
-pub mod plugins;
+pub mod links;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod platform;
+pub mod plugins;
 pub mod state;
 
 #[cfg(any(feature = "desktop", feature = "mobile"))]

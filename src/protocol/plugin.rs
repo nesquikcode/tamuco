@@ -57,6 +57,21 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Every capability this build understands, in stable manifest order.
+    pub const ALL: [Capability; 11] = [
+        Capability::MessagesRead,
+        Capability::MessagesWrite,
+        Capability::MessagesReject,
+        Capability::UsersRead,
+        Capability::NetSend,
+        Capability::FilesRead,
+        Capability::FilesWrite,
+        Capability::UiSettings,
+        Capability::UiComposer,
+        Capability::UiMessageBadge,
+        Capability::ConfigRead,
+    ];
+
     /// Stable name used in manifests and logs.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -72,6 +87,14 @@ impl Capability {
             Capability::UiMessageBadge => "ui.message_badge",
             Capability::ConfigRead => "config.read",
         }
+    }
+
+    /// Maps a manifest string back to the capability. Unknown names are
+    /// refused by the loader instead of being ignored.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|capability| capability.as_str() == name)
     }
 }
 
@@ -155,10 +178,7 @@ mod tests {
             payload: b"hello".to_vec(),
         };
         match postcard::from_bytes::<Client>(&encode(&client)).unwrap() {
-            Client::Plugin {
-                plugin_id,
-                payload,
-            } => {
+            Client::Plugin { plugin_id, payload } => {
                 assert_eq!(plugin_id, 42);
                 assert_eq!(payload, b"hello");
             }
@@ -170,10 +190,7 @@ mod tests {
             payload: b"world".to_vec(),
         };
         match postcard::from_bytes::<Server>(&encode(&server)).unwrap() {
-            Server::Plugin {
-                plugin_id,
-                payload,
-            } => {
+            Server::Plugin { plugin_id, payload } => {
                 assert_eq!(plugin_id, 7);
                 assert_eq!(payload, b"world");
             }
@@ -197,9 +214,20 @@ mod tests {
     fn advert_roundtrip_and_payload_limit() {
         let advert = PluginAdvert::new(9, "demo", true);
         let bytes = encode(&advert);
-        assert_eq!(postcard::from_bytes::<PluginAdvert>(&bytes).unwrap(), advert);
+        assert_eq!(
+            postcard::from_bytes::<PluginAdvert>(&bytes).unwrap(),
+            advert
+        );
 
         assert!(payload_fits(&[0u8; MAX_PLUGIN_PAYLOAD]));
         assert!(!payload_fits(&vec![0u8; MAX_PLUGIN_PAYLOAD + 1]));
+    }
+
+    #[test]
+    fn capability_names_are_stable_and_reversible() {
+        for capability in Capability::ALL {
+            assert_eq!(Capability::from_name(capability.as_str()), Some(capability));
+        }
+        assert_eq!(Capability::from_name("does.not.exist"), None);
     }
 }

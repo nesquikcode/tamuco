@@ -279,6 +279,7 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
         14.0,
         240.0,
         FontId(7),
+        0,
     );
     let sample = WrappedText {
         widest: 123.0,
@@ -290,12 +291,13 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
     assert_eq!(cache.get(&key), Some(sample));
 
     // Rebuilding the same inputs hits the entry, and each input is part of the
-    // identity: a different size, wrap width or font must miss.
+    // identity: a different size, wrap width, font or run formatting must miss.
     let same = WrappedWidthKey::new(
         SharedString::from("hello".to_string()),
         14.0,
         240.0,
         FontId(7),
+        0,
     );
     assert_eq!(cache.get(&same), Some(sample));
     let other_size = WrappedWidthKey::new(
@@ -303,6 +305,7 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
         15.0,
         240.0,
         FontId(7),
+        0,
     );
     assert_eq!(cache.get(&other_size), None);
     let other_width = WrappedWidthKey::new(
@@ -310,6 +313,7 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
         14.0,
         200.0,
         FontId(7),
+        0,
     );
     assert_eq!(cache.get(&other_width), None);
     let other_font = WrappedWidthKey::new(
@@ -317,8 +321,17 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
         14.0,
         240.0,
         FontId(8),
+        0,
     );
     assert_eq!(cache.get(&other_font), None);
+    let other_formatting = WrappedWidthKey::new(
+        SharedString::from("hello".to_string()),
+        14.0,
+        240.0,
+        FontId(7),
+        42,
+    );
+    assert_eq!(cache.get(&other_formatting), None);
 
     // A long scroll can add more distinct rows than the cache holds; the
     // oldest entries are dropped instead of growing without a bound.
@@ -329,6 +342,7 @@ fn wrapped_width_cache_reuses_a_key_and_stays_bounded() {
                 14.0,
                 240.0,
                 FontId(7),
+                0,
             ),
             WrappedText {
                 widest: index as f32,

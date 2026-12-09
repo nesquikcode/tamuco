@@ -27,6 +27,8 @@ impl ClientConfig {
             .map(Path::to_path_buf)
             .unwrap_or_default();
 
+        self.plugins.normalize(&base);
+
         let themes_dir = self
             .appearance
             .themes_dir
@@ -70,6 +72,22 @@ impl ClientConfig {
         for server in &mut self.servers {
             server.normalize(&base, &mut self.warnings);
         }
+    }
+}
+
+impl PluginsConfig {
+    fn normalize(&mut self, base: &Path) {
+        let raw = self.directory.to_string_lossy().trim().to_string();
+        self.directory = if raw.is_empty() {
+            base.join(DEFAULT_PLUGINS_DIR)
+        } else {
+            let path = PathBuf::from(raw);
+            if path.is_absolute() {
+                path
+            } else {
+                base.join(path)
+            }
+        };
     }
 }
 

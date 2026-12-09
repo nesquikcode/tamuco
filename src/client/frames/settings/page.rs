@@ -6,6 +6,7 @@ use gpui::{Context, Div, IntoElement, Rgba, SharedString, Stateful, div, prelude
 use crate::client::config::ClientConfig;
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
+use crate::client::plugins::PluginHost;
 use crate::client::theme::Theme;
 
 use super::appearance::appearance_body;
@@ -36,6 +37,7 @@ pub fn overlay(
     edit: Option<&ThemeEditDraft>,
     error: Option<&str>,
     cache: CacheView<'_>,
+    plugins: &PluginHost,
     appear: f32,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
@@ -50,7 +52,7 @@ pub fn overlay(
     };
 
     let body = match page {
-        SettingsPage::Appearance => appearance_body(config, theme, edit, cx),
+        SettingsPage::Appearance => appearance_body(config, theme, edit, plugins, cx),
         SettingsPage::Memory => memory_body(config, theme, error, cache, cx),
     };
 

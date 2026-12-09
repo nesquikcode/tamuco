@@ -60,10 +60,35 @@ pub fn run() -> ! {
     panic!("tamuco desktop currently targets Windows only")
 }
 
+/// Registers the bundled UI fonts once per process.
+///
+/// `Mono` formatting asks for the `Lilex` family. A failed registration must
+/// not break rendering: the text system then resolves `Lilex` through its
+/// fallback stack, so those runs draw in the system face instead.
+fn install_fonts(cx: &App) {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+            std::borrow::Cow::Borrowed(
+                &include_bytes!("../../assets/fonts/lilex/Lilex-Regular.ttf")[..],
+            ),
+            std::borrow::Cow::Borrowed(
+                &include_bytes!("../../assets/fonts/lilex/Lilex-Bold.ttf")[..],
+            ),
+        ];
+        if let Err(err) = cx.text_system().add_fonts(fonts) {
+            // `log` is an optional dependency, so report without it: losing the
+            // bundled face is not fatal, the fallback stack takes over.
+            eprintln!("tamuco: failed to register the Lilex fonts: {err:#}");
+        }
+    });
+}
+
 /// Applies the shared configuration/theme/network bootstrap to an already
 /// running GPUI app context. Used by both desktop and Android entry points
 /// once a window context exists.
 pub fn bootstrap(cx: &mut App) {
+    install_fonts(cx);
     let config = load_config();
     let (theme, theme_warnings) =
         Theme::load_or_create(&config.appearance.themes_dir, &config.appearance.theme);

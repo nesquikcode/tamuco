@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::client::animation::Tween;
 use crate::client::audio::AudioPlayer;
+use crate::client::formatting;
 use crate::client::frames::account_dialog::AccountDialogDraft;
 use crate::client::frames::chat::{PendingAttachment, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
@@ -18,7 +19,7 @@ use crate::client::frames::media_viewer;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
 use crate::client::net::{CacheKind, RegistrationRequest};
-use crate::client::plugins::PluginHost;
+use crate::client::plugins::{Command, PluginHost};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::ContentTypes;
 
@@ -37,6 +38,7 @@ mod state;
 mod window;
 
 pub(crate) use editing::{field_activate, field_context, field_drag, view_listener};
+pub(crate) use navigation::{DrawerDrag, drawer_width, register_drawer_gesture};
 
 /// Duration and curve for the mobile chat slide and modal overlays.
 const SLIDE_DURATION: Duration = Duration::from_millis(260);
@@ -102,6 +104,7 @@ enum EditCommand {
     Copy,
     Paste,
     SelectAll,
+    Format(formatting::Toggle),
 }
 
 /// Root view shared by desktop and mobile.
@@ -133,6 +136,8 @@ pub struct MainView {
     /// Right-side settings drawer.
     menu_open: bool,
     menu_anim: Tween,
+    /// Finger pan currently driving the mobile settings drawer open or closed.
+    drawer_drag: DrawerDrag,
     /// Dev-only renderer metrics overlay, toggled from the drawer's Debug
     /// section. Never rendered in builds without `debug-overlay`.
     #[cfg(feature = "debug-overlay")]
@@ -167,6 +172,8 @@ pub struct MainView {
     recovery_request: Option<RegistrationRequest>,
     /// Text typed into the active-chat input.
     message_draft: String,
+    /// Author formatting spans over `message_draft`, in byte offsets.
+    message_formatting: Vec<formatting::Span>,
     /// True while the message input owns keyboard focus.
     message_focused: bool,
     /// Caret and selection of the message input.
@@ -214,4 +221,8 @@ pub struct MainView {
     /// Client plugins loaded for this build. Server plugin packets are drained
     /// into it at the start of every frame.
     plugins: PluginHost,
+    /// Commands returned by `PluginHost::startup`. The view is constructed
+    /// without a window or selected chat, so the first `sync_plugins` tick
+    /// applies them through the normal UI path.
+    pending_plugin_commands: Vec<Command>,
 }

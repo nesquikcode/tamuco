@@ -1,6 +1,9 @@
 //! Navigation: server and chat selection, returning to the chat list,
-//! history loading/retry and attachment downloads.
-use gpui::{Context, Window};
+//! history loading/retry, attachment downloads and the settings-drawer swipe.
+use gpui::{
+    Context, DispatchPhase, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WeakEntity, Window,
+};
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::client::config::ClientConfig;
@@ -9,6 +12,106 @@ use crate::client::platform;
 use crate::client::widgets::text_edit::TextCursor;
 
 use super::*;
+
+/// Finger travel before a horizontal pan on the chat list starts moving the
+/// settings drawer instead of reading as a scroll.
+const DRAWER_SWIPE_SLOP: f32 = 12.0;
+/// A pan only moves the drawer when its horizontal travel beats the vertical
+/// travel by this factor, so diagonal list scrolls keep scrolling.
+const DRAWER_SWIPE_AXIS_RATIO: f32 = 1.5;
+
+/// A touch pan over the mobile chat list that is driving the settings drawer.
+///
+/// Touch pans are followed through the axis-locked [`ScrollEvent`] stream they
+/// produce, not through [`gpui::TouchDragEvent`]: this GPUI version offers the
+/// touch drag only at the contact's first sample, and claiming it there turns
+/// every tap and vertical list scroll on the chat list into a drag.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DrawerDrag {
+    /// Whether a pan is being tracked, claimed or still inside the slop.
+    active: bool,
+    /// Finger travel since the pan started, in window pixels.
+    travel_x: f32,
+    travel_y: f32,
+    /// Drawer progress when the pan started, in `0..=1`.
+    from: f32,
+    /// Finger travel at the moment the drawer started following. `None` while
+    /// the pan is inside the slop or was rejected by the axis test.
+    claimed_at: Option<f32>,
+}
+
+impl DrawerDrag {
+    /// True while the finger is actually moving the drawer. The render loop
+    /// uses this to keep painting while the drag runs.
+    pub(crate) fn is_dragging(&self) -> bool {
+        self.claimed_at.is_some()
+    }
+}
+
+/// Width of the settings drawer panel at `window_width`. The drawer shell and
+/// the swipe gesture share this function so finger travel maps onto exactly the
+/// distance the panel moves.
+pub(crate) fn drawer_width(window_width: f32) -> f32 {
+    (window_width * 0.84)
+        .clamp(260.0, 360.0)
+        .min((window_width - 24.0).max(0.0))
+        .max(200.0)
+}
+
+/// Whether a pan that has travelled `(dx, dy)` should move the drawer, and in
+/// which direction (`true` opens to the right).
+fn drawer_swipe_claim(dx: f32, dy: f32) -> Option<bool> {
+    if !dx.is_finite() || dx.abs() < DRAWER_SWIPE_SLOP {
+        return None;
+    }
+    if dx.abs() <= dy.abs() * DRAWER_SWIPE_AXIS_RATIO {
+        return None;
+    }
+    Some(dx > 0.0)
+}
+
+/// Where a released drawer pan settles: past halfway the drawer keeps the
+/// direction the finger was going.
+fn drawer_swipe_settles_open(progress: f32) -> bool {
+    progress >= 0.5
+}
+
+/// Registers the window listener that turns a touch pan over `panel` into a
+/// drawer drag. Registered from a canvas child of the chat list, so it only
+/// exists while the mobile list is mounted. `panel` is `(left, top, width,
+/// height)` in window pixels; it reaches the window top because the open
+/// drawer also covers the top bar.
+pub(crate) fn register_drawer_gesture(
+    window: &mut Window,
+    view: &WeakEntity<MainView>,
+    panel: (f32, f32, f32, f32),
+    panel_width: f32,
+) {
+    let view = view.clone();
+    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+        // Capture runs before the list's own bubble handler, so a claimed pan
+        // can stop the rows from scrolling.
+        if phase != DispatchPhase::Capture || event.source != ScrollSource::Touch {
+            return;
+        }
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+            // Touch pans are always pixel deltas; lines come from wheels.
+            ScrollDelta::Lines(_) => return,
+        };
+        // Every phase is dispatched at the contact's start, which is also where
+        // it hit-tested: keep the gesture inside the panel.
+        let (left, top, width, height) = panel;
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        if x < left || x > left + width || y < top || y > top + height {
+            return;
+        }
+        let _ = view.update(cx, |view, cx| {
+            view.handle_drawer_pan(event.touch_phase, dx, dy, panel_width, window, cx);
+        });
+    });
+}
 
 impl MainView {
     /// Marks a server as selected and returns to the chat list.
@@ -47,10 +150,117 @@ impl MainView {
             .or_else(|| (!config.servers.is_empty()).then_some(0))
     }
 
+    /// Feeds one step of a touch pan over the chat list into the settings
+    /// drawer: a rightward pan pulls the closed drawer in from the left, a
+    /// leftward pan pushes the open drawer back out.
+    pub(super) fn handle_drawer_pan(
+        &mut self,
+        phase: TouchPhase,
+        dx: f32,
+        dy: f32,
+        panel_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match phase {
+            TouchPhase::Started => {
+                // A dialog or the chat pane above the list owns this touch.
+                if self.has_open_overlay() || self.selected_chat.is_some() {
+                    self.drawer_drag = DrawerDrag::default();
+                    return;
+                }
+                self.drawer_drag = DrawerDrag {
+                    active: true,
+                    travel_x: dx,
+                    travel_y: dy,
+                    from: self.menu_anim.value(Instant::now()).clamp(0.0, 1.0),
+                    claimed_at: None,
+                };
+                self.advance_drawer_drag(panel_width, window, cx);
+            }
+            TouchPhase::Moved => {
+                if !self.drawer_drag.active {
+                    return;
+                }
+                self.drawer_drag.travel_x += dx;
+                self.drawer_drag.travel_y += dy;
+                self.advance_drawer_drag(panel_width, window, cx);
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => {
+                // A fast flick can cross the slop only on its release sample.
+                if phase == TouchPhase::Ended && self.drawer_drag.active {
+                    self.drawer_drag.travel_x += dx;
+                    self.drawer_drag.travel_y += dy;
+                    self.advance_drawer_drag(panel_width, window, cx);
+                }
+                let claimed = self.drawer_drag.is_dragging();
+                self.drawer_drag = DrawerDrag::default();
+                if claimed {
+                    // Settle through the shared slide tween, so the tail of
+                    // the motion matches the tap path exactly.
+                    let open = drawer_swipe_settles_open(self.menu_anim.value(Instant::now()));
+                    self.set_menu_open(open);
+                    if open {
+                        crate::client::update::recheck_if_installing();
+                    }
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    /// Claims the pan once it clears the slop and moves the drawer with the
+    /// finger. An unclaimed pan keeps scrolling the list as before.
+    fn advance_drawer_drag(
+        &mut self,
+        panel_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if panel_width <= 0.0 {
+            self.drawer_drag = DrawerDrag::default();
+            return;
+        }
+        if self.drawer_drag.claimed_at.is_none() {
+            let Some(opening) =
+                drawer_swipe_claim(self.drawer_drag.travel_x, self.drawer_drag.travel_y)
+            else {
+                return;
+            };
+            // Only a pan that can move the drawer claims the touch: leftward
+            // on the closed drawer is a list scroll, not a close. Keep
+            // following the pan instead of dropping it, so a finger that
+            // reverses inside the same gesture can still move the drawer.
+            let movable = if opening {
+                self.drawer_drag.from < 1.0
+            } else {
+                self.drawer_drag.from > 0.0
+            };
+            if !movable {
+                return;
+            }
+            self.drawer_drag.claimed_at = Some(self.drawer_drag.travel_x);
+            // Claim the touch so the rows do not scroll under the drawer; the
+            // listener runs in the capture phase, so this also skips the
+            // list's bubble scroll handler for the rest of the gesture.
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+        let claimed_at = self
+            .drawer_drag
+            .claimed_at
+            .unwrap_or(self.drawer_drag.travel_x);
+        let progress =
+            self.drawer_drag.from + (self.drawer_drag.travel_x - claimed_at) / panel_width;
+        self.menu_anim.set(progress.clamp(0.0, 1.0));
+        cx.notify();
+    }
+
     pub fn select_chat(&mut self, chat: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let from_list = self.selected_chat.is_none();
         if self.selected_chat != Some(chat) {
             self.message_draft.clear();
+            self.message_formatting.clear();
             self.message_cursor = TextCursor::default();
             self.message_attachments.clear();
             self.message_error = None;
@@ -76,6 +286,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         self.message_draft.clear();
+        self.message_formatting.clear();
         self.message_cursor = TextCursor::default();
         self.message_attachments.clear();
         self.message_error = None;
@@ -148,5 +359,46 @@ impl MainView {
             self.message_error = Some(format!("скачивание: {error}"));
         }
         cx.notify();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn taps_and_vertical_pans_never_claim_the_drawer() {
+        assert_eq!(drawer_swipe_claim(0.0, 0.0), None);
+        assert_eq!(drawer_swipe_claim(8.0, 0.0), None);
+        assert_eq!(drawer_swipe_claim(-9.0, 2.0), None);
+        // Past the slop but too diagonal: this is still a list scroll.
+        assert_eq!(drawer_swipe_claim(13.0, 9.0), None);
+        assert_eq!(drawer_swipe_claim(-14.0, 10.0), None);
+    }
+
+    #[test]
+    fn horizontal_pans_past_the_slop_report_their_direction() {
+        assert_eq!(drawer_swipe_claim(15.0, 9.0), Some(true));
+        assert_eq!(drawer_swipe_claim(40.0, 2.0), Some(true));
+        assert_eq!(drawer_swipe_claim(-40.0, 2.0), Some(false));
+        // A released flick that only shows its travel on the last sample.
+        assert_eq!(drawer_swipe_claim(-60.0, 0.0), Some(false));
+    }
+
+    #[test]
+    fn a_released_pan_settles_to_the_nearer_edge() {
+        assert!(!drawer_swipe_settles_open(0.0));
+        assert!(!drawer_swipe_settles_open(0.49));
+        assert!(drawer_swipe_settles_open(0.5));
+        assert!(drawer_swipe_settles_open(1.0));
+    }
+
+    #[test]
+    fn the_drawer_width_matches_the_panel_geometry() {
+        // Phone width: 84% of the window, clamped to the 260 px floor.
+        assert!((drawer_width(393.0) - 330.12).abs() < 0.01);
+        // A narrow window never lets the panel reach the right edge.
+        assert_eq!(drawer_width(300.0), 260.0);
+        assert_eq!(drawer_width(200.0), 200.0);
     }
 }

@@ -5,6 +5,14 @@ edition = "2024"
 
 default-run = "client-desktop"
 
+# The root package stays the default member so `cargo check`, `cargo test` and
+# the CI feature matrix keep operating on the application. Plugin crates live
+# under `crates/` and are checked explicitly or through their host loader.
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["."]
+
 # `cdylib` produces libtamuco.so on Android; it carries the `android_main`
 # entry point that `android-activity` calls. On other platforms it is unused.
 [lib]
@@ -46,16 +54,28 @@ log = { version = "0.4", optional = true }
 hmac = { version = "0.13.0", optional = true }
 rand = { version = "0.10.4", optional = true }
 smol = { version = "2.0.2", optional = true }
+# Server-only at-rest encryption (see `src/server/crypto.rs`): XChaCha20-Poly1305
+# for the state envelope and HKDF-SHA256 for the metadata subkey. `alloc` is
+# enough on both crates; key and nonce generation reuse `rand` above.
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"], optional = true }
+hkdf = { version = "0.13.0", optional = true }
+zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], optional = true }
 strum = { version = "0.28.0", features = ["derive"] }
 serde = { version = "1.0.229", features = ["derive", "rc"] }
 snow = { version = "0.10.2", features = []}
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 serde_bytes = "0.11.19"
-postcard = "1.2.0"
+postcard = { version = "1.2.0", features = ["alloc"] }
 serde_json = "1.0.154"
 jiff = "1.1.0"
 ctrlc = { version = "3.4.7", optional = true }
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"], optional = true }
+
+# Dynamic plugin loading. The SDK is a separate workspace crate with no
+# dependency on `tamuco`, so a plugin never links the host; `libloading` is the
+# platform dlopen wrapper used by the desktop/server loader.
+libloading = { version = "0.8.9", optional = true }
+tamuco-plugin-sdk = { path = "crates/tamuco-plugin-sdk", optional = true }
 
 # Android: GPUI platform implementation + activity glue. Only compiled when
 # targeting Android; the git dependency tracks the mobile backend that is not
@@ -72,12 +92,13 @@ jni = { version = "0.22", optional = true }
 [features]
 desktop = ["dep:gpui", "dep:gpui-windows", "dep:image", "gpui/font-kit", "gpui/wayland", "gpui/x11", "gpui/windows-manifest"]
 mobile = ["dep:gpui", "dep:image", "dep:gpui-mobile", "dep:android-activity", "dep:android_logger", "dep:log", "dep:jni", "gpui-mobile/path_provider"]
-client = ["dep:sha2", "dep:ureq"]
+client = ["dep:sha2", "dep:ureq", "plugin-loader"]
 # Dev-only renderer metrics overlay in the left drawer. Never part of `default`:
 # CI adds it to branch (dev) builds only, so tagged releases have no overlay and
 # no capture logger.
 debug-overlay = ["dep:log"]
-server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc"]
+server = ["dep:smol", "dep:rand", "dep:hmac", "dep:sha2", "dep:ctrlc", "dep:chacha20poly1305", "dep:hkdf", "dep:zeroize", "plugin-loader"]
+plugin-loader = ["dep:libloading", "dep:tamuco-plugin-sdk"]
 ureq = ["dep:ureq"]
 
 # Vendored copy of gpui-pre-wgpu 0.3.12 with a configurable path rasterization

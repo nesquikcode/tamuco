@@ -13,11 +13,13 @@
 
 mod context;
 mod host;
+#[cfg(feature = "plugin-loader")]
+mod loader;
 #[cfg(test)]
 mod tests;
 
 pub use crate::protocol::plugin::{Capability, PluginManifest};
 pub use context::Context;
-pub use host::{
-    HookOutcome, NewMessage, Plugin, PluginDispatch, PluginHost, PluginReply,
-};
+pub use host::{HookOutcome, NewMessage, Plugin, PluginDispatch, PluginHost, PluginReply};
+#[cfg(feature = "plugin-loader")]
+pub use loader::{load_host, load_plugins};

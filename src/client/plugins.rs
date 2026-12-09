@@ -14,6 +14,11 @@ use uuid::Uuid;
 
 use crate::protocol::plugin::{MAX_PLUGIN_ADVERTS, PLUGIN_API_VERSION, PluginId, PluginManifest};
 
+#[cfg(feature = "plugin-loader")]
+mod loader;
+#[cfg(feature = "plugin-loader")]
+pub use loader::{load_from_config, load_host, load_plugins};
+
 /// One `Server::Plugin` payload as delivered by the network worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerEvent {
@@ -28,23 +33,13 @@ pub struct ServerEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// Send text to a chat through the normal composer path.
-    SendText {
-        chat: Uuid,
-        text: String,
-    },
+    SendText { chat: Uuid, text: String },
     /// Replace the draft of a chat with `text`.
-    SetComposerText {
-        chat: Uuid,
-        text: String,
-    },
+    SetComposerText { chat: Uuid, text: String },
     /// Show a one-line notice to the user.
-    Notify {
-        text: String,
-    },
+    Notify { text: String },
     /// Switch to a chat in the active server.
-    OpenChat {
-        chat: Uuid,
-    },
+    OpenChat { chat: Uuid },
     /// Re-read the chat list from the local network state.
     RefreshChats,
 }
@@ -150,11 +145,15 @@ impl PluginHost {
             .collect()
     }
 
+    /// Manifests of the loaded plugins, in load order. The settings page lists
+    /// them by name/id/API version without exposing the trait objects.
+    pub fn manifests(&self) -> impl Iterator<Item = &PluginManifest> {
+        self.plugins.iter().map(|plugin| plugin.manifest())
+    }
+
     /// Whether the client loaded the plugin with this id.
     pub fn has(&self, id: PluginId) -> bool {
-        self.plugins
-            .iter()
-            .any(|plugin| plugin.manifest().id == id)
+        self.plugins.iter().any(|plugin| plugin.manifest().id == id)
     }
 
     pub fn startup(&mut self) -> Vec<Command> {
@@ -272,18 +271,19 @@ mod tests {
     #[test]
     fn routes_events_by_plugin_id() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let mut host = PluginHost::new(vec![Box::new(Fake::new(
-            1,
-            Arc::clone(&seen),
-        ))])
-        .unwrap();
+        let mut host = PluginHost::new(vec![Box::new(Fake::new(1, Arc::clone(&seen)))]).unwrap();
 
         assert_eq!(host.ids(), vec![1]);
         assert!(host.has(1));
         assert!(!host.has(2));
 
         let commands = host.on_server_event(&event(1));
-        assert_eq!(commands, vec![Command::Notify { text: "got 3".into() }]);
+        assert_eq!(
+            commands,
+            vec![Command::Notify {
+                text: "got 3".into()
+            }]
+        );
         assert_eq!(*seen.lock().unwrap(), vec![1]);
 
         assert!(host.on_server_event(&event(2)).is_empty());
