@@ -27,6 +27,7 @@ use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
+use crate::client::widgets::icons::back_icon;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::protocol::chat::{ClientChat, ClientMessage};
 
@@ -199,12 +200,10 @@ fn header(
                 .size(px(32.0))
                 .flex_shrink_0()
                 .rounded_full()
-                .text_size(px(theme.metrics.title_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
                 .cursor_pointer()
                 .hover(|style| style.bg(theme.colors.hover.rgba()))
                 .on_click(cx.listener(MainView::back_to_chat_list))
-                .child("←"),
+                .child(back_icon(theme.colors.text_secondary.rgba(), 20.0)),
         );
     }
 

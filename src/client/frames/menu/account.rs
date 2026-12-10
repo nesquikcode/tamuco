@@ -3,15 +3,14 @@
 //! Shows the avatar (or its initial fallback), the nickname and the handle,
 //! plus the small back button that closes the drawer.
 
-use gpui::{
-    Context, Div, FontWeight, IntoElement, PathBuilder, Rgba, canvas, div, point, prelude::*, px,
-};
+use gpui::{Context, Div, FontWeight, div, prelude::*, px};
 
 use crate::client::avatar;
 use crate::client::config::ClientConfig;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
 use crate::client::theme::Theme;
+use crate::client::widgets::icons::back_icon;
 
 pub(super) fn card(
     config: &ClientConfig,
@@ -92,29 +91,4 @@ pub(super) fn card(
                 .on_click(cx.listener(MainView::close_menu))
                 .child(back_icon(theme.colors.text_secondary.rgba(), 18.0)),
         )
-}
-
-fn back_icon(color: Rgba, size: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let left = f32::from(bounds.left());
-            let top = f32::from(bounds.top());
-            let thickness = px((size * 0.12).max(1.5));
-
-            let mut arrow = PathBuilder::stroke(thickness);
-            arrow.move_to(point(px(left + width * 0.64), px(top + height * 0.50)));
-            arrow.line_to(point(px(left + width * 0.34), px(top + height * 0.50)));
-            arrow.move_to(point(px(left + width * 0.34), px(top + height * 0.50)));
-            arrow.line_to(point(px(left + width * 0.50), px(top + height * 0.32)));
-            arrow.move_to(point(px(left + width * 0.34), px(top + height * 0.50)));
-            arrow.line_to(point(px(left + width * 0.50), px(top + height * 0.68)));
-            if let Ok(path) = arrow.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(size))
 }

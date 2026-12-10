@@ -14,11 +14,18 @@ use crate::client::widgets::text_edit::TextCursor;
 use super::*;
 
 /// Finger travel before a horizontal pan on the chat list starts moving the
-/// settings drawer instead of reading as a scroll.
-const DRAWER_SWIPE_SLOP: f32 = 12.0;
-/// A pan only moves the drawer when its horizontal travel beats the vertical
-/// travel by this factor, so diagonal list scrolls keep scrolling.
-const DRAWER_SWIPE_AXIS_RATIO: f32 = 1.5;
+/// settings drawer instead of reading as a scroll. Kept short so the drawer
+/// follows the finger almost from the start of the gesture.
+const DRAWER_SWIPE_SLOP: f32 = 8.0;
+/// A pan moves the drawer once its horizontal travel is at least this long
+/// relative to the vertical travel. `1.0` accepts diagonal-ish swipes while a
+/// clearly vertical list scroll (vertical travel longer than horizontal) keeps
+/// scrolling.
+const DRAWER_SWIPE_AXIS_RATIO: f32 = 1.0;
+/// Released drawer progress at or above which the drawer settles open. Below
+/// half lets a short follow-through open the drawer instead of snapping it
+/// back, which keeps the gesture feeling controllable.
+const DRAWER_SWIPE_SETTLE: f32 = 0.4;
 
 /// A touch pan over the mobile chat list that is driving the settings drawer.
 ///
@@ -70,10 +77,10 @@ fn drawer_swipe_claim(dx: f32, dy: f32) -> Option<bool> {
     Some(dx > 0.0)
 }
 
-/// Where a released drawer pan settles: past halfway the drawer keeps the
-/// direction the finger was going.
+/// Where a released drawer pan settles: past the tuned threshold the drawer
+/// keeps the direction the finger was going, otherwise it returns to its edge.
 fn drawer_swipe_settles_open(progress: f32) -> bool {
-    progress >= 0.5
+    progress >= DRAWER_SWIPE_SETTLE
 }
 
 /// Registers the window listener that turns a touch pan over `panel` into a
@@ -369,16 +376,25 @@ mod tests {
     #[test]
     fn taps_and_vertical_pans_never_claim_the_drawer() {
         assert_eq!(drawer_swipe_claim(0.0, 0.0), None);
-        assert_eq!(drawer_swipe_claim(8.0, 0.0), None);
-        assert_eq!(drawer_swipe_claim(-9.0, 2.0), None);
-        // Past the slop but too diagonal: this is still a list scroll.
-        assert_eq!(drawer_swipe_claim(13.0, 9.0), None);
-        assert_eq!(drawer_swipe_claim(-14.0, 10.0), None);
+        // Just inside the (shortened) slop.
+        assert_eq!(drawer_swipe_claim(7.9, 0.0), None);
+        assert_eq!(drawer_swipe_claim(-7.0, 2.0), None);
+        // A clearly vertical list scroll: vertical travel beats horizontal.
+        assert_eq!(drawer_swipe_claim(4.0, 20.0), None);
+        assert_eq!(drawer_swipe_claim(-14.0, 16.0), None);
+        // Exactly 45 degrees is still treated as a scroll.
+        assert_eq!(drawer_swipe_claim(10.0, 10.0), None);
     }
 
     #[test]
     fn horizontal_pans_past_the_slop_report_their_direction() {
-        assert_eq!(drawer_swipe_claim(15.0, 9.0), Some(true));
+        // The shortened slop makes the drawer follow well before the old
+        // 12 px threshold.
+        assert_eq!(drawer_swipe_claim(8.0, 0.0), Some(true));
+        assert_eq!(drawer_swipe_claim(10.0, 2.0), Some(true));
+        // A diagonal-ish pan now counts as a drawer swipe.
+        assert_eq!(drawer_swipe_claim(10.0, 6.0), Some(true));
+        assert_eq!(drawer_swipe_claim(-10.0, 6.0), Some(false));
         assert_eq!(drawer_swipe_claim(40.0, 2.0), Some(true));
         assert_eq!(drawer_swipe_claim(-40.0, 2.0), Some(false));
         // A released flick that only shows its travel on the last sample.
@@ -388,8 +404,10 @@ mod tests {
     #[test]
     fn a_released_pan_settles_to_the_nearer_edge() {
         assert!(!drawer_swipe_settles_open(0.0));
-        assert!(!drawer_swipe_settles_open(0.49));
-        assert!(drawer_swipe_settles_open(0.5));
+        assert!(!drawer_swipe_settles_open(0.39));
+        // A short follow-through past the new threshold keeps the drawer open
+        // instead of snapping it back.
+        assert!(drawer_swipe_settles_open(0.4));
         assert!(drawer_swipe_settles_open(1.0));
     }
 
