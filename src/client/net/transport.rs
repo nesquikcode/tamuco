@@ -189,6 +189,32 @@ fn recovery_loop(
     }
 }
 
+/// Builds the packet for one queued chat edit.
+fn chat_update_packet(chat: Uuid, request: ChatUpdateRequest) -> Client {
+    match request {
+        ChatUpdateRequest::Profile {
+            name,
+            description,
+            avatar_sha256,
+        } => Client::UpdateChat {
+            chat,
+            name,
+            description,
+            avatar_sha256,
+        },
+        ChatUpdateRequest::AddMember(member) => Client::AddChatMember { chat, member },
+        ChatUpdateRequest::RemoveMember(member) => Client::RemoveChatMember { chat, member },
+        ChatUpdateRequest::SetPermissions {
+            member,
+            permissions,
+        } => Client::SetChatMemberPermissions {
+            chat,
+            member,
+            permissions: permissions.into_boxed_slice(),
+        },
+    }
+}
+
 /// Handles a server push that arrives while the session loop waits for a
 /// response. Returns the packet unchanged when it is not a known push.
 fn dispatch_push(net: &NetState, index: usize, packet: Server) -> Option<Server> {
@@ -205,6 +231,20 @@ fn dispatch_push(net: &NetState, index: usize, packet: Server) -> Option<Server>
         }
         Server::NewChat(chat) => {
             net.store_chat(index, chat);
+            None
+        }
+        // Live edits from the chat: replace the stored snapshot without
+        // touching the queues of other chats.
+        Server::ChatUpdated(chat) => {
+            net.store_chat(index, chat);
+            None
+        }
+        Server::ChatUpdateFailed { chat, reason } => {
+            net.fail_chat_update(index, chat, reason);
+            None
+        }
+        Server::ChatRemoved { chat } => {
+            net.remove_chat(index, chat);
             None
         }
         Server::ChatCreationFailed(reason) => {
@@ -705,6 +745,53 @@ fn session_loop(
                     Err(err) => {
                         eprintln!(
                             "tamuco: server '{}' ({}) create chat failed: {err}",
+                            config.name,
+                            config.address()
+                        );
+                        net.set_runtime(index, generation, ServerStatus::Error, Some(err));
+                        return;
+                    }
+                }
+                continue;
+            }
+        }
+
+        if !net.upload_pending(index) {
+            if let Some((chat, request)) = net.chat_update_to_send(index, Instant::now()) {
+                let packet = chat_update_packet(chat, request);
+
+                match request_until(&mut api, net, index, packet, |packet| match packet {
+                    Server::ChatUpdated(updated) => updated.uuid == chat,
+                    Server::ChatUpdateFailed { chat: failed, .. }
+                    | Server::ChatRemoved { chat: failed } => *failed == chat,
+                    _ => false,
+                }) {
+                    Ok(Server::ChatUpdated(updated)) => {
+                        if !net.is_current(index, generation) {
+                            return;
+                        }
+                        net.store_chat(index, updated);
+                        net.finish_chat_update(index, chat);
+                    }
+                    Ok(Server::ChatUpdateFailed {
+                        chat: failed,
+                        reason,
+                    }) => {
+                        if !net.is_current(index, generation) {
+                            return;
+                        }
+                        net.fail_chat_update(index, failed, reason);
+                    }
+                    Ok(Server::ChatRemoved { chat: removed }) => {
+                        if !net.is_current(index, generation) {
+                            return;
+                        }
+                        net.remove_chat(index, removed);
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "tamuco: server '{}' ({}) update chat failed: {err}",
                             config.name,
                             config.address()
                         );

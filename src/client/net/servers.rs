@@ -161,6 +161,18 @@ impl NetState {
                 .lock()
                 .unwrap()
                 .remove(&config_index);
+            self.chat_updates
+                .lock()
+                .unwrap()
+                .retain(|(server_index, _), _| *server_index != config_index);
+            self.chat_update_attempts
+                .lock()
+                .unwrap()
+                .retain(|(server_index, _), _| *server_index != config_index);
+            self.chat_update_errors
+                .lock()
+                .unwrap()
+                .retain(|(server_index, _), _| *server_index != config_index);
             self.rejected
                 .lock()
                 .unwrap()

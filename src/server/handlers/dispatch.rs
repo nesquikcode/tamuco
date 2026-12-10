@@ -260,6 +260,60 @@ pub fn handle_packet(
             PacketOutcome::Continue
         }
 
+        Client::UpdateChat {
+            chat,
+            name,
+            description,
+            avatar_sha256,
+        } => {
+            match state.update_chat(uuid, chat, name, description, avatar_sha256) {
+                Ok(updated) => broadcast_chat_updated(router, &updated),
+                Err(reason) => {
+                    let _ = router.send_to(uuid, Server::ChatUpdateFailed { chat, reason });
+                }
+            }
+            PacketOutcome::Continue
+        }
+
+        Client::AddChatMember { chat, member } => {
+            match state.add_chat_member(uuid, chat, &member) {
+                Ok(updated) => broadcast_chat_updated(router, &updated),
+                Err(reason) => {
+                    let _ = router.send_to(uuid, Server::ChatUpdateFailed { chat, reason });
+                }
+            }
+            PacketOutcome::Continue
+        }
+
+        Client::RemoveChatMember { chat, member } => {
+            match state.remove_chat_member(uuid, chat, member) {
+                Ok((updated, removed)) => {
+                    // The removed user loses the chat entirely, everyone else
+                    // receives the new member list.
+                    let _ = router.send_to(removed, Server::ChatRemoved { chat });
+                    broadcast_chat_updated(router, &updated);
+                }
+                Err(reason) => {
+                    let _ = router.send_to(uuid, Server::ChatUpdateFailed { chat, reason });
+                }
+            }
+            PacketOutcome::Continue
+        }
+
+        Client::SetChatMemberPermissions {
+            chat,
+            member,
+            permissions,
+        } => {
+            match state.set_chat_member_permissions(uuid, chat, member, &permissions) {
+                Ok(updated) => broadcast_chat_updated(router, &updated),
+                Err(reason) => {
+                    let _ = router.send_to(uuid, Server::ChatUpdateFailed { chat, reason });
+                }
+            }
+            PacketOutcome::Continue
+        }
+
         // Returns every chat the user belongs to, with the viewer-relative
         // member representation (own real UUID, others' virtual UUIDs).
         Client::GetChats { .. } => {
@@ -377,5 +431,14 @@ pub fn handle_packet(
         // File packets are handled before the state lock in `full_session`,
         // because disk IO must not stall other connections.
         Client::UploadFile { .. } | Client::RequestFile { .. } => PacketOutcome::Continue,
+    }
+}
+
+/// Sends every member the chat as it looks for them, after an edit.
+fn broadcast_chat_updated(router: &RouterHandle, chat: &crate::protocol::chat::ServerChat) {
+    for member in &chat.members {
+        if let Some(client_chat) = chat.to_client(member.uuids.real_uuid) {
+            let _ = router.send_to(member.uuids.real_uuid, Server::ChatUpdated(client_chat));
+        }
     }
 }

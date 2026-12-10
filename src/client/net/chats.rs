@@ -579,6 +579,144 @@ impl NetState {
         self.bump_revision();
     }
 
+    /// Queues an edit of an existing chat. Returns `false` when another update
+    /// for the same chat is still in flight.
+    pub fn queue_chat_update(
+        &self,
+        server_index: usize,
+        chat: Uuid,
+        request: ChatUpdateRequest,
+    ) -> bool {
+        let mut updates = self.chat_updates.lock().unwrap();
+        if updates.contains_key(&(server_index, chat)) {
+            return false;
+        }
+        updates.insert((server_index, chat), request);
+        self.chat_update_attempts
+            .lock()
+            .unwrap()
+            .insert((server_index, chat), Instant::now());
+        self.chat_update_errors
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.bump_revision();
+        true
+    }
+
+    pub fn pending_chat_update(&self, server_index: usize, chat: Uuid) -> bool {
+        self.chat_updates
+            .lock()
+            .unwrap()
+            .contains_key(&(server_index, chat))
+    }
+
+    pub fn chat_update_error(&self, server_index: usize, chat: Uuid) -> Option<String> {
+        self.chat_update_errors
+            .lock()
+            .unwrap()
+            .get(&(server_index, chat))
+            .cloned()
+    }
+
+    pub fn clear_chat_update_error(&self, server_index: usize, chat: Uuid) {
+        self.chat_update_errors
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+    }
+
+    /// Returns the pending edit of one chat when its retry timer expired.
+    ///
+    /// The server may lose the response after applying the edit, so the same
+    /// packet is resent until an acknowledgement arrives; every operation is
+    /// idempotent or reports a harmless "already applied" rejection.
+    pub(super) fn chat_update_to_send(
+        &self,
+        server_index: usize,
+        now: Instant,
+    ) -> Option<(Uuid, ChatUpdateRequest)> {
+        let due_chat = {
+            let attempts = self.chat_update_attempts.lock().unwrap();
+            attempts.iter().find_map(|((index, chat), next)| {
+                (*index == server_index && *next <= now).then_some(*chat)
+            })
+        }?;
+
+        let request = self
+            .chat_updates
+            .lock()
+            .unwrap()
+            .get(&(server_index, due_chat))
+            .cloned()?;
+        self.chat_update_attempts
+            .lock()
+            .unwrap()
+            .insert((server_index, due_chat), now + MESSAGE_RETRY_INTERVAL);
+        Some((due_chat, request))
+    }
+
+    pub(super) fn finish_chat_update(&self, server_index: usize, chat: Uuid) {
+        self.chat_updates
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_update_attempts
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_update_errors
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.bump_revision();
+    }
+
+    pub(super) fn fail_chat_update(&self, server_index: usize, chat: Uuid, error: String) {
+        self.chat_updates
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_update_attempts
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_update_errors
+            .lock()
+            .unwrap()
+            .insert((server_index, chat), error);
+        self.bump_revision();
+    }
+
+    /// Drops a chat the server says the viewer is no longer a member of.
+    ///
+    /// Unlike [`Self::store_chats`], which reconciles a complete list, this is
+    /// a live per-chat push: only that chat and its pending edit are removed.
+    pub(super) fn remove_chat(&self, server_index: usize, chat: Uuid) {
+        self.chat_updates
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_update_attempts
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_update_errors
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.purge_chat(server_index, chat);
+        {
+            let mut chats = self.chats.lock().unwrap();
+            if let Some(list) = chats.get_mut(&server_index) {
+                let list = Arc::make_mut(list);
+                list.retain(|existing| existing.uuid != chat);
+            }
+        }
+        self.save_chats(server_index);
+        self.bump_revision();
+    }
+
     /// Stores the authoritative echo. Duplicate `sent_at` values are ignored,
     /// so a repeated echo or a reconnect backfill cannot double-insert.
     pub(super) fn store_message(&self, server_index: usize, message: ClientMessage) {

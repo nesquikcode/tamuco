@@ -24,7 +24,8 @@ use uuid::Uuid;
 use crate::client::config::{ProfileConfig, ServerConfig};
 use crate::client::state::ServerStatus;
 use crate::protocol::chat::{
-    Attachments, ClientChat, ClientChatMember, ClientMessage, SizedContent, TextFormatting,
+    Attachments, ChatPermissions, ClientChat, ClientChatMember, ClientMessage, SizedContent,
+    TextFormatting,
 };
 use crate::protocol::packets::ServerMetadata;
 use crate::protocol::plugin::{PluginAdvert, PluginId};
@@ -138,6 +139,29 @@ pub struct ChatCreateRequest {
     pub description: Option<String>,
     pub avatar_sha256: Option<String>,
     pub members: Vec<ClientChatMember>,
+}
+
+/// One edit of an existing chat, waiting for the server's acknowledgement.
+///
+/// Only one update per chat is kept in flight: the UI disables the action while
+/// [`NetState::pending_chat_update`] is set, so a second request would only
+/// race with the first.
+#[derive(Debug, Clone)]
+pub enum ChatUpdateRequest {
+    /// Edits name, description and avatar in one packet; `None` clears the
+    /// description or the avatar.
+    Profile {
+        name: String,
+        description: Option<String>,
+        avatar_sha256: Option<String>,
+    },
+    AddMember(ClientChatMember),
+    /// Removes a member; the user's own UUID leaves the chat.
+    RemoveMember(Uuid),
+    SetPermissions {
+        member: Uuid,
+        permissions: Vec<ChatPermissions>,
+    },
 }
 
 /// One file waiting to be uploaded to a server. `offset` only advances after
@@ -261,6 +285,10 @@ pub struct NetState {
     chat_creates: Mutex<HashMap<usize, ChatCreateRequest>>,
     chat_create_attempts: Mutex<HashMap<usize, Instant>>,
     chat_create_errors: Mutex<HashMap<usize, String>>,
+    /// One pending edit per `(server, chat)`.
+    chat_updates: Mutex<HashMap<(usize, Uuid), ChatUpdateRequest>>,
+    chat_update_attempts: Mutex<HashMap<(usize, Uuid), Instant>>,
+    chat_update_errors: Mutex<HashMap<(usize, Uuid), String>>,
     /// Messages the server explicitly rejected.
     rejected: Mutex<Vec<RejectedMessage>>,
     /// Servers waiting for a first-connection recovery password.

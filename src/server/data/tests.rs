@@ -907,3 +907,102 @@ fn a_persistent_state_requires_a_master_key() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(!path.exists());
 }
+
+fn add_user(vars: &mut ServerVars, username: &str) -> Uuid {
+    let real = Uuid::new_v4();
+    vars.users
+        .insert(real, test_user(real, Uuid::new_v4(), username));
+    real
+}
+
+fn add_member(vars: &mut ServerVars, chat: Uuid, requester: Uuid, username: &str) {
+    let requested = ClientChatMember {
+        uuid: Uuid::nil(),
+        permissions: Default::default(),
+        username: Some(username.to_string()),
+        nickname: None,
+        avatar_sha256: None,
+    };
+    vars.add_chat_member(requester, chat, &requested)
+        .expect("member should be added");
+}
+
+#[test]
+fn profile_edits_require_the_matching_permission() {
+    let (mut vars, chat, creator) = vars_with_chat();
+    let member = add_user(&mut vars, "member");
+    add_member(&mut vars, chat, creator, "member");
+
+    // A default member may not rename the chat.
+    let err = vars
+        .update_chat(member, chat, "renamed".to_string(), None, None)
+        .unwrap_err();
+    assert!(err.contains("ChangeChatName"), "{err}");
+
+    // Granting only ChangeChatName lets the same edit through.
+    vars.set_chat_member_permissions(creator, chat, member, &[ChatPermissions::ChangeChatName])
+        .unwrap();
+    let updated = vars
+        .update_chat(member, chat, "renamed".to_string(), None, None)
+        .expect("rename should be allowed");
+    assert_eq!(updated.name, "renamed");
+}
+
+#[test]
+fn members_can_leave_and_admins_can_kick() {
+    let (mut vars, chat, creator) = vars_with_chat();
+    let member = add_user(&mut vars, "member");
+    add_member(&mut vars, chat, creator, "member");
+    assert!(vars.chats[&chat].contains_user(member));
+
+    // Leaving needs no Kick permission.
+    vars.remove_chat_member(member, chat, member).unwrap();
+    assert!(!vars.chats[&chat].contains_user(member));
+
+    // Someone who is not a member can no longer act on the chat.
+    let err = vars.remove_chat_member(member, chat, creator).unwrap_err();
+    assert!(err.contains("not a chat member"), "{err}");
+
+    add_member(&mut vars, chat, creator, "member");
+    vars.remove_chat_member(creator, chat, member).unwrap();
+    assert!(!vars.chats[&chat].contains_user(member));
+}
+
+#[test]
+fn permission_edits_need_the_flag_and_cannot_target_self() {
+    let (mut vars, chat, creator) = vars_with_chat();
+    let member = add_user(&mut vars, "member");
+    add_member(&mut vars, chat, creator, "member");
+
+    let err = vars
+        .set_chat_member_permissions(member, chat, creator, &[])
+        .unwrap_err();
+    assert!(err.contains("ChangeUserPermissions"), "{err}");
+
+    let err = vars
+        .set_chat_member_permissions(creator, chat, creator, &[])
+        .unwrap_err();
+    assert!(err.contains("own permissions"), "{err}");
+
+    let updated = vars
+        .set_chat_member_permissions(creator, chat, member, &[ChatPermissions::SendText])
+        .expect("admin may change another member");
+    let permissions = &updated
+        .members
+        .iter()
+        .find(|entry| entry.uuids.real_uuid == member)
+        .expect("member stays in the chat")
+        .permissions;
+    assert_eq!(permissions.len(), 1);
+    assert!(permissions.contains(&ChatPermissions::SendText));
+}
+
+#[test]
+fn removing_the_last_member_deletes_the_chat_and_its_history() {
+    let (mut vars, chat, creator) = vars_with_chat();
+    let (updated, removed) = vars.remove_chat_member(creator, chat, creator).unwrap();
+    assert!(updated.members.is_empty());
+    assert_eq!(removed, creator);
+    assert!(!vars.chats.contains_key(&chat));
+    assert!(!vars.messages.contains_key(&chat));
+}

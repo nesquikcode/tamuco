@@ -27,6 +27,9 @@ fn test_net() -> NetState {
         chat_creates: Mutex::new(HashMap::new()),
         chat_create_attempts: Mutex::new(HashMap::new()),
         chat_create_errors: Mutex::new(HashMap::new()),
+        chat_updates: Mutex::new(HashMap::new()),
+        chat_update_attempts: Mutex::new(HashMap::new()),
+        chat_update_errors: Mutex::new(HashMap::new()),
         rejected: Mutex::new(Vec::new()),
         registration: Mutex::new(Vec::new()),
         recovery_submissions: Mutex::new(HashMap::new()),
@@ -836,4 +839,47 @@ fn plugin_adverts_required_and_installed_are_stored_per_server() {
 
     net.set_installed_plugins(vec![1, 2]);
     assert_eq!(net.installed_plugins(), vec![1, 2]);
+}
+
+#[test]
+fn chat_updates_are_queued_once_per_chat_and_retry() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let request = ChatUpdateRequest::Profile {
+        name: "renamed".to_string(),
+        description: Some("description".to_string()),
+        avatar_sha256: None,
+    };
+
+    assert!(net.queue_chat_update(0, chat, request.clone()));
+    assert!(!net.queue_chat_update(0, chat, request));
+    assert!(net.pending_chat_update(0, chat));
+    assert!(net.chat_update_error(0, chat).is_none());
+
+    let now = Instant::now();
+    let due = net
+        .chat_update_to_send(0, now)
+        .expect("first attempt is due");
+    assert_eq!(due.0, chat);
+    // The next attempt is pushed into the future.
+    assert!(net.chat_update_to_send(0, now).is_none());
+
+    net.finish_chat_update(0, chat);
+    assert!(!net.pending_chat_update(0, chat));
+}
+
+#[test]
+fn failed_chat_update_keeps_the_reason_until_cleared() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    assert!(net.queue_chat_update(0, chat, ChatUpdateRequest::RemoveMember(Uuid::new_v4()),));
+
+    net.fail_chat_update(0, chat, "missing permission KickChatMember".to_string());
+    assert!(!net.pending_chat_update(0, chat));
+    assert_eq!(
+        net.chat_update_error(0, chat).as_deref(),
+        Some("missing permission KickChatMember")
+    );
+    net.clear_chat_update_error(0, chat);
+    assert!(net.chat_update_error(0, chat).is_none());
 }

@@ -13,8 +13,8 @@ use std::{
 use uuid::Uuid;
 
 use crate::protocol::chat::{
-    Attachments, ClientChatMember, ServerChat, ServerChatMember, ServerMessage, ServerUser,
-    SizedContent, SizedNickname, TextFormatting,
+    Attachments, ChatPermissions, ClientChatMember, ServerChat, ServerChatMember, ServerMessage,
+    ServerUser, SizedContent, SizedNickname, TextFormatting,
 };
 use crate::protocol::packets::CreateChatFailedReason;
 use crate::protocol::{
@@ -358,30 +358,13 @@ impl ServerVars {
             // Members may be addressed by UUID or by username; the latter is
             // sent with a nil UUID and resolved here so the client never has
             // to look the UUID up itself.
-            let user = self
-                .users
-                .values()
-                .find(|user| {
-                    !requested.uuid.is_nil()
-                        && (user.uuids.real_uuid == requested.uuid
-                            || user.uuids.virtual_uuid == requested.uuid)
-                })
-                .or_else(|| {
-                    requested.username.as_deref().and_then(|name| {
-                        self.users.values().find(|user| {
-                            user.username
-                                .as_deref()
-                                .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
-                        })
-                    })
-                })
-                .ok_or_else(|| {
-                    let label = requested
-                        .username
-                        .clone()
-                        .unwrap_or_else(|| requested.uuid.to_string());
-                    invalid_chat(format!("unknown member '{label}'"))
-                })?;
+            let user = self.resolve_member_user(requested).ok_or_else(|| {
+                let label = requested
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| requested.uuid.to_string());
+                invalid_chat(format!("unknown member '{label}'"))
+            })?;
 
             if members
                 .iter()
@@ -414,6 +397,260 @@ impl ServerVars {
             members: members.into_boxed_slice(),
         };
         self.chats.insert(chat_uuid, chat.clone());
+        self.persist();
+        Ok(chat)
+    }
+
+    /// Resolves a client member reference by UUID or username.
+    fn resolve_member_user(&self, requested: &ClientChatMember) -> Option<&ServerUser> {
+        self.users
+            .values()
+            .find(|user| {
+                !requested.uuid.is_nil()
+                    && (user.uuids.real_uuid == requested.uuid
+                        || user.uuids.virtual_uuid == requested.uuid)
+            })
+            .or_else(|| {
+                requested.username.as_deref().and_then(|name| {
+                    self.users.values().find(|user| {
+                        user.username
+                            .as_deref()
+                            .is_some_and(|existing| existing.eq_ignore_ascii_case(name))
+                    })
+                })
+            })
+    }
+
+    /// Edits a chat's profile fields.
+    ///
+    /// `unique_name` never changes here: the handle identifies the chat on the
+    /// server and is part of the create request only. Every field that
+    /// actually changes requires its own permission on the requester, so a
+    /// member may be allowed to rename a chat without being allowed to kick.
+    pub fn update_chat(
+        &mut self,
+        requester: Uuid,
+        chat_uuid: Uuid,
+        name: String,
+        description: Option<String>,
+        avatar_sha256: Option<String>,
+    ) -> Result<ServerChat, String> {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            return Err("chat name is empty".to_string());
+        }
+        if name.len() > MAX_CHATNAME_SIZE {
+            return Err(format!(
+                "chat name is longer than {MAX_CHATNAME_SIZE} bytes"
+            ));
+        }
+
+        let description = description
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty());
+        if let Some(text) = &description {
+            if text.len() > MAX_CHATDESCRIPTION_SIZE {
+                return Err(format!(
+                    "description is longer than {MAX_CHATDESCRIPTION_SIZE} bytes"
+                ));
+            }
+        }
+
+        let avatar_sha256 = avatar_sha256
+            .map(|hash| hash.trim().to_ascii_lowercase())
+            .filter(|hash| !hash.is_empty());
+        if let Some(hash) = &avatar_sha256 {
+            if hash.len() != CHAT_AVATAR_SHA256_HEX_LEN
+                || !hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            {
+                return Err(format!(
+                    "avatar_sha256 must be {CHAT_AVATAR_SHA256_HEX_LEN} hex characters"
+                ));
+            }
+            if !crate::server::files::has_file(&self.files_dir, hash) {
+                return Err("avatar file was not uploaded to this server".to_string());
+            }
+        }
+
+        {
+            let chat = self
+                .chats
+                .get(&chat_uuid)
+                .ok_or_else(|| "unknown chat".to_string())?;
+            let permissions = member_permissions(chat, requester)
+                .ok_or_else(|| "not a chat member".to_string())?;
+            if chat.name != name && !permissions.contains(&ChatPermissions::ChangeChatName) {
+                return Err("missing permission ChangeChatName".to_string());
+            }
+            if chat.description != description
+                && !permissions.contains(&ChatPermissions::ChangeChatDescription)
+            {
+                return Err("missing permission ChangeChatDescription".to_string());
+            }
+            if chat.avatar_sha256 != avatar_sha256
+                && !permissions.contains(&ChatPermissions::ChangeChatAvatar)
+            {
+                return Err("missing permission ChangeChatAvatar".to_string());
+            }
+        }
+
+        let chat = self
+            .chats
+            .get_mut(&chat_uuid)
+            .expect("chat was resolved above");
+        chat.name = name;
+        chat.description = description;
+        chat.avatar_sha256 = avatar_sha256;
+        let chat = chat.clone();
+        self.persist();
+        Ok(chat)
+    }
+
+    /// Adds one user to the chat. The requester needs `AddChatMember`.
+    pub fn add_chat_member(
+        &mut self,
+        requester: Uuid,
+        chat_uuid: Uuid,
+        requested: &ClientChatMember,
+    ) -> Result<ServerChat, String> {
+        {
+            let chat = self
+                .chats
+                .get(&chat_uuid)
+                .ok_or_else(|| "unknown chat".to_string())?;
+            let permissions = member_permissions(chat, requester)
+                .ok_or_else(|| "not a chat member".to_string())?;
+            if !permissions.contains(&ChatPermissions::AddChatMember) {
+                return Err("missing permission AddChatMember".to_string());
+            }
+        }
+
+        let user = self.resolve_member_user(requested).ok_or_else(|| {
+            let label = requested
+                .username
+                .clone()
+                .unwrap_or_else(|| requested.uuid.to_string());
+            format!("unknown member '{label}'")
+        })?;
+        let member = ServerChatMember::new_member(
+            user.uuids,
+            user.username.clone(),
+            user.nickname.clone(),
+            user.avatar_sha256.clone(),
+        );
+
+        let chat = self
+            .chats
+            .get_mut(&chat_uuid)
+            .expect("chat was resolved above");
+        if chat
+            .members
+            .iter()
+            .any(|existing| existing.uuids.real_uuid == member.uuids.real_uuid)
+        {
+            return Err("user is already a chat member".to_string());
+        }
+        let mut members = chat.members.to_vec();
+        members.push(member);
+        chat.members = members.into_boxed_slice();
+        let chat = chat.clone();
+        self.persist();
+        Ok(chat)
+    }
+
+    /// Removes a member from the chat.
+    ///
+    /// The requester may always remove themself (leave); removing anyone else
+    /// requires `KickChatMember`. A chat that loses its last member is deleted
+    /// together with its history so it is not persisted as an empty shell.
+    /// Returns the updated chat and the removed member's real UUID.
+    pub fn remove_chat_member(
+        &mut self,
+        requester: Uuid,
+        chat_uuid: Uuid,
+        member_uuid: Uuid,
+    ) -> Result<(ServerChat, Uuid), String> {
+        let removed = {
+            let chat = self
+                .chats
+                .get(&chat_uuid)
+                .ok_or_else(|| "unknown chat".to_string())?;
+            let target = chat
+                .members
+                .iter()
+                .find(|member| member.is_user(member_uuid))
+                .ok_or_else(|| "unknown chat member".to_string())?;
+            let permissions = member_permissions(chat, requester)
+                .ok_or_else(|| "not a chat member".to_string())?;
+            if target.uuids.real_uuid != requester
+                && !permissions.contains(&ChatPermissions::KickChatMember)
+            {
+                return Err("missing permission KickChatMember".to_string());
+            }
+            target.uuids.real_uuid
+        };
+
+        let mut chat = self
+            .chats
+            .get(&chat_uuid)
+            .expect("chat was resolved above")
+            .clone();
+        let mut members = chat.members.to_vec();
+        members.retain(|member| member.uuids.real_uuid != removed);
+        chat.members = members.into_boxed_slice();
+
+        if chat.members.is_empty() {
+            self.chats.remove(&chat_uuid);
+            self.messages.remove(&chat_uuid);
+            self.last_sent_at.remove(&chat_uuid);
+        } else {
+            self.chats.insert(chat_uuid, chat.clone());
+        }
+        self.persist();
+        Ok((chat, removed))
+    }
+
+    /// Replaces one member's permission set. The requester needs
+    /// `ChangeUserPermissions` and may not change their own set, so they can
+    /// never lock themself out of the chat.
+    pub fn set_chat_member_permissions(
+        &mut self,
+        requester: Uuid,
+        chat_uuid: Uuid,
+        member_uuid: Uuid,
+        permissions: &[ChatPermissions],
+    ) -> Result<ServerChat, String> {
+        let target = {
+            let chat = self
+                .chats
+                .get(&chat_uuid)
+                .ok_or_else(|| "unknown chat".to_string())?;
+            let requester_permissions = member_permissions(chat, requester)
+                .ok_or_else(|| "not a chat member".to_string())?;
+            if !requester_permissions.contains(&ChatPermissions::ChangeUserPermissions) {
+                return Err("missing permission ChangeUserPermissions".to_string());
+            }
+            let target = chat
+                .members
+                .iter()
+                .find(|member| member.is_user(member_uuid))
+                .ok_or_else(|| "unknown chat member".to_string())?;
+            if target.uuids.real_uuid == requester {
+                return Err("cannot change your own permissions".to_string());
+            }
+            target.uuids.real_uuid
+        };
+
+        let chat = self
+            .chats
+            .get_mut(&chat_uuid)
+            .expect("chat was resolved above");
+        for member in chat.members.iter_mut() {
+            if member.uuids.real_uuid == target {
+                member.permissions = permissions.iter().copied().collect();
+            }
+        }
+        let chat = chat.clone();
         self.persist();
         Ok(chat)
     }
@@ -714,6 +951,18 @@ fn invalid_chat(reason: impl Into<String>) -> CreateChatFailedReason {
     CreateChatFailedReason::InvalidRequest {
         reason: reason.into(),
     }
+}
+
+/// Permission set of `requester` inside `chat`, or `None` when the user is not
+/// a member (real UUID only: requesters are always resolved server-side).
+fn member_permissions<'a>(
+    chat: &'a ServerChat,
+    requester: Uuid,
+) -> Option<&'a std::collections::HashSet<ChatPermissions>> {
+    chat.members
+        .iter()
+        .find(|member| member.uuids.real_uuid == requester)
+        .map(|member| &member.permissions)
 }
 
 fn now_ms() -> u64 {

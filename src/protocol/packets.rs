@@ -51,8 +51,8 @@ pub mod packets {
     use uuid::Uuid;
 
     use crate::protocol::chat::{
-        Attachments, ChatPreview, ClientChat, ClientChatMember, ClientMessage, SizedContent,
-        TextFormatting,
+        Attachments, ChatPermissions, ChatPreview, ClientChat, ClientChatMember, ClientMessage,
+        SizedContent, TextFormatting,
     };
     use crate::protocol::packets::{
         ChallengeResponse, ConnectionAccess, CreateChatFailedReason, ServerChallenge,
@@ -169,6 +169,32 @@ pub mod packets {
             plugin_id: PluginId,
             #[serde(with = "serde_bytes")]
             payload: Vec<u8>,
+        },
+
+        /// Edits the chat's profile. `None` clears the description or the
+        /// avatar. Every changed field requires the matching permission.
+        UpdateChat {
+            chat: Uuid,
+            name: String,
+            description: Option<String>,
+            avatar_sha256: Option<String>,
+        },
+        /// Adds one user, resolved by UUID or username, to the chat.
+        AddChatMember {
+            chat: Uuid,
+            member: ClientChatMember,
+        },
+        /// Removes a member. A member may pass their own UUID to leave; every
+        /// other removal requires `KickChatMember`.
+        RemoveChatMember {
+            chat: Uuid,
+            member: Uuid,
+        },
+        /// Replaces one member's permission set.
+        SetChatMemberPermissions {
+            chat: Uuid,
+            member: Uuid,
+            permissions: Box<[ChatPermissions]>,
         },
     }
 
@@ -296,6 +322,20 @@ pub mod packets {
         PluginError {
             plugin_id: PluginId,
             reason: String,
+        },
+
+        /// Authoritative per-viewer chat snapshot after an edit, member change
+        /// or permission change. The client replaces its stored chat with it.
+        ChatUpdated(ClientChat),
+        /// An edit or member change was rejected; `reason` is shown to the
+        /// user. The chat is identified so stale results can be ignored.
+        ChatUpdateFailed {
+            chat: Uuid,
+            reason: String,
+        },
+        /// The viewer is no longer a member of the chat.
+        ChatRemoved {
+            chat: Uuid,
         },
     }
 }
