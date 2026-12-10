@@ -6,13 +6,15 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Point, Rgba, SharedString, StyledText, TextLayout, Window, fill, point, px, size,
+    App, Bounds, ContentMask, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+    LayoutId, Pixels, Point, Rgba, SharedString, StyledText, TextLayout, Window, fill, point, px,
+    size,
 };
 
 use crate::client::widgets::text_edit::TextCursor;
 
 use super::layout::char_to_byte;
+use super::scroll::TextScroll;
 
 /// Multi-line body rendered through the text system: soft wraps and hard line
 /// breaks come from the same layout that the caret, selection and pointer
@@ -24,6 +26,11 @@ pub(super) struct WrappedTextField {
     pub(super) focused: bool,
     pub(super) selection_color: Rgba,
     pub(super) caret_color: Rgba,
+    /// Shared vertical offset, if the field may outgrow its box.
+    pub(super) scroll: Option<Rc<TextScroll>>,
+    /// Visible height when the content is taller than the box. `None` disables
+    /// scrolling and clips to the painted bounds.
+    pub(super) viewport: Option<f32>,
     /// Kept in sync during prepaint so the field's pointer handlers can map a
     /// click to a character with the exact layout that was painted.
     pub(super) layout_out: Rc<RefCell<Option<TextLayout>>>,
@@ -62,6 +69,44 @@ impl Element for WrappedTextField {
     ) {
         self.text
             .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+
+        if let Some(scroll) = &self.scroll {
+            // Every edit re-pins the bottom so typing keeps the newest line
+            // visible, even after the user scrolled up to read earlier text.
+            if scroll.note_value_len(self.value.len()) {
+                scroll.pin();
+            }
+
+            let layout = self.text.layout().clone();
+            let content_height = content_height(&layout, &self.value, bounds);
+            let viewport = self
+                .viewport
+                .map_or(content_height, |viewport| viewport.min(content_height));
+            let max_offset = (content_height - viewport).max(0.0);
+            scroll.set_max_offset(max_offset);
+
+            let offset = if scroll.pinned() {
+                max_offset
+            } else {
+                scroll.offset().clamp(0.0, max_offset)
+            };
+            scroll.set_offset(offset);
+
+            if offset > 0.5 {
+                // `StyledText` paints from the bounds stored during prepaint,
+                // so shifting the origin scrolls the glyphs. The height is
+                // stretched to keep the stored clip rectangle reaching the
+                // bottom of the content, and the paint pass masks the visible
+                // part on top of that.
+                let shifted = Bounds {
+                    origin: point(bounds.left(), bounds.top() - px(offset)),
+                    size: size(bounds.size.width, bounds.size.height + px(offset)),
+                };
+                self.text
+                    .prepaint(id, inspector_id, shifted, request_layout, window, cx);
+            }
+        }
+
         *self.layout_out.borrow_mut() = Some(self.text.layout().clone());
     }
 
@@ -76,32 +121,59 @@ impl Element for WrappedTextField {
         cx: &mut App,
     ) {
         let layout = self.text.layout().clone();
-        paint_selection(
-            &layout,
-            &self.value,
-            self.cursor.range(),
-            self.selection_color,
-            window,
-        );
-        self.text.paint(
-            id,
-            inspector_id,
-            bounds,
-            request_layout,
-            prepaint,
-            window,
-            cx,
-        );
-        if self.focused {
-            paint_caret(
+        let viewport = self
+            .viewport
+            .map_or(f32::from(bounds.size.height), |viewport| {
+                viewport.min(f32::from(bounds.size.height))
+            })
+            .max(0.0);
+        // The shifted text may reach outside the field's visible area, so clip
+        // it to the viewport instead of relying on the card's own clip alone.
+        let mask = Bounds {
+            origin: bounds.origin,
+            size: size(bounds.size.width, px(viewport)),
+        };
+        window.with_content_mask(Some(ContentMask { bounds: mask }), |window| {
+            paint_selection(
                 &layout,
                 &self.value,
-                self.cursor.cursor,
-                self.caret_color,
+                self.cursor.range(),
+                self.selection_color,
                 window,
             );
-        }
+            self.text.paint(
+                id,
+                inspector_id,
+                bounds,
+                request_layout,
+                prepaint,
+                window,
+                cx,
+            );
+            if self.focused {
+                paint_caret(
+                    &layout,
+                    &self.value,
+                    self.cursor.cursor,
+                    self.caret_color,
+                    window,
+                );
+            }
+        });
     }
+}
+
+/// Height of the wrapped content above `bounds.top()`.
+///
+/// The text layout has no public size getter, so the bottom of the last line
+/// is derived from the position of its end index plus one line height.
+fn content_height(layout: &TextLayout, value: &str, bounds: Bounds<Pixels>) -> f32 {
+    let bottom = layout
+        .position_for_index(value.len())
+        .map_or(bounds.bottom(), |position| {
+            position.y + layout.line_height()
+        });
+    f32::from(bottom - bounds.top()).max(0.0)
 }
 
 impl IntoElement for WrappedTextField {

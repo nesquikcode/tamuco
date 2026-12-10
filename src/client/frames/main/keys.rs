@@ -107,6 +107,9 @@ impl MainView {
         if self.handle_edit_key(event, cx) {
             return;
         }
+        if self.chat_info.is_some() && self.chat_info_key(event, window, cx) {
+            return;
+        }
         if self.recovery_server.is_some() {
             self.recovery_key(event, window, cx);
             return;

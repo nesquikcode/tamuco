@@ -30,6 +30,7 @@ use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::widgets::icons::back_icon;
 use crate::client::widgets::text_edit::TextCursor;
+use crate::client::widgets::text_input::TextScroll;
 use crate::protocol::chat::{ClientChat, ClientMessage};
 
 /// Shared slider geometry: `(left, width)` in window pixels, written by the
@@ -60,6 +61,7 @@ pub fn render(
     spans: &[formatting::Span],
     cursor: TextCursor,
     focused: bool,
+    scroll: &Rc<TextScroll>,
     attachments: &[PendingAttachment],
     server_index: Option<usize>,
     own_uuid: Option<Uuid>,
@@ -111,6 +113,7 @@ pub fn render(
             spans,
             cursor,
             focused,
+            scroll,
             attachments,
             server_index,
             can_send,
@@ -209,15 +212,25 @@ fn header(
     }
 
     header
-        .child(chatlist::chat_avatar(chat, net, theme, avatar_size))
         .child(
             div()
+                .id("chat-info-avatar")
+                .flex_shrink_0()
+                .cursor_pointer()
+                .on_click(cx.listener(MainView::open_chat_info))
+                .child(chatlist::chat_avatar(chat, net, theme, avatar_size)),
+        )
+        .child(
+            div()
+                .id("chat-info-title")
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
                 .justify_center()
                 .gap(px(1.0))
+                .cursor_pointer()
+                .on_click(cx.listener(MainView::open_chat_info))
                 .child(
                     div()
                         .truncate()

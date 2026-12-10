@@ -11,6 +11,7 @@ use crate::client::config::ClientConfig;
 use crate::client::formatting;
 use crate::client::frames::chat;
 use crate::client::frames::chat_dialog;
+use crate::client::frames::chat_info;
 use crate::client::frames::server_dialog;
 use crate::client::frames::settings::SettingsPage;
 use crate::client::net::NetGlobal;
@@ -76,6 +77,13 @@ impl MainView {
                 .as_ref()
                 .filter(|draft| draft.focused)
                 .map(|draft| EditTarget::Chat(draft.field));
+        }
+        if self.chat_info.is_some() {
+            return self
+                .chat_info
+                .as_ref()
+                .filter(|draft| draft.focused)
+                .map(|draft| EditTarget::ChatInfo(draft.field));
         }
         if self.settings_page == Some(SettingsPage::Appearance) {
             return self
@@ -183,6 +191,29 @@ impl MainView {
                     ),
                 }
             }
+            EditTarget::ChatInfo(field) => {
+                let draft = self.chat_info.as_mut()?;
+                match field {
+                    chat_info::ChatInfoField::Name => (
+                        &mut draft.name,
+                        &mut draft.cursor,
+                        TextLimit::chars(64),
+                        text_edit::any_char,
+                    ),
+                    chat_info::ChatInfoField::Description => (
+                        &mut draft.description,
+                        &mut draft.cursor,
+                        TextLimit::chars(1024),
+                        text_edit::any_char,
+                    ),
+                    chat_info::ChatInfoField::Member => (
+                        &mut draft.member_input,
+                        &mut draft.cursor,
+                        TextLimit::chars(256),
+                        text_edit::any_char,
+                    ),
+                }
+            }
             EditTarget::ThemeColor(index) => {
                 let draft = self.theme_edit.as_mut()?;
                 let (text, cursor) = draft.field_mut(index)?;
@@ -239,6 +270,12 @@ impl MainView {
             }
             EditTarget::Chat(field) => {
                 if let Some(draft) = self.chat_dialog.as_mut() {
+                    draft.field = field;
+                    draft.focused = true;
+                }
+            }
+            EditTarget::ChatInfo(field) => {
+                if let Some(draft) = self.chat_info.as_mut() {
                     draft.field = field;
                     draft.focused = true;
                 }
@@ -460,6 +497,11 @@ impl MainView {
             }
             EditTarget::Chat(_) => {
                 if let Some(draft) = self.chat_dialog.as_mut() {
+                    draft.error = None;
+                }
+            }
+            EditTarget::ChatInfo(_) => {
+                if let Some(draft) = self.chat_info.as_mut() {
                     draft.error = None;
                 }
             }

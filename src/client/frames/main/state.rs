@@ -103,6 +103,8 @@ impl MainView {
             recovery_pending: false,
             selected_server,
             chat_dialog: None,
+            chat_info: None,
+            chat_info_anim: Tween::new(0.0),
             selected_chat: None,
             chat_slide: Tween::new(0.0),
             chat_closing: false,
@@ -114,6 +116,7 @@ impl MainView {
             message_formatting: Vec::new(),
             message_focused: false,
             message_cursor: TextCursor::default(),
+            message_scroll: TextScroll::new(),
             recovery_cursor: TextCursor::default(),
             edit_target: None,
             context_menu: None,
@@ -159,6 +162,7 @@ impl MainView {
             || self.drawer_drag.is_dragging()
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
+            || self.chat_info_anim.is_animating(now)
             || self.chat_slide.is_animating(now)
             || (self.context_menu.is_some()
                 && (self.menu_x.is_animating(now)

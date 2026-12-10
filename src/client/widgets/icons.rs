@@ -39,3 +39,34 @@ pub fn back_icon(color: Rgba, size: f32) -> impl IntoElement {
     )
     .size(px(size))
 }
+
+/// Diagonal pencil with a triangular tip, used by the chat avatar button.
+pub fn pencil_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
+            let point_at = |x: f32, y: f32| point(px(left + width * x), px(top + height * y));
+
+            let mut pencil = PathBuilder::fill();
+            // Tip.
+            pencil.move_to(point_at(0.88, 0.12));
+            pencil.line_to(point_at(0.66, 0.20));
+            pencil.line_to(point_at(0.80, 0.34));
+            pencil.close();
+            // Shaft down to the eraser end.
+            pencil.move_to(point_at(0.66, 0.20));
+            pencil.line_to(point_at(0.18, 0.68));
+            pencil.line_to(point_at(0.32, 0.82));
+            pencil.line_to(point_at(0.80, 0.34));
+            pencil.close();
+            if let Ok(path) = pencil.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+}

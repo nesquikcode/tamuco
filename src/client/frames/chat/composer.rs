@@ -2,6 +2,7 @@
 //! upload progress overlays shown while a file is stored on the server.
 
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -23,7 +24,7 @@ use crate::client::net::NetState;
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
 use crate::client::widgets::text_edit::TextCursor;
-use crate::client::widgets::text_input::TextField;
+use crate::client::widgets::text_input::{TextField, TextScroll};
 use crate::protocol::chat::Attachments;
 
 /// Upload progress fills towards the server-reported value smoothly instead of
@@ -228,6 +229,7 @@ pub(super) fn input_area(
     spans: &[formatting::Span],
     cursor: TextCursor,
     focused: bool,
+    scroll: &Rc<TextScroll>,
     attachments: &[PendingAttachment],
     server_index: Option<usize>,
     can_send: bool,
@@ -322,6 +324,7 @@ pub(super) fn input_area(
                     .max_height(metrics.max_height)
                     .padding(metrics.padding)
                     .radius(metrics.radius)
+                    .scroll(Rc::clone(scroll))
                     .on_activate(field_activate(cx, EditTarget::Message))
                     .on_drag(field_drag(cx, EditTarget::Message))
                     .on_context(field_context(cx, EditTarget::Message))

@@ -9,6 +9,7 @@ use crate::client::formatting;
 use crate::client::frames::account_dialog;
 use crate::client::frames::chat::{self, AudioUiState};
 use crate::client::frames::chat_dialog;
+use crate::client::frames::chat_info;
 use crate::client::frames::chatlist;
 use crate::client::frames::media_viewer;
 use crate::client::frames::menu;
@@ -111,6 +112,23 @@ impl Render for MainView {
         let server_index = self.active_server_index(&config);
         if let Some(index) = server_index {
             self.sync_chat_dialog(&net, index);
+            self.sync_chat_info(&net, index);
+        }
+        // The panel belongs to the selected chat; switching or losing it
+        // closes the panel immediately, as does the end of its fade-out.
+        if self
+            .chat_info
+            .as_ref()
+            .is_some_and(|draft| Some(draft.chat) != self.selected_chat)
+        {
+            self.chat_info = None;
+            self.chat_info_anim.set(0.0);
+        }
+        if self.chat_info.is_some()
+            && self.chat_info_anim.target() <= f32::EPSILON
+            && !self.chat_info_anim.is_animating(now)
+        {
+            self.chat_info = None;
         }
         let chats = server_index
             .map(|index| net.chats(index))
@@ -254,6 +272,7 @@ impl Render for MainView {
                     &self.message_formatting,
                     self.message_cursor,
                     self.message_focused,
+                    &self.message_scroll,
                     &self.message_attachments,
                     server_index,
                     own_uuid,
@@ -451,6 +470,19 @@ impl Render for MainView {
 
         if let Some(draft) = self.chat_dialog.as_ref() {
             root = root.child(chat_dialog::overlay(&theme, layout, draft, appear, cx));
+        }
+
+        if let (Some(draft), Some(chat)) = (self.chat_info.as_ref(), selected_chat_data) {
+            root = root.child(chat_info::render(
+                &theme,
+                layout,
+                chat,
+                draft,
+                own_uuid,
+                &net,
+                self.chat_info_anim.value(now),
+                cx,
+            ));
         }
 
         if let Some(request) = self.recovery_request.as_ref() {
@@ -777,6 +809,7 @@ impl Render for MainView {
         if self.chat_slide.is_animating(now)
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
+            || self.chat_info_anim.is_animating(now)
             || self.menu_anim.is_animating(now)
             || self.drawer_drag.is_dragging()
             || (self.context_menu.is_some()

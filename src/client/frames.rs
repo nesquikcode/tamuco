@@ -1,6 +1,7 @@
 pub mod account_dialog;
 pub mod chat;
 pub mod chat_dialog;
+pub mod chat_info;
 pub mod chatlist;
 // Compact is a desktop-only window (Windows hooks may come later); it must
 // not ship in the mobile client.

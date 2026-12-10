@@ -118,6 +118,7 @@ impl MainView {
         self.message_draft.clear();
         self.message_formatting.clear();
         self.message_cursor = TextCursor::default();
+        self.message_scroll.reset();
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;

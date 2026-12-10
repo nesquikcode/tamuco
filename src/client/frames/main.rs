@@ -15,16 +15,18 @@ use crate::client::formatting;
 use crate::client::frames::account_dialog::AccountDialogDraft;
 use crate::client::frames::chat::{PendingAttachment, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
+use crate::client::frames::chat_info::ChatInfoDraft;
 use crate::client::frames::media_viewer;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
 use crate::client::net::{CacheKind, RegistrationRequest};
 use crate::client::plugins::{Command, PluginHost};
 use crate::client::widgets::text_edit::TextCursor;
-use crate::client::widgets::text_input::ContentTypes;
+use crate::client::widgets::text_input::{ContentTypes, TextScroll};
 
 mod account;
 mod chat_dialog_actions;
+mod chat_info_actions;
 mod editing;
 mod keys;
 mod links;
@@ -87,6 +89,8 @@ pub(crate) enum EditTarget {
     Account,
     Server(server_dialog::DialogField),
     Chat(chat_dialog::ChatField),
+    /// One text field of the chat-info panel.
+    ChatInfo(crate::client::frames::chat_info::ChatInfoField),
     /// One hex color row in the theme editor.
     ThemeColor(usize),
     Message,
@@ -235,6 +239,10 @@ pub struct MainView {
     selected_server: Option<usize>,
     /// Draft of the create-chat dialog while it is open.
     chat_dialog: Option<ChatCreateDraft>,
+    /// Chat-info panel of the selected chat, while it is open.
+    chat_info: Option<ChatInfoDraft>,
+    /// Open/close progress of the chat-info panel.
+    chat_info_anim: Tween,
     /// Chat selected in the list (by UUID).
     selected_chat: Option<Uuid>,
     /// How far the mobile active-chat pane has slid in: 0 = list, 1 = chat.
@@ -260,6 +268,8 @@ pub struct MainView {
     message_focused: bool,
     /// Caret and selection of the message input.
     message_cursor: TextCursor,
+    /// Vertical scroll of the message input once its draft outgrows the box.
+    message_scroll: Rc<TextScroll>,
     /// Caret and selection of the recovery password field.
     recovery_cursor: TextCursor,
     /// Field the editing cursor currently belongs to.

@@ -21,5 +21,7 @@
 mod element;
 mod field;
 mod layout;
+mod scroll;
 
 pub use field::{ContentTypes, TextField};
+pub use scroll::TextScroll;

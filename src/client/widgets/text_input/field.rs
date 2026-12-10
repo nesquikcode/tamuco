@@ -15,6 +15,7 @@ use crate::client::widgets::text_edit::TextCursor;
 
 use super::element::WrappedTextField;
 use super::layout::{caret, caret_id, cursor_index, line_ranges, text_line, wrapped_cursor_index};
+use super::scroll::TextScroll;
 
 type FieldHandler = Rc<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static>;
 type DragHandler = Rc<dyn Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static>;
@@ -100,6 +101,8 @@ pub struct TextField {
     bare: bool,
     /// Optional per-range styling. Empty leaves the text on the inherited style.
     runs: Vec<TextRun>,
+    /// Optional vertical scroll state for a field that outgrows `max_height`.
+    scroll: Option<Rc<TextScroll>>,
     on_activate: Option<FieldHandler>,
     on_drag: Option<DragHandler>,
     on_context: Option<FieldHandler>,
@@ -134,6 +137,7 @@ impl TextField {
             multiline: false,
             bare: false,
             runs: Vec::new(),
+            scroll: None,
             on_activate: None,
             on_drag: None,
             on_context: None,
@@ -219,6 +223,16 @@ impl TextField {
         self
     }
 
+    /// Lets the content scroll vertically once it exceeds `max_height`.
+    ///
+    /// The handle must live in the owning view: the builder is recreated every
+    /// frame, so it cannot hold the offset itself. The field follows the
+    /// bottom while typing and stops doing so when the user scrolls up.
+    pub fn scroll(mut self, scroll: Rc<TextScroll>) -> Self {
+        self.scroll = Some(scroll);
+        self
+    }
+
     /// Called on a left mouse-down with the character index under the pointer.
     pub fn on_activate<F>(mut self, handler: F) -> Self
     where
@@ -282,6 +296,7 @@ impl RenderOnce for TextField {
             multiline,
             bare,
             runs,
+            scroll,
             on_activate,
             on_drag,
             on_context,
@@ -335,11 +350,16 @@ impl RenderOnce for TextField {
                 field.cursor_pointer()
             });
 
+        // Height of the area that stays visible when the content is taller
+        // than `max_height`; also the height the scroll element clips to.
+        let mut viewport: Option<f32> = None;
         if multiline {
             // Center the first line inside the minimum height, so a short
             // draft sits in the middle of a pill-shaped field; every extra
             // line then grows the field by one line and keeps the top fixed.
             let vertical_padding = ((height - line_height) / 2.0).max(2.0);
+            viewport =
+                max_height.map(|max_height| (max_height - vertical_padding * 2.0).max(line_height));
             field = field
                 .items_start()
                 .flex_col()
@@ -508,6 +528,8 @@ impl RenderOnce for TextField {
                             focused,
                             selection_color,
                             caret_color: theme.colors.text_primary.rgba(),
+                            scroll: scroll.clone(),
+                            viewport,
                             layout_out: wrapped_layout.clone(),
                         }),
                 );
@@ -608,6 +630,27 @@ impl RenderOnce for TextField {
                     event.position,
                 );
                 on_context(index, event, window, cx);
+            });
+        }
+
+        if let Some(scroll) = scroll {
+            let line_height = px(font_size + 4.0);
+            field = field.on_scroll(move |event, window, cx| {
+                // Only consume the gesture when the content overflows; short
+                // drafts leave wheel and pan events to their surroundings.
+                if !scroll.can_scroll() {
+                    return;
+                }
+                let delta = event.delta.pixel_delta(line_height);
+                let dy = f32::from(delta.y);
+                if dy == 0.0 {
+                    return;
+                }
+                // Scroll deltas point in the direction the pointer moves the
+                // content; the offset grows as content slides up.
+                scroll.scroll_by(-dy);
+                let view = window.current_view();
+                cx.notify(view);
             });
         }
 
