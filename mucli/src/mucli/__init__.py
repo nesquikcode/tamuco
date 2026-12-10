@@ -6,6 +6,6 @@ already taken); the import package and the console script are both ``mucli``.
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 __all__ = ["__version__"]
