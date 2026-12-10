@@ -9,7 +9,7 @@ use std::rc::Rc;
 use std::time::Duration;
 use uuid::Uuid;
 
-use crate::client::animation::Tween;
+use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::audio::AudioPlayer;
 use crate::client::formatting;
 use crate::client::frames::account_dialog::AccountDialogDraft;
@@ -46,6 +46,21 @@ pub(crate) use navigation::{DrawerDrag, drawer_width, register_drawer_gesture};
 /// Duration and curve for the mobile chat slide and modal overlays.
 const SLIDE_DURATION: Duration = Duration::from_millis(260);
 const OVERLAY_DURATION: Duration = Duration::from_millis(180);
+
+/// Context menu appearance: a short fade with a small upward slide.
+const MENU_APPEAR: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(130), Easing::EaseOutCubic);
+/// Context menu movement when it is retargeted while already open.
+const MENU_MOVE: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(160), Easing::EaseInOutCubic);
+
+/// Distance kept between the context menu panel and the window edges.
+const MENU_MARGIN: f32 = 8.0;
+/// Gap between the context menu panel and the text (or press point) it acts on.
+const MENU_GAP: f32 = 8.0;
+
+/// A window-space rectangle `(x, y, width, height)`.
+type WindowRect = (f32, f32, f32, f32);
 
 /// Snapshot of a dialog that is playing its closing animation. The live dialog
 /// state is cleared immediately; this copy is only rendered until the shared
@@ -105,8 +120,64 @@ enum MenuTarget {
 #[derive(Clone)]
 struct ContextMenuState {
     target: MenuTarget,
+    /// Press point that opened the menu, in window coordinates. Fields use it
+    /// as the panel position; a message bubble falls back to it when the
+    /// selected text has no measurable rectangle (a press on whitespace).
     x: f32,
     y: f32,
+    /// Window rectangle of the selected text, when the menu acts on a bubble.
+    /// The panel is centered over it and placed above (or below) it.
+    anchor: Option<WindowRect>,
+}
+
+/// Places the context menu panel. With a text rectangle the panel is
+/// horizontally centered over it and sits `MENU_GAP` above its top edge; when
+/// there is no room above (or no rectangle at all) it goes below. The result is
+/// clamped into the window with [`MENU_MARGIN`] on every side.
+fn place_context_menu(
+    anchor: Option<WindowRect>,
+    press: (f32, f32),
+    menu_width: f32,
+    menu_height: f32,
+    viewport_width: f32,
+    viewport_height: f32,
+) -> (f32, f32) {
+    let (x, y) = match anchor {
+        Some((left, top, width, height)) => {
+            let centered = left + width * 0.5 - menu_width * 0.5;
+            let above = top - MENU_GAP - menu_height;
+            let y = if above >= MENU_MARGIN {
+                above
+            } else {
+                top + height + MENU_GAP
+            };
+            (centered, y)
+        }
+        None => {
+            // A field has no text rectangle: aim the panel at the press point.
+            let (x, y) = press;
+            let above = y - MENU_GAP - menu_height;
+            let y = if above >= MENU_MARGIN {
+                above
+            } else {
+                y + MENU_GAP
+            };
+            (x, y)
+        }
+    };
+
+    (
+        clamp_menu_axis(x, menu_width, viewport_width),
+        clamp_menu_axis(y, menu_height, viewport_height),
+    )
+}
+
+/// Clamps one menu axis into `[MENU_MARGIN, viewport - size - MENU_MARGIN]`.
+/// A panel larger than the window sticks to the leading edge instead of
+/// producing an inverted range.
+fn clamp_menu_axis(start: f32, size: f32, viewport: f32) -> f32 {
+    let max = (viewport - size - MENU_MARGIN).max(MENU_MARGIN);
+    start.clamp(MENU_MARGIN, max)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -195,6 +266,15 @@ pub struct MainView {
     edit_target: Option<EditTarget>,
     /// Open Cut/Copy/Paste menu.
     context_menu: Option<ContextMenuState>,
+    /// Animated top-left of the context menu panel, in window coordinates.
+    /// Retargeting while the panel is visible glides it to the new anchor.
+    menu_x: Tween,
+    menu_y: Tween,
+    /// Appearance progress of the panel: 0 = hidden, 1 = fully shown.
+    menu_appear: Tween,
+    /// Set when the menu opens; the next render snaps the panel to its placed
+    /// position instead of gliding from a stale one.
+    menu_fresh: bool,
     /// Files waiting to be sent with the next message. Uploads start as soon
     /// as a file is picked.
     message_attachments: Vec<PendingAttachment>,
@@ -236,4 +316,57 @@ pub struct MainView {
     /// without a window or selected chat, so the first `sync_plugins` tick
     /// applies them through the normal UI path.
     pending_plugin_commands: Vec<Command>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WIDTH: f32 = 168.0;
+    const HEIGHT: f32 = 60.0;
+    const VIEWPORT: (f32, f32) = (800.0, 600.0);
+
+    #[test]
+    fn menu_sits_above_the_selected_text_when_there_is_room() {
+        // A bubble in the middle of the window.
+        let anchor = Some((300.0, 300.0, 100.0, 20.0));
+        let (x, y) = place_context_menu(anchor, (0.0, 0.0), WIDTH, HEIGHT, VIEWPORT.0, VIEWPORT.1);
+        // Centered on the text: 300 + 50 - 84.
+        assert!((x - 266.0).abs() < 0.5);
+        // Just above it: 300 - 8 - 60.
+        assert!((y - 232.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn menu_drops_below_the_text_near_the_top_edge() {
+        let anchor = Some((300.0, 40.0, 100.0, 20.0));
+        let (_, y) = place_context_menu(anchor, (0.0, 0.0), WIDTH, HEIGHT, VIEWPORT.0, VIEWPORT.1);
+        // 40 - 8 - 60 is negative, so the panel goes under the text.
+        assert!((y - 68.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn menu_is_clamped_into_the_window() {
+        // A selection hard against the right edge.
+        let anchor = Some((760.0, 300.0, 40.0, 20.0));
+        let (x, _) = place_context_menu(anchor, (0.0, 0.0), WIDTH, HEIGHT, VIEWPORT.0, VIEWPORT.1);
+        assert!((x - (VIEWPORT.0 - WIDTH - MENU_MARGIN)).abs() < 0.5);
+
+        // A press point near the top-left corner (no text rectangle).
+        let (x, y) = place_context_menu(None, (2.0, 2.0), WIDTH, HEIGHT, VIEWPORT.0, VIEWPORT.1);
+        assert!((x - MENU_MARGIN).abs() < 0.5);
+        assert!((y - (2.0 + MENU_GAP)).abs() < 0.5);
+    }
+
+    #[test]
+    fn field_menu_prefers_the_press_point_above() {
+        let (x, y) =
+            place_context_menu(None, (120.0, 400.0), WIDTH, HEIGHT, VIEWPORT.0, VIEWPORT.1);
+        assert!((x - 120.0).abs() < 0.5);
+        assert!((y - (400.0 - MENU_GAP - HEIGHT)).abs() < 0.5);
+
+        // Near the top the panel flips below the press point.
+        let (_, y) = place_context_menu(None, (120.0, 10.0), WIDTH, HEIGHT, VIEWPORT.0, VIEWPORT.1);
+        assert!((y - (10.0 + MENU_GAP)).abs() < 0.5);
+    }
 }

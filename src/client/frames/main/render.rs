@@ -553,6 +553,10 @@ impl Render for MainView {
             root = root.child(media_viewer::render(viewer, &theme, layout, now, &net, cx));
         }
 
+        if self.context_menu.is_none() {
+            // No panel to animate: a fresh open seeds the tweens again.
+            self.menu_fresh = false;
+        }
         if let Some(menu) = self.context_menu.clone() {
             let menu_width = 168.0;
             let (items, can_format, current_color): (
@@ -627,14 +631,31 @@ impl Render for MainView {
             // Each row is 30 px in the clamp calculation; the separator and the
             // swatch strip add the same fixed height they paint.
             let menu_height = items.len() as f32 * 30.0 + 8.0 + if can_format { 39.0 } else { 0.0 };
-            let x = menu
-                .x
-                .min((layout.width - menu_width - 8.0).max(8.0))
-                .max(8.0);
-            let y = menu
-                .y
-                .min((content_height - menu_height - 8.0).max(8.0))
-                .max(8.0);
+            // Center over the selected text (or the press point for a field),
+            // prefer above, and keep the panel inside the window.
+            let (placed_x, placed_y) = place_context_menu(
+                menu.anchor,
+                (menu.x, menu.y),
+                menu_width,
+                menu_height,
+                layout.width,
+                content_height,
+            );
+            if self.menu_fresh {
+                self.menu_fresh = false;
+                self.menu_x.set(placed_x);
+                self.menu_y.set(placed_y);
+            } else {
+                // A retarget glides from the painted position instead of
+                // closing and reopening the panel.
+                self.menu_x.animate_to_with(placed_x, now, MENU_MOVE);
+                self.menu_y.animate_to_with(placed_y, now, MENU_MOVE);
+            }
+            let appear = self.menu_appear.value(now);
+            let x = self.menu_x.value(now);
+            let y = self.menu_y.value(now);
+            // Fade in with a few pixels of upward slide.
+            let slide = (1.0 - appear) * 6.0;
 
             root = root.child(
                 div()
@@ -646,16 +667,23 @@ impl Render for MainView {
                     .on_mouse_down(
                         gpui::MouseButton::Left,
                         cx.listener(MainView::close_context_menu),
+                    )
+                    // A right click outside the panel re-anchors it: the panel
+                    // glides to the pointer without losing its target.
+                    .on_mouse_down(
+                        gpui::MouseButton::Right,
+                        cx.listener(MainView::move_context_menu),
                     ),
             );
 
             let mut panel = div()
                 .id("edit-context-menu")
                 .absolute()
-                .top(px(y))
+                .top(px(y + slide))
                 .left(px(x))
                 .w(px(menu_width))
                 .py(px(4.0))
+                .opacity(appear)
                 .flex()
                 .flex_col()
                 .rounded(px(6.0))
@@ -751,6 +779,10 @@ impl Render for MainView {
             || self.closing_anim.is_animating(now)
             || self.menu_anim.is_animating(now)
             || self.drawer_drag.is_dragging()
+            || (self.context_menu.is_some()
+                && (self.menu_x.is_animating(now)
+                    || self.menu_y.is_animating(now)
+                    || self.menu_appear.is_animating(now)))
             || self
                 .media_viewer
                 .as_ref()

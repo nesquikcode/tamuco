@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, DispatchPhase, Div, ElementId, FontId, FontStyle,
-    FontWeight, Hsla, ListState, LongPressEvent, PathBuilder, Pixels, Rgba, SharedString,
-    StyledText, TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window, canvas, div, ease_in_out,
-    hsla, list, point, prelude::*, px, rgba,
+    FontWeight, Hsla, ListState, LongPressEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels,
+    Rgba, SharedString, StyledText, TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window,
+    canvas, div, ease_in_out, hsla, list, point, prelude::*, px, rgba,
 };
 use uuid::Uuid;
 
@@ -1163,6 +1163,13 @@ fn message_row(
                     let selection_text = selection_text.clone();
                     let link_ranges = link_ranges.clone();
                     let layout = layout.clone();
+                    // The right-click listener below needs its own copies: the
+                    // long-press closure takes the ones above.
+                    let right_view = view.clone();
+                    let right_payload = payload.clone();
+                    let right_selection = selection_text.clone();
+                    let right_links = link_ranges.clone();
+                    let right_layout = layout.clone();
                     window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
                         if phase != DispatchPhase::Bubble || !bounds.contains(&event.start_position)
                         {
@@ -1229,11 +1236,29 @@ fn message_row(
                                     event.position,
                                 );
                                 message_selection::extend_to(chat_uuid, message_uuid, x, y, byte);
+                                // Anchor the panel over the live selection. A
+                                // press on whitespace has no painted range, so
+                                // fall back to the word under the finger (or to
+                                // the press point if that is empty too).
+                                let range = message_selection::range_for(
+                                    chat_uuid,
+                                    message_uuid,
+                                    selection_text.as_str(),
+                                )
+                                .unwrap_or_else(|| {
+                                    message_selection::word_or_link_range(
+                                        selection_text.as_str(),
+                                        &link_ranges,
+                                        byte,
+                                    )
+                                });
+                                let anchor = message_selection::selection_rect_at(&layout, range)
+                                    .filter(|rect| rect.2 > 0.5 && rect.3 > 0.5);
                                 // The menu acts on the whole trimmed text; the
                                 // copy command reads the live selection and
                                 // falls back to this payload.
                                 let _ = view.update(cx, |view, cx| {
-                                    view.open_message_context(payload.clone(), x, y, cx);
+                                    view.open_message_context(payload.clone(), x, y, anchor, cx);
                                 });
                             }
                             TouchPhase::Cancelled => {
@@ -1242,6 +1267,47 @@ fn message_row(
                                     window.refresh();
                                 }
                             }
+                        }
+                    });
+                    // Desktop right click selects the word (or link) under the
+                    // pointer and opens the same menu as an Android long press.
+                    // With a menu already open the backdrop owns the press, so
+                    // it glides the existing panel instead.
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                        if phase != DispatchPhase::Bubble
+                            || event.button != MouseButton::Right
+                            || !bounds.contains(&event.position)
+                        {
+                            return;
+                        }
+                        let opened = right_view.update(cx, |view, cx| {
+                            if view.context_menu_open() {
+                                return;
+                            }
+                            let text = right_selection.as_str();
+                            let byte = message_selection::index_at_layout(
+                                &right_layout,
+                                text,
+                                event.position,
+                            );
+                            let range =
+                                message_selection::word_or_link_range(text, &right_links, byte);
+                            let x = f32::from(event.position.x);
+                            let y = f32::from(event.position.y);
+                            message_selection::begin(
+                                chat_uuid,
+                                message_uuid,
+                                right_selection.clone(),
+                                range.start.min(byte)..range.end.max(byte),
+                                x,
+                                y,
+                            );
+                            let anchor = message_selection::selection_rect_at(&right_layout, range)
+                                .filter(|rect| rect.2 > 0.5 && rect.3 > 0.5);
+                            view.open_message_context(right_payload.clone(), x, y, anchor, cx);
+                        });
+                        if opened.is_ok() {
+                            window.refresh();
                         }
                     });
                 },

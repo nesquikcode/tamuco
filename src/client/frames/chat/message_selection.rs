@@ -18,8 +18,9 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, CursorStyle, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, MouseUpEvent,
-    Pixels, Point, Rgba, SharedString, StyledText, TextLayout, Window, fill, point, px, size,
+    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, Rgba, SharedString, StyledText, TextLayout, Window, fill, point,
+    px, size,
 };
 use uuid::Uuid;
 
@@ -283,6 +284,66 @@ pub(crate) fn index_at_layout(
     }
 }
 
+/// Window rectangle `(x, y, width, height)` of a byte range in a painted
+/// layout. A range that crosses a soft wrap or a hard line break spans the full
+/// width of the text column between the first and last rows, so one bounding
+/// rectangle covers every painted highlight.
+pub(crate) fn selection_rect(
+    layout: &TextLayout,
+    range: Range<usize>,
+) -> Option<(f32, f32, f32, f32)> {
+    let start = layout.position_for_index(range.start)?;
+    let end = layout.position_for_index(range.end)?;
+    Some(rect_from_lines(
+        start,
+        end,
+        layout.bounds(),
+        layout.line_height(),
+    ))
+}
+
+/// [`selection_rect`] against the shared layout slot. Used by a gesture that
+/// only has the row's slot, not the layout itself.
+pub(crate) fn selection_rect_at(
+    layout: &MessageTextLayout,
+    range: Range<usize>,
+) -> Option<(f32, f32, f32, f32)> {
+    let layout = layout.borrow();
+    let layout = layout.as_ref()?;
+    selection_rect(layout, range)
+}
+
+/// Bounding rectangle of two positions that start and end a selection.
+///
+/// On one row the rectangle runs from the start glyph to the end glyph. Across
+/// rows it spans the whole text column from the first row's top to the last
+/// row's bottom, which is the union of the two line rectangles.
+fn rect_from_lines(
+    start: Point<Pixels>,
+    end: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    line_height: Pixels,
+) -> (f32, f32, f32, f32) {
+    let line_height = f32::from(line_height);
+    let same_row = (f32::from(end.y) - f32::from(start.y)).abs() < 0.5;
+    if same_row {
+        let left = f32::from(start.x).min(f32::from(end.x));
+        let right = f32::from(start.x).max(f32::from(end.x));
+        return (
+            left,
+            f32::from(start.y),
+            (right - left).max(0.0),
+            line_height,
+        );
+    }
+
+    let top = f32::from(start.y).min(f32::from(end.y));
+    let bottom = f32::from(start.y).max(f32::from(end.y)) + line_height;
+    let left = f32::from(bounds.left());
+    let right = f32::from(bounds.right());
+    (left, top, (right - left).max(0.0), (bottom - top).max(0.0))
+}
+
 /// Paints the selection background under the glyphs. Copied from the composer's
 /// wrapped field: a selection crossing a soft wrap or hard line break fills the
 /// rest of the row and the start of the following rows.
@@ -453,6 +514,11 @@ impl SelectableMessageText {
                     let Some(down) = mouse_down.take() else {
                         return;
                     };
+                    // A multi-tap selects text instead of opening the link;
+                    // only the first tap of a sequence acts as a click.
+                    if event.click_count != 1 {
+                        return;
+                    }
                     if let Ok(up) = layout.index_for_position(event.position) {
                         for (index, range) in ranges.iter().enumerate() {
                             if range.contains(&down) && range.contains(&up) {
@@ -466,6 +532,42 @@ impl SelectableMessageText {
                 });
             }
             ((), mouse_down)
+        });
+    }
+
+    /// Double and triple tap selection. A tap that the window recognized as
+    /// part of a multi-tap (touch treats consecutive short taps as one gesture)
+    /// selects the word or link under the second tap, and the whole message on
+    /// the third. The menu stays a long-press and right-click affordance, so
+    /// these taps never open it.
+    fn register_taps(&self, layout: &TextLayout, hitbox: &Hitbox, window: &mut Window) {
+        let layout = layout.clone();
+        let text = self.text.clone();
+        let link_ranges = self.link_ranges.clone();
+        let chat = self.chat;
+        let message = self.message;
+        let hitbox = hitbox.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !hitbox.is_hovered(window)
+            {
+                return;
+            }
+            let count = event.click_count;
+            if count < 2 {
+                return;
+            }
+            let range = if count >= 3 {
+                0..text.len()
+            } else {
+                let byte = index_at(&layout, text.as_str(), event.position);
+                word_or_link_range(text.as_str(), &link_ranges, byte)
+            };
+            let x = f32::from(event.position.x);
+            let y = f32::from(event.position.y);
+            begin(chat, message, text.clone(), range, x, y);
+            window.refresh();
         });
     }
 }
@@ -532,6 +634,7 @@ impl Element for SelectableMessageText {
             cx,
         );
         self.register_links(id, &layout, hitbox, window);
+        self.register_taps(&layout, hitbox, window);
     }
 }
 
@@ -585,6 +688,31 @@ mod tests {
         assert_eq!(byte_to_char(text, 3), 2);
         assert_eq!(char_to_byte(text, 2), 3);
         assert_eq!(snap_boundary(text, 99), text.len());
+    }
+
+    #[test]
+    fn a_single_row_selection_rect_runs_between_glyphs() {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(100.0)));
+        let rect = rect_from_lines(
+            point(px(10.0), px(20.0)),
+            point(px(60.0), px(20.0)),
+            bounds,
+            px(18.0),
+        );
+        assert_eq!(rect, (10.0, 20.0, 50.0, 18.0));
+    }
+
+    #[test]
+    fn a_wrapped_selection_rect_covers_the_whole_column() {
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(100.0)));
+        let rect = rect_from_lines(
+            point(px(10.0), px(20.0)),
+            point(px(40.0), px(56.0)),
+            bounds,
+            px(18.0),
+        );
+        // Two rows down from the start of the first row to the end of the last.
+        assert_eq!(rect, (0.0, 20.0, 200.0, 54.0));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use gpui::{
     TouchPhase, WeakEntity, Window,
 };
 use std::path::PathBuf;
+use std::time::Instant;
 
 use crate::client::config::ClientConfig;
 use crate::client::formatting;
@@ -17,6 +18,25 @@ use crate::client::widgets::text_edit::{self, TextCursor, TextLimit};
 use crate::protocol::MAX_MESSAGE_ATTACHMENTS;
 
 use super::*;
+
+/// What a click inside a text field does, by click count.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FieldTap {
+    /// 1: place the caret under the pointer.
+    Caret,
+    /// 2: select the word under the pointer.
+    Word,
+    /// 3 or more: select the whole field.
+    All,
+}
+
+fn field_tap(click_count: usize) -> FieldTap {
+    match click_count {
+        0 | 1 => FieldTap::Caret,
+        2 => FieldTap::Word,
+        _ => FieldTap::All,
+    }
+}
 
 impl MainView {
     /// Focuses the invisible key anchor and opens the software keyboard.
@@ -242,17 +262,37 @@ impl MainView {
     }
 
     /// Left click inside a field: focus it, move the caret, open the IME.
+    /// A double click selects the word under the pointer and a triple click
+    /// selects the whole field; the caret placement is the click-1 behaviour.
     fn field_clicked(
         &mut self,
         target: EditTarget,
         index: usize,
-        _event: &gpui::MouseDownEvent,
+        event: &gpui::MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.context_menu = None;
         self.focus_field(target);
-        self.set_target_cursor(target, index);
+        match field_tap(event.click_count) {
+            FieldTap::Caret => self.set_target_cursor(target, index),
+            FieldTap::Word => {
+                self.edit_target = Some(target);
+                let _ = self.with_edit(target, |text, cursor, _, _| {
+                    let word = text_edit::word_range(text, index);
+                    *cursor = TextCursor {
+                        anchor: word.start,
+                        cursor: word.end,
+                    };
+                });
+            }
+            FieldTap::All => {
+                self.edit_target = Some(target);
+                let _ = self.with_edit(target, |text, cursor, _, _| {
+                    text_edit::select_all(text, cursor);
+                });
+            }
+        }
         self.focus_text_input(window, cx);
     }
 
@@ -300,11 +340,13 @@ impl MainView {
         if !has_selection {
             self.set_target_cursor(target, index);
         }
-        self.context_menu = Some(ContextMenuState {
-            target: MenuTarget::Field(target),
-            x: f32::from(event.position.x),
-            y: f32::from(event.position.y),
-        });
+        self.show_context_menu(
+            MenuTarget::Field(target),
+            f32::from(event.position.x),
+            f32::from(event.position.y),
+            None,
+            cx,
+        );
         self.focus_text_input(window, cx);
     }
 
@@ -321,14 +363,9 @@ impl MainView {
     ) {
         // The composer stays painted under an open dialog or media viewer. A
         // press there belongs to the top layer, not to the hidden field.
-        if self.context_menu.is_some()
-            || self.has_open_overlay()
-            || self.media_viewer.is_some()
-            || self.selected_chat.is_none()
-        {
+        if self.has_open_overlay() || self.media_viewer.is_some() || self.selected_chat.is_none() {
             return;
         }
-        self.context_menu = None;
         self.focus_field(target);
         self.edit_target = Some(target);
         let _ = self.with_edit(target, |text, cursor, _, _| {
@@ -338,38 +375,72 @@ impl MainView {
                 cursor: word.end,
             };
         });
-        self.context_menu = Some(ContextMenuState {
-            target: MenuTarget::Field(target),
-            x: f32::from(event.start_position.x),
-            y: f32::from(event.start_position.y),
-        });
+        self.show_context_menu(
+            MenuTarget::Field(target),
+            f32::from(event.start_position.x),
+            f32::from(event.start_position.y),
+            None,
+            cx,
+        );
         self.focus_text_input(window, cx);
         cx.notify();
     }
 
     /// Opens the context menu for a message bubble. `text` is the selected
     /// substring when the long press landed on a word or a link, or the whole
-    /// trimmed message when it landed on whitespace/punctuation.
+    /// trimmed message when it landed on whitespace/punctuation. `anchor` is the
+    /// window rectangle of that selection when it is measurable, so the panel
+    /// can sit over the highlighted words.
     pub(crate) fn open_message_context(
         &mut self,
         text: SharedString,
         x: f32,
         y: f32,
+        anchor: Option<WindowRect>,
         cx: &mut Context<Self>,
     ) {
-        // A press over a dialog, the media viewer or an already-open menu
-        // belongs to that top layer even though the bubble is still painted.
-        if self.context_menu.is_some()
-            || self.has_open_overlay()
-            || self.media_viewer.is_some()
-            || self.selected_chat.is_none()
-        {
+        // A press over a dialog or the media viewer belongs to that top layer
+        // even though the bubble is still painted.
+        if self.has_open_overlay() || self.media_viewer.is_some() || self.selected_chat.is_none() {
             return;
         }
+        // An already-open menu keeps its panel and glides to the new anchor
+        // instead of closing and reopening.
+        self.show_context_menu(MenuTarget::Message(text), x, y, anchor, cx);
+    }
+
+    /// Whether a context menu is currently on screen. Read by the message
+    /// gesture so a right click does not retarget it through the backdrop.
+    pub(crate) fn context_menu_open(&self) -> bool {
+        self.context_menu.is_some()
+    }
+
+    /// Shows the context menu, or retargets the one already on screen. A fresh
+    /// panel is placed and faded in by the next render; an open panel keeps its
+    /// items and glides from its painted position to the new anchor.
+    fn show_context_menu(
+        &mut self,
+        target: MenuTarget,
+        x: f32,
+        y: f32,
+        anchor: Option<WindowRect>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.context_menu.is_none() {
+            let now = Instant::now();
+            self.menu_fresh = true;
+            // Seed at the press point; the render snaps the panel to its
+            // placed position before the appearance tween becomes visible.
+            self.menu_x.set(x);
+            self.menu_y.set(y);
+            self.menu_appear.set(0.0);
+            self.menu_appear.animate_to_with(1.0, now, MENU_APPEAR);
+        }
         self.context_menu = Some(ContextMenuState {
-            target: MenuTarget::Message(text),
+            target,
             x,
             y,
+            anchor,
         });
         cx.notify();
     }
@@ -581,6 +652,8 @@ impl MainView {
         let Some(menu) = self.context_menu.take() else {
             return;
         };
+        self.menu_fresh = false;
+        self.menu_appear.set(0.0);
         let target = match menu.target {
             MenuTarget::Field(target) => {
                 match command {
@@ -638,9 +711,36 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         if self.context_menu.take().is_some() {
+            self.menu_fresh = false;
+            self.menu_appear.set(0.0);
             chat::message_selection::clear();
             cx.notify();
         }
+    }
+
+    /// Right click outside an open menu: glide the panel to the press point
+    /// instead of closing and reopening it. The target and its selection stay
+    /// unchanged, so only the position moves.
+    pub(super) fn move_context_menu(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(menu) = self.context_menu.as_mut() else {
+            return;
+        };
+        let x = f32::from(event.position.x);
+        let y = f32::from(event.position.y);
+        menu.x = x;
+        menu.y = y;
+        // A bubble menu re-centers on the pointer; a field menu keeps its
+        // left-aligned press-point behaviour.
+        menu.anchor = match &menu.target {
+            MenuTarget::Field(_) => None,
+            MenuTarget::Message(_) => Some((x, y, 0.0, 0.0)),
+        };
+        cx.notify();
     }
 
     /// Ctrl+V of files, and the file picker, share this queueing path.
@@ -801,6 +901,16 @@ mod tests {
     fn long_press_outside_the_element_is_ignored() {
         assert!(!accepts_long_press(TouchPhase::Started, false));
         assert!(!accepts_long_press(TouchPhase::Ended, false));
+    }
+
+    #[test]
+    fn click_count_maps_to_caret_word_and_select_all() {
+        assert_eq!(field_tap(0), FieldTap::Caret);
+        assert_eq!(field_tap(1), FieldTap::Caret);
+        assert_eq!(field_tap(2), FieldTap::Word);
+        assert_eq!(field_tap(3), FieldTap::All);
+        // Further taps keep selecting everything instead of wrapping around.
+        assert_eq!(field_tap(4), FieldTap::All);
     }
 }
 

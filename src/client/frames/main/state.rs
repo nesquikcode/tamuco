@@ -117,6 +117,10 @@ impl MainView {
             recovery_cursor: TextCursor::default(),
             edit_target: None,
             context_menu: None,
+            menu_x: Tween::new(0.0),
+            menu_y: Tween::new(0.0),
+            menu_appear: Tween::new(0.0),
+            menu_fresh: false,
             message_attachments: Vec::new(),
             message_error: None,
             message_list,
@@ -156,6 +160,10 @@ impl MainView {
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
             || self.chat_slide.is_animating(now)
+            || (self.context_menu.is_some()
+                && (self.menu_x.is_animating(now)
+                    || self.menu_y.is_animating(now)
+                    || self.menu_appear.is_animating(now)))
             || self
                 .media_viewer
                 .as_ref()
