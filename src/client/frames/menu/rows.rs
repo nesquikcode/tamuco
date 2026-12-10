@@ -43,6 +43,10 @@ pub(super) fn options(theme: &Theme, cx: &mut Context<MainView>) -> Div {
             option_row("menu-memory", "Memory", MenuIcon::Memory, theme)
                 .on_click(cx.listener(MainView::menu_open_memory)),
         )
+        .child(
+            option_row("menu-plugins", "Плагины", MenuIcon::Plugins, theme)
+                .on_click(cx.listener(MainView::menu_open_plugins)),
+        )
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +55,7 @@ enum MenuIcon {
     Server,
     Appearance,
     Memory,
+    Plugins,
 }
 
 fn option_row(
@@ -253,6 +258,58 @@ fn menu_icon(icon: MenuIcon, color: Rgba, size: f32) -> Div {
                         .rounded(px(size * 0.10))
                         .border_1()
                         .border_color(color),
+                )
+        }
+        // A plug: body with two prongs above and a short cord below.
+        MenuIcon::Plugins => {
+            let body_w = size * 0.56;
+            let body_h = size * 0.48;
+            let body_x = (size - body_w) / 2.0;
+            let body_y = size * 0.30;
+            let prong = size * 0.09;
+            div()
+                .flex_shrink_0()
+                .relative()
+                .size(px(size))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(size * 0.10))
+                        .left(px(body_x + body_w * 0.18))
+                        .w(px(prong))
+                        .h(px(size * 0.24))
+                        .rounded(px(prong / 2.0))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(size * 0.10))
+                        .left(px(body_x + body_w * 0.64))
+                        .w(px(prong))
+                        .h(px(size * 0.24))
+                        .rounded(px(prong / 2.0))
+                        .bg(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(body_y))
+                        .left(px(body_x))
+                        .w(px(body_w))
+                        .h(px(body_h))
+                        .rounded(px(size * 0.12))
+                        .border_1()
+                        .border_color(color),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(size * 0.04))
+                        .left(px(size * 0.46))
+                        .w(px(size * 0.08))
+                        .h(px(size * 0.18))
+                        .bg(color),
                 )
         }
     }

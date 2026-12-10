@@ -1,5 +1,5 @@
-//! Plugins section of the appearance page: the native modules this build
-//! loaded and the declarative blocks they contribute.
+//! Plugins page: the native modules this build loaded and the declarative
+//! blocks they contribute.
 //!
 //! The section is read-only besides the plugin's own buttons: loading is
 //! controlled by `plugins.enabled` in the config file, which this page never
@@ -15,8 +15,29 @@ use crate::client::plugins::{PluginHost, SettingsRow};
 use crate::client::theme::Theme;
 use crate::protocol::plugin::PluginManifest;
 
-/// Rendered below the theme colors: one block per loaded plugin plus whatever
-/// settings sections the plugin declares.
+/// Standalone Plugins page: the same blocks the appearance page used to show,
+/// now reachable from its own drawer entry.
+pub(super) fn plugins_body(
+    plugins: &PluginsConfig,
+    host: &PluginHost,
+    config_path: &Path,
+    theme: &Theme,
+    cx: &mut Context<MainView>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(note(
+            "Плагины загружаются при запуске клиента. Включение и каталог задаются в файле конфигурации."
+                .to_string(),
+            theme,
+        ))
+        .child(plugins_section(plugins, host, config_path, theme, cx))
+}
+
+/// One block per loaded plugin plus whatever settings sections the plugin
+/// declares.
 pub(super) fn plugins_section(
     plugins: &PluginsConfig,
     host: &PluginHost,
@@ -24,17 +45,7 @@ pub(super) fn plugins_section(
     theme: &Theme,
     cx: &mut Context<MainView>,
 ) -> Div {
-    let mut section = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .pt(px(theme.metrics.small_spacing))
-        .child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
-                .child("Плагины"),
-        );
+    let mut section = div().flex().flex_col().gap(px(2.0));
 
     if !plugins.enabled {
         return section.child(note(disabled_hint(config_path), theme));

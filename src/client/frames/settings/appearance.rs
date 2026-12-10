@@ -9,19 +9,16 @@ use crate::client::config::WindowBackground;
 use crate::client::frames::main::{
     EditTarget, MainView, field_activate, field_context, field_drag,
 };
-use crate::client::plugins::PluginHost;
 use crate::client::theme::{Theme, parse_hex_color};
 use crate::client::widgets::text_input::TextField;
 
 use super::page::info_row;
-use super::plugins::plugins_section;
 use super::theme::{ThemeEditDraft, field_label};
 
 pub(super) fn appearance_body(
     config: &ClientConfig,
     theme: &Theme,
     edit: Option<&ThemeEditDraft>,
-    plugins: &PluginHost,
     cx: &mut Context<MainView>,
 ) -> Div {
     let mut body = div()
@@ -123,14 +120,6 @@ pub(super) fn appearance_body(
             );
         }
     }
-
-    body = body.child(plugins_section(
-        &config.plugins,
-        plugins,
-        config.config_path(),
-        theme,
-        cx,
-    ));
 
     body
 }

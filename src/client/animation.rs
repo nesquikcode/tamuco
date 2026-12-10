@@ -15,6 +15,7 @@ pub enum Easing {
     EaseOutCubic,
     EaseInOutCubic,
     EaseOutQuint,
+    EaseOutQuad,
 }
 
 impl Easing {
@@ -32,6 +33,7 @@ impl Easing {
                 }
             }
             Self::EaseOutQuint => 1.0 - (1.0 - progress).powi(5),
+            Self::EaseOutQuad => 1.0 - (1.0 - progress).powi(2),
         }
     }
 }
@@ -103,6 +105,54 @@ impl Tween {
         self.to = target;
         self.started_at = now;
         self.spec = spec;
+    }
+
+    /// Animates to `target` while keeping the current vertical speed.
+    ///
+    /// A gesture that is released mid-flight must not stop before the tween
+    /// takes over, so the new curve starts with the same slope the value had on
+    /// the last painted frame. The quadratic ease-out `p(s) = 2s - s^2` moves
+    /// `2 * delta` per unit of normalized time; choosing `duration =
+    /// 2 * |delta| / |velocity|` therefore matches `velocity` exactly at
+    /// `s = 0`.
+    ///
+    /// `velocity` is in value units per second and only used when it points
+    /// towards the target. Otherwise, or when the matched duration would be
+    /// longer than `spec.duration`, the value eases out with `spec` instead.
+    pub fn settle_to(&mut self, target: f32, now: Instant, velocity: f32, spec: AnimationSpec) {
+        let from = self.value(now);
+        let delta = target - from;
+
+        if delta.abs() <= f32::EPSILON {
+            self.set(target);
+            return;
+        }
+
+        // Only momentum that continues towards the target can be matched; a
+        // release moving away from it would otherwise start backwards.
+        if velocity.is_finite() && velocity * delta > 0.0 {
+            let seconds = 2.0 * delta.abs() / velocity.abs();
+            if seconds.is_finite() {
+                let mut duration = Duration::from_secs_f32(seconds);
+                // A very fast flick resolves in well under a frame; keep the
+                // motion visible instead of teleporting.
+                const MIN_SETTLE: Duration = Duration::from_millis(40);
+                if duration < MIN_SETTLE {
+                    duration = MIN_SETTLE;
+                }
+                if duration <= spec.duration {
+                    self.from = from;
+                    self.to = target;
+                    self.started_at = now;
+                    self.spec = AnimationSpec::new(duration, Easing::EaseOutQuad);
+                    return;
+                }
+            }
+        }
+
+        // Falling back keeps a non-zero start slope because callers pass an
+        // ease-out spec for releases.
+        self.animate_to_with(target, now, spec);
     }
 
     /// Jumps to `value` without animating.
@@ -183,5 +233,43 @@ mod tests {
 
         assert_eq!(tween.value(now), 1.0);
         assert!(!tween.is_animating(now));
+    }
+
+    #[test]
+    fn settle_continues_at_the_release_velocity() {
+        let now = Instant::now();
+        let mut tween = Tween::new(0.0);
+        tween.settle_to(
+            1.0,
+            now,
+            2.0,
+            AnimationSpec::new(Duration::from_millis(1200), Easing::EaseOutCubic),
+        );
+
+        // No dead frame: the first millisecond already moves by v * t.
+        assert_eq!(tween.value(now), 0.0);
+        let after_1ms = tween.value(now + Duration::from_millis(1));
+        assert!((after_1ms - 0.002).abs() < 1e-4, "value was {after_1ms}");
+
+        let mut previous = after_1ms;
+        for step in 2..=10 {
+            let value = tween.value(now + Duration::from_millis(step));
+            assert!(value > previous, "motion stalled at {step} ms");
+            previous = value;
+        }
+        assert!((tween.value(now + Duration::from_secs(1)) - 1.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn settle_falls_back_when_momentum_points_away() {
+        let now = Instant::now();
+        let mut tween = Tween::new(0.5);
+        let spec = AnimationSpec::new(Duration::from_millis(100), Easing::EaseOutCubic);
+        tween.settle_to(0.0, now, 3.0, spec);
+
+        // The eased fallback still leaves immediately instead of waiting.
+        let after_1ms = tween.value(now + Duration::from_millis(1));
+        assert!(after_1ms < 0.5, "value was {after_1ms}");
+        assert!((tween.value(now + spec.duration) - 0.0).abs() < f32::EPSILON);
     }
 }

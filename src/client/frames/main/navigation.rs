@@ -319,11 +319,16 @@ impl MainView {
                 };
                 self.drawer_drag = DrawerDrag::default();
                 if claimed {
-                    // Settle through the shared slide tween, so the tail of
-                    // the motion matches the tap path exactly.
-                    let open =
-                        drawer_swipe_settles_open(self.menu_anim.value(now), velocity, panel_width);
-                    self.set_menu_open(open);
+                    // Settle through the shared slide tween, handing the
+                    // finger's speed over so the motion has no pause.
+                    let progress = self.menu_anim.value(now);
+                    let open = drawer_swipe_settles_open(progress, velocity, panel_width);
+                    let progress_velocity = if panel_width > 0.0 {
+                        velocity * DRAWER_SWIPE_GAIN / panel_width
+                    } else {
+                        0.0
+                    };
+                    self.set_menu_open_settle(open, progress_velocity);
                     if open {
                         crate::client::update::recheck_if_installing();
                     }
@@ -389,8 +394,11 @@ impl MainView {
             self.message_draft.clear();
             self.message_formatting.clear();
             self.message_cursor = TextCursor::default();
+            self.message_scroll.reset();
             self.message_attachments.clear();
             self.message_error = None;
+            self.chat_info = None;
+            self.chat_info_anim.set(0.0);
             self.media_viewer = None;
             self.stop_audio();
         }
@@ -415,9 +423,12 @@ impl MainView {
         self.message_draft.clear();
         self.message_formatting.clear();
         self.message_cursor = TextCursor::default();
+        self.message_scroll.reset();
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;
+        self.chat_info = None;
+        self.chat_info_anim.set(0.0);
         self.media_viewer = None;
         self.stop_audio();
         self.begin_chat_close();

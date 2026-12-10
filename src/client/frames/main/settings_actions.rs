@@ -22,6 +22,18 @@ impl MainView {
         );
     }
 
+    /// Settles the drawer after a pan release without dropping the finger's
+    /// speed: `velocity` is the progress speed at the moment of release.
+    pub(super) fn set_menu_open_settle(&mut self, open: bool, velocity: f32) {
+        self.menu_open = open;
+        self.menu_anim.settle_to(
+            if open { 1.0 } else { 0.0 },
+            Instant::now(),
+            velocity,
+            AnimationSpec::new(SLIDE_DURATION, Easing::EaseOutCubic),
+        );
+    }
+
     pub fn toggle_menu(
         &mut self,
         _event: &gpui::ClickEvent,
@@ -110,6 +122,16 @@ impl MainView {
     ) {
         self.set_menu_open(false);
         self.open_settings_page_now(SettingsPage::Memory, window, cx);
+    }
+
+    pub fn menu_open_plugins(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_menu_open(false);
+        self.open_settings_page_now(SettingsPage::Plugins, window, cx);
     }
 
     /// Toggles the panel from the drawer's Debug section. The drawer stays

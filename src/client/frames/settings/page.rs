@@ -11,12 +11,14 @@ use crate::client::theme::Theme;
 
 use super::appearance::appearance_body;
 use super::memory::{CacheView, memory_body};
+use super::plugins::plugins_body;
 use super::theme::ThemeEditDraft;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsPage {
     Appearance,
     Memory,
+    Plugins,
 }
 
 impl SettingsPage {
@@ -24,6 +26,7 @@ impl SettingsPage {
         match self {
             Self::Appearance => "Theme & appearance",
             Self::Memory => "Memory",
+            Self::Plugins => "Плагины",
         }
     }
 }
@@ -52,8 +55,11 @@ pub fn overlay(
     };
 
     let body = match page {
-        SettingsPage::Appearance => appearance_body(config, theme, edit, plugins, cx),
+        SettingsPage::Appearance => appearance_body(config, theme, edit, cx),
         SettingsPage::Memory => memory_body(config, theme, error, cache, cx),
+        SettingsPage::Plugins => {
+            plugins_body(&config.plugins, plugins, config.config_path(), theme, cx)
+        }
     };
 
     let panel = div()
