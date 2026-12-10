@@ -3,7 +3,7 @@
 use gpui::{
     Context, DispatchPhase, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, WeakEntity, Window,
 };
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 use crate::client::config::ClientConfig;
@@ -22,10 +22,23 @@ const DRAWER_SWIPE_SLOP: f32 = 8.0;
 /// clearly vertical list scroll (vertical travel longer than horizontal) keeps
 /// scrolling.
 const DRAWER_SWIPE_AXIS_RATIO: f32 = 1.0;
-/// Released drawer progress at or above which the drawer settles open. Below
-/// half lets a short follow-through open the drawer instead of snapping it
-/// back, which keeps the gesture feeling controllable.
-const DRAWER_SWIPE_SETTLE: f32 = 0.4;
+/// Sensitivity gain applied to finger travel before it maps onto panel
+/// progress. Above `1.0` a light swipe moves the drawer further than the
+/// finger, so a short gesture opens it as far as the user expects.
+const DRAWER_SWIPE_GAIN: f32 = 1.35;
+/// How far the release motion is projected into the future, in seconds. A fast
+/// flick coasts this long after the finger lifts.
+const DRAWER_FLING_SECONDS: f32 = 0.2;
+/// Horizontal release speed (pixels per second) above which the pan counts as
+/// a flick and settles in the direction of the flick regardless of progress.
+const DRAWER_FLING_VELOCITY: f32 = 700.0;
+/// Projected progress at or above which a released drawer settles open.
+const DRAWER_FLING_SETTLE: f32 = 0.5;
+/// Release velocity only considers samples younger than this, so a pause
+/// before lifting the finger kills the fling.
+const DRAWER_VELOCITY_WINDOW: Duration = Duration::from_millis(100);
+/// Number of recent pan samples kept to estimate release velocity.
+const DRAWER_VELOCITY_SAMPLES: usize = 4;
 
 /// A touch pan over the mobile chat list that is driving the settings drawer.
 ///
@@ -33,7 +46,7 @@ const DRAWER_SWIPE_SETTLE: f32 = 0.4;
 /// produce, not through [`gpui::TouchDragEvent`]: this GPUI version offers the
 /// touch drag only at the contact's first sample, and claiming it there turns
 /// every tap and vertical list scroll on the chat list into a drag.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct DrawerDrag {
     /// Whether a pan is being tracked, claimed or still inside the slop.
     active: bool,
@@ -45,6 +58,25 @@ pub(crate) struct DrawerDrag {
     /// Finger travel at the moment the drawer started following. `None` while
     /// the pan is inside the slop or was rejected by the axis test.
     claimed_at: Option<f32>,
+    /// Recent `(time, travel_x)` samples for release velocity, oldest entry
+    /// overwritten first.
+    samples: [Option<(Instant, f32)>; DRAWER_VELOCITY_SAMPLES],
+    /// Next slot in `samples` to write.
+    sample_next: usize,
+}
+
+impl Default for DrawerDrag {
+    fn default() -> Self {
+        Self {
+            active: false,
+            travel_x: 0.0,
+            travel_y: 0.0,
+            from: 0.0,
+            claimed_at: None,
+            samples: [None; DRAWER_VELOCITY_SAMPLES],
+            sample_next: 0,
+        }
+    }
 }
 
 impl DrawerDrag {
@@ -52,6 +84,19 @@ impl DrawerDrag {
     /// uses this to keep painting while the drag runs.
     pub(crate) fn is_dragging(&self) -> bool {
         self.claimed_at.is_some()
+    }
+
+    /// Stores the current travel at `now` as a velocity sample, overwriting the
+    /// oldest slot once the ring is full.
+    fn record_sample(&mut self, now: Instant) {
+        self.samples[self.sample_next] = Some((now, self.travel_x));
+        self.sample_next = (self.sample_next + 1) % DRAWER_VELOCITY_SAMPLES;
+    }
+
+    /// Filled velocity samples, in no particular order. The velocity helper
+    /// only needs the oldest and newest recent sample.
+    fn velocity_samples(&self) -> Vec<(Instant, f32)> {
+        self.samples.iter().flatten().copied().collect()
     }
 }
 
@@ -77,10 +122,65 @@ fn drawer_swipe_claim(dx: f32, dy: f32) -> Option<bool> {
     Some(dx > 0.0)
 }
 
-/// Where a released drawer pan settles: past the tuned threshold the drawer
-/// keeps the direction the finger was going, otherwise it returns to its edge.
-fn drawer_swipe_settles_open(progress: f32) -> bool {
-    progress >= DRAWER_SWIPE_SETTLE
+/// Drawer progress after `finger_travel` pixels past the claim point. The
+/// sensitivity gain makes a light swipe move the drawer further than the
+/// finger; the result stays inside `0..=1`.
+fn drawer_swipe_progress(from: f32, finger_travel: f32, panel_width: f32) -> f32 {
+    let from = from.clamp(0.0, 1.0);
+    if panel_width <= 0.0 {
+        return from;
+    }
+    (from + finger_travel * DRAWER_SWIPE_GAIN / panel_width).clamp(0.0, 1.0)
+}
+
+/// Drawer progress projected forward from a release at `velocity` pixels per
+/// second, so a fast flick counts as if the finger kept going.
+fn drawer_swipe_projection(progress: f32, velocity: f32, panel_width: f32) -> f32 {
+    if panel_width <= 0.0 {
+        return progress;
+    }
+    progress + velocity * DRAWER_FLING_SECONDS / panel_width
+}
+
+/// Horizontal finger velocity (pixels per second) over the recent samples.
+/// Samples older than `window` are ignored, so a pause before lifting the
+/// finger yields `0` and kills the fling.
+fn drawer_swipe_velocity(samples: &[(Instant, f32)], now: Instant, window: Duration) -> f32 {
+    let mut oldest: Option<(Instant, f32)> = None;
+    let mut newest: Option<(Instant, f32)> = None;
+    for &(at, travel) in samples {
+        if now.checked_duration_since(at).unwrap_or_default() > window {
+            continue;
+        }
+        if oldest.map_or(true, |(seen, _)| at < seen) {
+            oldest = Some((at, travel));
+        }
+        if newest.map_or(true, |(seen, _)| at > seen) {
+            newest = Some((at, travel));
+        }
+    }
+    let (Some((first_at, first_x)), Some((last_at, last_x))) = (oldest, newest) else {
+        return 0.0;
+    };
+    let elapsed = last_at
+        .checked_duration_since(first_at)
+        .unwrap_or_default()
+        .as_secs_f32();
+    if elapsed <= f32::EPSILON {
+        return 0.0;
+    }
+    (last_x - first_x) / elapsed
+}
+
+/// Where a released drawer pan settles: a fast flick wins in its own direction
+/// (a flick into the edge the drawer already occupies is a no-op that keeps it
+/// there), otherwise the projected progress decides.
+fn drawer_swipe_settles_open(progress: f32, velocity: f32, panel_width: f32) -> bool {
+    let progress = progress.clamp(0.0, 1.0);
+    if velocity.abs() >= DRAWER_FLING_VELOCITY {
+        return velocity > 0.0;
+    }
+    drawer_swipe_projection(progress, velocity, panel_width) >= DRAWER_FLING_SETTLE
 }
 
 /// Registers the window listener that turns a touch pan over `panel` into a
@@ -176,13 +276,15 @@ impl MainView {
                     self.drawer_drag = DrawerDrag::default();
                     return;
                 }
+                let now = Instant::now();
                 self.drawer_drag = DrawerDrag {
                     active: true,
                     travel_x: dx,
                     travel_y: dy,
-                    from: self.menu_anim.value(Instant::now()).clamp(0.0, 1.0),
-                    claimed_at: None,
+                    from: self.menu_anim.value(now).clamp(0.0, 1.0),
+                    ..DrawerDrag::default()
                 };
+                self.drawer_drag.record_sample(now);
                 self.advance_drawer_drag(panel_width, window, cx);
             }
             TouchPhase::Moved => {
@@ -191,6 +293,7 @@ impl MainView {
                 }
                 self.drawer_drag.travel_x += dx;
                 self.drawer_drag.travel_y += dy;
+                self.drawer_drag.record_sample(Instant::now());
                 self.advance_drawer_drag(panel_width, window, cx);
             }
             TouchPhase::Ended | TouchPhase::Cancelled => {
@@ -198,14 +301,28 @@ impl MainView {
                 if phase == TouchPhase::Ended && self.drawer_drag.active {
                     self.drawer_drag.travel_x += dx;
                     self.drawer_drag.travel_y += dy;
+                    self.drawer_drag.record_sample(Instant::now());
                     self.advance_drawer_drag(panel_width, window, cx);
                 }
+                let now = Instant::now();
                 let claimed = self.drawer_drag.is_dragging();
+                // Measure the flick before clearing the drag. Cancellation has
+                // no release velocity, so it settles by progress alone.
+                let velocity = if claimed && phase == TouchPhase::Ended {
+                    drawer_swipe_velocity(
+                        &self.drawer_drag.velocity_samples(),
+                        now,
+                        DRAWER_VELOCITY_WINDOW,
+                    )
+                } else {
+                    0.0
+                };
                 self.drawer_drag = DrawerDrag::default();
                 if claimed {
                     // Settle through the shared slide tween, so the tail of
                     // the motion matches the tap path exactly.
-                    let open = drawer_swipe_settles_open(self.menu_anim.value(Instant::now()));
+                    let open =
+                        drawer_swipe_settles_open(self.menu_anim.value(now), velocity, panel_width);
                     self.set_menu_open(open);
                     if open {
                         crate::client::update::recheck_if_installing();
@@ -257,9 +374,12 @@ impl MainView {
             .drawer_drag
             .claimed_at
             .unwrap_or(self.drawer_drag.travel_x);
-        let progress =
-            self.drawer_drag.from + (self.drawer_drag.travel_x - claimed_at) / panel_width;
-        self.menu_anim.set(progress.clamp(0.0, 1.0));
+        let progress = drawer_swipe_progress(
+            self.drawer_drag.from,
+            self.drawer_drag.travel_x - claimed_at,
+            panel_width,
+        );
+        self.menu_anim.set(progress);
         cx.notify();
     }
 
@@ -403,12 +523,86 @@ mod tests {
 
     #[test]
     fn a_released_pan_settles_to_the_nearer_edge() {
-        assert!(!drawer_swipe_settles_open(0.0));
-        assert!(!drawer_swipe_settles_open(0.39));
-        // A short follow-through past the new threshold keeps the drawer open
-        // instead of snapping it back.
-        assert!(drawer_swipe_settles_open(0.4));
-        assert!(drawer_swipe_settles_open(1.0));
+        // A stationary release with no velocity settles by raw progress,
+        // projected to the same value.
+        assert!(!drawer_swipe_settles_open(0.0, 0.0, 300.0));
+        assert!(!drawer_swipe_settles_open(0.49, 0.0, 300.0));
+        assert!(drawer_swipe_settles_open(0.5, 0.0, 300.0));
+        assert!(drawer_swipe_settles_open(1.0, 0.0, 300.0));
+    }
+
+    #[test]
+    fn the_gain_makes_light_swipes_move_further() {
+        // 100 px of finger travel on a 300 px panel now moves it 135 px worth.
+        let progress = drawer_swipe_progress(0.0, 100.0, 300.0);
+        assert!((progress - 0.45).abs() < 1e-4, "progress was {progress}");
+        // Starting from a partially open drawer keeps the offset.
+        let progress = drawer_swipe_progress(0.5, 30.0, 300.0);
+        assert!((progress - 0.635).abs() < 1e-4, "progress was {progress}");
+        // The result is always clamped to the panel.
+        assert_eq!(drawer_swipe_progress(0.0, 10_000.0, 300.0), 1.0);
+        assert_eq!(drawer_swipe_progress(0.0, -10_000.0, 300.0), 0.0);
+        // A zero-width panel never divides.
+        assert_eq!(drawer_swipe_progress(0.3, 50.0, 0.0), 0.3);
+    }
+
+    #[test]
+    fn releasing_projects_the_finger_velocity_forward() {
+        // 600 px/s over 0.2 s adds 120 px, i.e. 0.4 of a 300 px panel.
+        let projected = drawer_swipe_projection(0.1, 600.0, 300.0);
+        assert!((projected - 0.5).abs() < 1e-4, "projected was {projected}");
+        // No velocity means no projection.
+        let projected = drawer_swipe_projection(0.2, 0.0, 300.0);
+        assert!((projected - 0.2).abs() < 1e-5, "projected was {projected}");
+    }
+
+    #[test]
+    fn release_velocity_only_counts_recent_samples() {
+        let base = Instant::now();
+        // Samples 20 ms apart, 20 px each: about 1000 px/s.
+        let samples = [
+            (base, 0.0),
+            (base + Duration::from_millis(20), 20.0),
+            (base + Duration::from_millis(40), 40.0),
+        ];
+        let now = base + Duration::from_millis(45);
+        let velocity = drawer_swipe_velocity(&samples, now, Duration::from_millis(100));
+        assert!((velocity - 1000.0).abs() < 50.0, "velocity was {velocity}");
+        // A pause before lifting: every sample is stale, so no fling.
+        let stale_now = base + Duration::from_millis(300);
+        assert_eq!(
+            drawer_swipe_velocity(&samples, stale_now, Duration::from_millis(100)),
+            0.0
+        );
+        // A single recent sample cannot measure a velocity either.
+        let lonely_now = base + Duration::from_millis(45);
+        assert_eq!(
+            drawer_swipe_velocity(&samples[..1], lonely_now, Duration::from_millis(100)),
+            0.0
+        );
+    }
+
+    #[test]
+    fn flicks_settle_in_their_own_direction() {
+        // A rightward flick opens even from a short progress.
+        assert!(drawer_swipe_settles_open(0.1, 900.0, 300.0));
+        // A leftward flick closes even from a high progress.
+        assert!(!drawer_swipe_settles_open(0.9, -900.0, 300.0));
+        // A flick into the edge the drawer already occupies is a no-op that
+        // keeps the current state.
+        assert!(drawer_swipe_settles_open(1.0, 900.0, 300.0));
+        assert!(!drawer_swipe_settles_open(0.0, -900.0, 300.0));
+    }
+
+    #[test]
+    fn slow_releases_settle_by_the_projected_progress() {
+        // A slow short drag on a 300 px panel projects below half: snap back.
+        assert!(!drawer_swipe_settles_open(0.2, 100.0, 300.0));
+        // Just under half with a helpful projection crosses the threshold.
+        assert!(drawer_swipe_settles_open(0.45, 100.0, 300.0));
+        // Below the flick speed the raw direction is not enough: raw progress
+        // decides, not the sign of a slow release.
+        assert!(!drawer_swipe_settles_open(0.1, 500.0, 300.0));
     }
 
     #[test]
