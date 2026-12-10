@@ -265,6 +265,10 @@ impl NetState {
     }
 
     /// Inserts or refreshes one chat, keeping the server's order.
+    ///
+    /// This is additive: a live single-chat push (or the `NewChat` echo of a
+    /// creation) must never be interpreted as a complete list, so it cannot
+    /// remove other chats. Only [`Self::store_chats`] reconciles a full list.
     pub fn store_chat(&self, server_index: usize, chat: ClientChat) {
         let hashes = chat_file_hashes(&chat);
         {
@@ -283,22 +287,68 @@ impl NetState {
         self.bump_revision();
     }
 
-    /// Merges a fetched chat list into the local cache.
+    /// Replaces the cached chat list with the server's authoritative
+    /// `ChatList` and purges every chat the server no longer returns.
+    ///
+    /// Reconciliation rule: a chat absent from the incoming list is removed
+    /// from memory (list, messages, preview, history state, queued history
+    /// requests) and its per-chat history file is deleted. The only exception
+    /// is the chat a pending creation is about: the list snapshot may have been
+    /// produced before the create committed, so that one keeps its place until
+    /// the next full list. Unrelated chats are reconciled even while a creation
+    /// is pending. Shared attachment blobs under `cache/` are never deleted
+    /// because several chats (or servers) can reference the same digest.
+    /// `store_chat` stays additive for live single-chat updates; only a complete
+    /// `ChatList` reconciles.
     pub fn store_chats(&self, server_index: usize, incoming: Vec<ClientChat>) {
+        // The create request was sent before the server allocated a UUID, so
+        // the chosen name is the only stable link to the echoed chat.
+        let pending_create = self
+            .chat_creates
+            .lock()
+            .unwrap()
+            .get(&server_index)
+            .cloned();
+
         let mut hashes = Vec::new();
+        let mut removed = Vec::new();
         {
             let mut chats = self.chats.lock().unwrap();
-            let list = Arc::make_mut(chats.entry(server_index).or_default());
+            let previous = chats.get(&server_index).cloned().unwrap_or_default();
+
+            let mut next: Vec<ClientChat> = Vec::with_capacity(incoming.len());
             for chat in incoming {
                 hashes.extend(chat_file_hashes(&chat));
-                if let Some(existing) = list.iter_mut().find(|existing| existing.uuid == chat.uuid)
+                // The wire list should be unique; keep the first occurrence.
+                if next.iter().any(|kept| kept.uuid == chat.uuid) {
+                    continue;
+                }
+                next.push(chat);
+            }
+
+            for chat in previous.iter() {
+                if next.iter().any(|kept| kept.uuid == chat.uuid) {
+                    continue;
+                }
+                if let Some(request) = &pending_create
+                    && matches_pending_create(chat, request)
                 {
-                    *existing = chat;
+                    // The list may predate the create the server is still
+                    // committing; keep the chat until the next full list.
+                    hashes.extend(chat_file_hashes(chat));
+                    next.push(chat.clone());
                 } else {
-                    list.push(chat);
+                    removed.push(chat.uuid);
                 }
             }
+
+            chats.insert(server_index, Arc::new(next));
         }
+
+        for chat in removed {
+            self.purge_chat(server_index, chat);
+        }
+
         hashes.sort();
         hashes.dedup();
         for hash in hashes {
@@ -306,6 +356,43 @@ impl NetState {
         }
         self.save_chats(server_index);
         self.bump_revision();
+    }
+
+    /// Drops every cached trace of a chat the server stopped listing.
+    ///
+    /// Blobs under `cache/` stay: an attachment digest is shared by every chat
+    /// that references it, so removing one chat must not delete the bytes of
+    /// another. Only the per-chat `<uuid>.bin` history file is owned here.
+    fn purge_chat(&self, server_index: usize, chat: Uuid) {
+        self.chat_messages
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.chat_previews
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.history_states
+            .lock()
+            .unwrap()
+            .remove(&(server_index, chat));
+        self.history_requests
+            .lock()
+            .unwrap()
+            .retain(|request| !(request.server_index == server_index && request.chat == chat));
+
+        let Some(dir) = self.server_cache_dir(server_index) else {
+            return;
+        };
+        let path = dir.join(format!("{chat}.bin"));
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::client::path_cache::record(&path, false),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => eprintln!(
+                "tamuco: failed to remove stale chat cache '{}': {err}",
+                path.display()
+            ),
+            Err(_) => {}
+        }
     }
 
     /// Applies a live member avatar update and fetches the new image.
@@ -592,6 +679,22 @@ impl NetState {
             reason,
         });
         self.bump_revision();
+    }
+}
+
+/// Whether a locally known chat is the one a pending creation is about.
+///
+/// A create request carries no UUID because the server allocates it, so the
+/// name the user chose is the only stable link between the request and a chat
+/// learned before the echo. The server only trims the name and the client
+/// truncates it before sending, so the comparison is exact.
+fn matches_pending_create(chat: &ClientChat, request: &ChatCreateRequest) -> bool {
+    match request.unique_name.as_deref() {
+        Some(unique) => chat
+            .unique_name
+            .as_deref()
+            .is_some_and(|value| value.eq_ignore_ascii_case(unique)),
+        None => chat.name.trim() == request.name.trim(),
     }
 }
 

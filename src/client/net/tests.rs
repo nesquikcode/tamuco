@@ -98,6 +98,16 @@ fn chat_row(chat: Uuid, name: &str) -> ClientChat {
     }
 }
 
+fn chat_create_request(name: &str) -> ChatCreateRequest {
+    ChatCreateRequest {
+        name: name.to_string(),
+        unique_name: None,
+        description: None,
+        avatar_sha256: None,
+        members: Vec::new(),
+    }
+}
+
 #[test]
 fn outbox_retries_until_confirmed() {
     let net = test_net();
@@ -670,6 +680,120 @@ fn chat_create_retries_until_finish() {
     net.finish_chat_create(0);
     assert!(!net.pending_chat_create(0));
     assert!(net.chat_create_error(0).is_none());
+}
+
+#[test]
+fn full_chat_list_removes_chats_the_server_no_longer_has() {
+    let cache = std::env::temp_dir().join(format!("tamuco-reconcile-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let server = ServerConfig {
+        name: "test".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 1234,
+        ..Default::default()
+    };
+    let net = test_net_with_cache(cache.clone());
+    net.configs.lock().unwrap().push(server);
+
+    let kept = Uuid::new_v4();
+    let stale = Uuid::new_v4();
+    net.store_chats(0, vec![chat_row(kept, "Kept"), chat_row(stale, "Stale")]);
+    net.store_message(0, message(stale, 10));
+    net.ensure_history(0, stale);
+    assert_eq!(net.messages(0, stale).len(), 1);
+    assert!(net.last_message(0, stale).is_some());
+    assert!(net.next_history_request(0).is_some());
+
+    let stale_file = net
+        .server_cache_dir(0)
+        .expect("configured server has a cache dir")
+        .join(format!("{stale}.bin"));
+    assert!(stale_file.exists(), "the history file was persisted");
+
+    // A full list without the cached chat is authoritative.
+    net.store_chats(0, vec![chat_row(kept, "Kept")]);
+
+    assert_eq!(net.chats(0).len(), 1);
+    assert_eq!(net.chats(0)[0].uuid, kept);
+    assert!(net.messages(0, stale).is_empty());
+    assert!(net.last_message(0, stale).is_none());
+    assert_eq!(net.history_status(0, stale), ChatHistoryStatus::default());
+    assert!(
+        net.next_history_request(0).is_none(),
+        "queued history requests for a removed chat are dropped"
+    );
+    assert!(!stale_file.exists(), "the stale history file is deleted");
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
+}
+
+#[test]
+fn empty_chat_list_clears_every_non_pending_chat() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    net.store_chats(0, vec![chat_row(chat, "A")]);
+    assert_eq!(net.chats(0).len(), 1);
+
+    net.store_chats(0, Vec::new());
+    assert!(net.chats(0).is_empty());
+}
+
+#[test]
+fn pending_chat_create_survives_a_list_fetched_before_the_echo() {
+    let net = test_net();
+    let fresh = Uuid::new_v4();
+    let stale = Uuid::new_v4();
+    assert!(net.queue_chat_create(0, chat_create_request("Fresh")));
+
+    // The cached list holds an unrelated chat that no longer exists plus the
+    // chat whose creation is still outstanding.
+    net.store_chats(0, vec![chat_row(stale, "Stale")]);
+    net.store_chat(0, chat_row(fresh, "Fresh"));
+    assert_eq!(net.chats(0).len(), 2);
+
+    // The list was produced before the create committed: the pending chat
+    // stays, while the unrelated stale chat is still reconciled away.
+    net.store_chats(0, Vec::new());
+    assert_eq!(net.chats(0).len(), 1);
+    assert_eq!(net.chats(0)[0].uuid, fresh);
+
+    // Once the create is finished (echo applied), the next full list is
+    // authoritative again and drops the chat.
+    net.finish_chat_create(0);
+    net.store_chats(0, Vec::new());
+    assert!(net.chats(0).is_empty());
+}
+
+#[test]
+fn shared_cache_blobs_survive_chat_reconciliation() {
+    use super::cache::sharded_path;
+
+    let cache = std::env::temp_dir().join(format!("tamuco-shared-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let net = test_net_with_cache(cache.clone());
+
+    let shared = "ab".to_string() + &"7".repeat(62);
+    let blob = sharded_path(&cache, &shared);
+    std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+    std::fs::write(&blob, b"shared bytes").unwrap();
+
+    let mut kept = chat_row(Uuid::new_v4(), "Kept");
+    kept.avatar_sha256 = Some(shared.clone());
+    let mut stale = chat_row(Uuid::new_v4(), "Stale");
+    stale.avatar_sha256 = Some(shared.clone());
+    net.store_chats(0, vec![kept.clone(), stale]);
+    assert!(blob.exists());
+
+    // The removed chat references the same digest as the kept one; the blob
+    // must stay because it is shared cache, not per-chat state.
+    net.store_chats(0, vec![kept]);
+    assert_eq!(net.chats(0).len(), 1);
+    assert!(blob.exists(), "a shared attachment blob must survive");
+    assert_eq!(std::fs::read(&blob).unwrap(), b"shared bytes");
+
+    drop(net);
+    let _ = std::fs::remove_dir_all(cache);
 }
 
 #[test]
