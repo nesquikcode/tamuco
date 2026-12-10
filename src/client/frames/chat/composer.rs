@@ -33,6 +33,48 @@ const UPLOAD_PROGRESS_DURATION: std::time::Duration = std::time::Duration::from_
 /// Side length of an attachment thumbnail in the message input.
 const ATTACHMENT_THUMBNAIL_SIZE: f32 = 64.0;
 
+/// Composer fields and buttons are shorter than the shared dialog input so the
+/// row stays compact. Kept as a factor of the theme metric so the user's UI
+/// scale still applies without restyling the dialogs that share it.
+const COMPOSER_HEIGHT_FACTOR: f32 = 0.82;
+/// Horizontal text inset as a fraction of the control height.
+const COMPOSER_PADDING_FACTOR: f32 = 0.30;
+/// Icon box as a fraction of the control height.
+const COMPOSER_ICON_FACTOR: f32 = 0.50;
+/// The multi-line field may grow this many control heights before clipping.
+const COMPOSER_MAX_LINES: f32 = 4.0;
+const COMPOSER_MIN_HEIGHT: f32 = 28.0;
+
+/// Geometry of the composer row, derived from the theme's input height so the
+/// composer can be shorter and rounder than the dialog fields it shares the
+/// metric with.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ComposerMetrics {
+    /// Single-line height of the field and the diameter of the round buttons.
+    control_height: f32,
+    /// Pill radius: half the control height, so both ends are half circles.
+    radius: f32,
+    /// Horizontal inset of the text inside the field.
+    padding: f32,
+    /// Side of the square icon canvas inside a button.
+    icon_size: f32,
+    /// Height at which a growing draft stops expanding.
+    max_height: f32,
+}
+
+fn composer_metrics(theme: &Theme) -> ComposerMetrics {
+    let control_height = (theme.metrics.message_input_height * COMPOSER_HEIGHT_FACTOR)
+        .round()
+        .max(COMPOSER_MIN_HEIGHT);
+    ComposerMetrics {
+        control_height,
+        radius: control_height / 2.0,
+        padding: (control_height * COMPOSER_PADDING_FACTOR).round().max(10.0),
+        icon_size: (control_height * COMPOSER_ICON_FACTOR).round().max(14.0),
+        max_height: control_height * COMPOSER_MAX_LINES,
+    }
+}
+
 /// Visual preview shown for a queued attachment.
 #[derive(Clone, Debug)]
 pub enum AttachmentThumbnail {
@@ -237,6 +279,16 @@ pub(super) fn input_area(
         );
     }
 
+    let metrics = composer_metrics(theme);
+    // Bare icon buttons share the field height so the row reads as one pill
+    // line; the send button is the only filled one.
+    let icon_color = theme.colors.text_secondary.rgba();
+    let send_icon_color = if can_send {
+        theme.colors.text_primary.rgba()
+    } else {
+        theme.colors.text_muted.rgba()
+    };
+
     frame.child(
         div()
             .flex()
@@ -250,16 +302,12 @@ pub(super) fn input_area(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(theme.metrics.message_input_height))
-                    .px(px(theme.metrics.small_spacing + 2.0))
-                    .rounded(px(theme.metrics.corner_radius))
-                    .bg(theme.colors.input.rgba())
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_secondary.rgba())
+                    .size(px(metrics.control_height))
+                    .rounded_full()
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.colors.hover.rgba()))
                     .on_click(cx.listener(MainView::attach_message_file))
-                    .child("FILE"),
+                    .child(attach_icon(icon_color, metrics.icon_size)),
             )
             .child(
                 TextField::new("message-input", theme, draft.to_string(), "Сообщение...")
@@ -268,11 +316,12 @@ pub(super) fn input_area(
                     .content_types(EditTarget::Message.content_types())
                     .grow()
                     .multiline()
+                    .bare()
                     .runs(draft_runs(draft, spans, theme.colors.text_primary.rgba()))
-                    .height(theme.metrics.message_input_height)
-                    .max_height(theme.metrics.message_input_height * 4.5)
-                    .padding(theme.metrics.small_spacing + 2.0)
-                    .radius(theme.metrics.corner_radius)
+                    .height(metrics.control_height)
+                    .max_height(metrics.max_height)
+                    .padding(metrics.padding)
+                    .radius(metrics.radius)
                     .on_activate(field_activate(cx, EditTarget::Message))
                     .on_drag(field_drag(cx, EditTarget::Message))
                     .on_context(field_context(cx, EditTarget::Message))
@@ -284,12 +333,10 @@ pub(super) fn input_area(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .h(px(theme.metrics.message_input_height))
-                    .px(px(theme.metrics.small_spacing + 2.0))
-                    .rounded(px(theme.metrics.corner_radius))
-                    .bg(theme.colors.input.rgba())
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_secondary.rgba())
+                    .size(px(metrics.control_height))
+                    .rounded_full()
+                    .text_size(px((metrics.control_height * 0.26).round().max(9.0)))
+                    .text_color(icon_color)
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.colors.hover.rgba()))
                     .child("GIF"),
@@ -300,27 +347,91 @@ pub(super) fn input_area(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .size(px(theme.metrics.message_input_height))
-                    .rounded(px(theme.metrics.corner_radius))
+                    .size(px(metrics.control_height))
+                    .rounded_full()
                     .bg(if can_send {
                         theme.colors.accent.rgba()
                     } else {
-                        theme.colors.input.rgba()
-                    })
-                    .text_size(px(theme.metrics.title_font_size))
-                    .text_color(if can_send {
-                        theme.colors.text_primary.rgba()
-                    } else {
-                        theme.colors.text_muted.rgba()
+                        rgba(0x00000000)
                     })
                     .cursor_pointer()
                     .when(can_send, |this| {
                         this.hover(|style| style.bg(theme.colors.accent_hover.rgba()))
                     })
                     .on_click(cx.listener(MainView::send_message))
-                    .child("→"),
+                    .child(send_icon(send_icon_color, metrics.icon_size)),
             ),
     )
+}
+
+/// Hand-drawn send affordance: a right-pointing paper plane. Painted from the
+/// canvas bounds instead of a text glyph, because the bundled Android font has
+/// no arrow characters.
+fn send_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| paint_send_icon(bounds, color, window),
+    )
+    .size(px(size))
+}
+
+fn paint_send_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let at = |x: f32, y: f32| point(px(left + width * x), px(top + height * y));
+
+    // Nose on the right, two swept wings and a notched tail.
+    let mut plane = PathBuilder::fill();
+    plane.move_to(at(0.94, 0.50));
+    plane.line_to(at(0.08, 0.10));
+    plane.line_to(at(0.36, 0.50));
+    plane.line_to(at(0.08, 0.90));
+    plane.close();
+    if let Ok(path) = plane.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// Hand-drawn paperclip for the file picker: one continuous wire with a wide
+/// bottom turn, a narrow top turn and an inner hook.
+fn attach_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| paint_attach_icon(bounds, color, window),
+    )
+    .size(px(size))
+}
+
+fn paint_attach_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let at = |x: f32, y: f32| point(px(left + width * x), px(top + height * y));
+    let radii = |r: f32| point(px(width * r), px(height * r));
+    let thickness = px((width * 0.11).max(1.4));
+
+    // The wire turns the same way at every bend, so one stroke reads as a clip.
+    let mut clip = PathBuilder::stroke(thickness);
+    clip.move_to(at(0.72, 0.20));
+    clip.line_to(at(0.72, 0.62));
+    clip.arc_to(radii(0.23), px(0.0), false, true, at(0.28, 0.62));
+    clip.line_to(at(0.28, 0.28));
+    clip.arc_to(radii(0.16), px(0.0), false, true, at(0.58, 0.28));
+    clip.line_to(at(0.58, 0.54));
+    clip.arc_to(radii(0.10), px(0.0), false, true, at(0.40, 0.54));
+    clip.line_to(at(0.40, 0.34));
+    if let Ok(path) = clip.build() {
+        window.paint_path(path, color);
+    }
 }
 
 /// Family of the bundled monospace face used for `Mono` spans.
@@ -632,5 +743,35 @@ fn photo_attachment(decoded: &image::DynamicImage, sha256: &str) -> Attachments 
         preview,
         preview_width: thumbnail.width() as u16,
         preview_height: thumbnail.height() as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composer_controls_are_shorter_and_rounder_than_dialog_fields() {
+        let theme = Theme::default();
+        let metrics = composer_metrics(&theme);
+
+        assert!(metrics.control_height < theme.metrics.message_input_height);
+        // Pill ends: half the control height on every corner.
+        assert_eq!(metrics.radius, metrics.control_height / 2.0);
+        // The icon keeps a margin inside the round button.
+        assert!(metrics.icon_size < metrics.control_height);
+        // Multi-line growth still has room for several lines.
+        assert!(metrics.max_height >= metrics.control_height * 3.0);
+    }
+
+    #[test]
+    fn composer_metrics_keep_a_usable_floor() {
+        let mut theme = Theme::default();
+        theme.metrics.message_input_height = 20.0;
+        let metrics = composer_metrics(&theme);
+
+        assert_eq!(metrics.control_height, COMPOSER_MIN_HEIGHT);
+        assert!(metrics.padding >= 10.0);
+        assert!(metrics.icon_size >= 14.0);
     }
 }

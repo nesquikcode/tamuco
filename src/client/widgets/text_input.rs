@@ -4,8 +4,11 @@
 //! pointer through `on_activate` (left click), `on_drag` (selection drag) and
 //! `on_context` (right click), while the owning view stores the editable
 //! [`TextCursor`](crate::client::widgets::text_edit::TextCursor) and applies the
-//! editing commands. Taps never toggle the IME: a field that is already focused
-//! must not close the keyboard when it is tapped again.
+//! editing commands. A finger that pans after a long press extends the
+//! selection through `on_drag` too: the field turns the gesture's move samples
+//! into the same drag the view already handles for the mouse. Taps never toggle
+//! the IME: a field that is already focused must not close the keyboard when it
+//! is tapped again.
 //!
 //! Multi-line fields let the text system wrap the value to the field width
 //! while hard line breaks (`\n`) start new paragraphs, so manual breaks

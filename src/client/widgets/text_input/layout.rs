@@ -195,3 +195,41 @@ pub(super) fn caret(theme: &Theme, font_size: f32, id: ElementId) -> gpui::AnyEl
         )
         .into_any_element()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn char_to_byte_handles_multi_byte_text() {
+        let value = "привет";
+        assert_eq!(char_to_byte(value, 0), 0);
+        assert_eq!(char_to_byte(value, 2), 4);
+        assert_eq!(char_to_byte(value, value.chars().count()), value.len());
+        // Past the end clamps to the byte length instead of panicking.
+        assert_eq!(char_to_byte(value, 99), value.len());
+    }
+
+    #[test]
+    fn byte_to_char_clamps_to_a_char_boundary() {
+        let value = "абв";
+        assert_eq!(byte_to_char(value, 0), 0);
+        assert_eq!(byte_to_char(value, 2), 1);
+        // The middle of a two-byte character rounds down to its start.
+        assert_eq!(byte_to_char(value, 3), 1);
+        assert_eq!(byte_to_char(value, value.len()), 3);
+        assert_eq!(byte_to_char(value, 100), 3);
+    }
+
+    #[test]
+    fn line_ranges_splits_on_newlines_and_keeps_the_trailing_empty_line() {
+        let chars: Vec<char> = "ab\ncd".chars().collect();
+        assert_eq!(line_ranges(&chars), vec![(0, 2), (3, 5)]);
+
+        let chars: Vec<char> = "ab\n".chars().collect();
+        assert_eq!(line_ranges(&chars), vec![(0, 2), (3, 3)]);
+
+        let chars: Vec<char> = String::new().chars().collect();
+        assert_eq!(line_ranges(&chars), vec![(0, 0)]);
+    }
+}

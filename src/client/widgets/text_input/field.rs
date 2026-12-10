@@ -5,21 +5,52 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, DispatchPhase, ElementId, IntoElement, LongPressEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, RenderOnce, SharedString, StyledText, TextLayout,
-    TextRun, Window, canvas, div, prelude::*, px,
+    App, Bounds, DispatchPhase, ElementId, IntoElement, LongPressEvent, Modifiers, MouseButton,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderOnce, SharedString, StyledText,
+    TextLayout, TextRun, TouchPhase, Window, canvas, div, prelude::*, px, rgba,
 };
 
-use crate::client::frames::main::accepts_long_press;
 use crate::client::theme::Theme;
 use crate::client::widgets::text_edit::TextCursor;
 
 use super::element::WrappedTextField;
 use super::layout::{caret, caret_id, cursor_index, line_ranges, text_line, wrapped_cursor_index};
 
-type FieldHandler = Box<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static>;
-type DragHandler = Box<dyn Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static>;
-type LongPressHandler = Box<dyn Fn(usize, &LongPressEvent, &mut Window, &mut App) + 'static>;
+type FieldHandler = Rc<dyn Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static>;
+type DragHandler = Rc<dyn Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static>;
+type LongPressHandler = Rc<dyn Fn(usize, &LongPressEvent, &mut Window, &mut App) + 'static>;
+
+/// What one sample of a touch long-press means for the field's selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchSelectAction {
+    /// The press was recognized inside the field: select the word (or place
+    /// the caret) and open the field's menu.
+    Begin,
+    /// The held finger moved: extend the selection from its anchor.
+    Extend,
+    /// The finger lifted or the platform cancelled the gesture.
+    End,
+    /// A sample that does not belong to this field.
+    Ignore,
+}
+
+/// Classifies a long-press sample.
+///
+/// The gesture recognizer only emits `Moved`/`Ended` samples while a long press
+/// it already recognized stays claimed, and every sample repeats the press'
+/// start position. A sample whose start lies inside the field therefore belongs
+/// to the field's own gesture; no flag has to survive the redraw that selecting
+/// the word triggers.
+fn touch_select_action(phase: TouchPhase, started_inside: bool) -> TouchSelectAction {
+    if !started_inside {
+        return TouchSelectAction::Ignore;
+    }
+    match phase {
+        TouchPhase::Started => TouchSelectAction::Begin,
+        TouchPhase::Moved => TouchSelectAction::Extend,
+        TouchPhase::Ended | TouchPhase::Cancelled => TouchSelectAction::End,
+    }
+}
 
 /// Content kinds a field accepts. Used by the view when routing a paste and by
 /// the widget to pick the pointer cursor.
@@ -64,6 +95,9 @@ pub struct TextField {
     radius: f32,
     grow: bool,
     multiline: bool,
+    /// Draws the field without its filled plate; used by the composer so the
+    /// input blends into the chat background. Dialog fields keep the plate.
+    bare: bool,
     /// Optional per-range styling. Empty leaves the text on the inherited style.
     runs: Vec<TextRun>,
     on_activate: Option<FieldHandler>,
@@ -98,6 +132,7 @@ impl TextField {
             radius: 6.0,
             grow: false,
             multiline: false,
+            bare: false,
             runs: Vec::new(),
             on_activate: None,
             on_drag: None,
@@ -170,6 +205,13 @@ impl TextField {
         self
     }
 
+    /// Drops the filled plate and the resting border: the field becomes
+    /// transparent and only outlines itself in the accent colour while focused.
+    pub fn bare(mut self) -> Self {
+        self.bare = true;
+        self
+    }
+
     /// Paints the value with the given styled runs. Their lengths must sum to
     /// the value length; the caller builds them from the same text and spans.
     pub fn runs(mut self, runs: Vec<TextRun>) -> Self {
@@ -182,17 +224,19 @@ impl TextField {
     where
         F: Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
     {
-        self.on_activate = Some(Box::new(handler));
+        self.on_activate = Some(Rc::new(handler));
         self
     }
 
     /// Called while the left button is held and the pointer moves over the
-    /// field. The view extends the selection from the click anchor.
+    /// field. The view extends the selection from the click anchor. A finger
+    /// that pans after a long press drives the same handler (the field feeds it
+    /// a synthetic left-button move), so touch and mouse selection agree.
     pub fn on_drag<F>(mut self, handler: F) -> Self
     where
         F: Fn(usize, &MouseMoveEvent, &mut Window, &mut App) + 'static,
     {
-        self.on_drag = Some(Box::new(handler));
+        self.on_drag = Some(Rc::new(handler));
         self
     }
 
@@ -201,7 +245,7 @@ impl TextField {
     where
         F: Fn(usize, &MouseDownEvent, &mut Window, &mut App) + 'static,
     {
-        self.on_context = Some(Box::new(handler));
+        self.on_context = Some(Rc::new(handler));
         self
     }
 
@@ -212,7 +256,7 @@ impl TextField {
     where
         F: Fn(usize, &LongPressEvent, &mut Window, &mut App) + 'static,
     {
-        self.on_long_press = Some(Box::new(handler));
+        self.on_long_press = Some(Rc::new(handler));
         self
     }
 }
@@ -236,6 +280,7 @@ impl RenderOnce for TextField {
             radius,
             grow,
             multiline,
+            bare,
             runs,
             on_activate,
             on_drag,
@@ -253,18 +298,33 @@ impl RenderOnce for TextField {
         let selection_color = theme.colors.selected.rgba();
         let line_height = font_size + 4.0;
 
+        // A bare field paints no plate and only outlines itself while focused,
+        // so the composer input blends into the chat background.
+        let background = if bare {
+            rgba(0x00000000)
+        } else {
+            theme.colors.input.rgba()
+        };
+        let outline = if bare {
+            if focused {
+                theme.colors.accent.rgba()
+            } else {
+                rgba(0x00000000)
+            }
+        } else if focused {
+            theme.colors.accent.rgba()
+        } else {
+            theme.colors.divider.rgba()
+        };
+
         let mut field = div()
             .id(id)
             .flex()
             .px(px(padding))
             .rounded(px(radius))
-            .bg(theme.colors.input.rgba())
+            .bg(background)
             .border_1()
-            .border_color(if focused {
-                theme.colors.accent.rgba()
-            } else {
-                theme.colors.divider.rgba()
-            })
+            .border_color(outline)
             .text_size(px(font_size))
             .text_color(text_color)
             .overflow_hidden()
@@ -276,7 +336,15 @@ impl RenderOnce for TextField {
             });
 
         if multiline {
-            field = field.items_start().flex_col().min_h(px(height)).py(px(2.0));
+            // Center the first line inside the minimum height, so a short
+            // draft sits in the middle of a pill-shaped field; every extra
+            // line then grows the field by one line and keeps the top fixed.
+            let vertical_padding = ((height - line_height) / 2.0).max(2.0);
+            field = field
+                .items_start()
+                .flex_col()
+                .min_h(px(height))
+                .py(px(vertical_padding));
             if let Some(max_height) = max_height {
                 field = field.max_h(px(max_height));
             }
@@ -319,50 +387,74 @@ impl RenderOnce for TextField {
         // Long presses arrive as window gesture events, not through the div's
         // mouse handlers: a touch only becomes one after the platform's hold
         // timeout, and a pan cancels it first. The canvas exists only to
-        // register the listener during paint; it paints nothing.
-        if let Some(on_long_press) = on_long_press {
+        // register the listeners during paint; it paints nothing.
+        if on_long_press.is_some() {
             let value = value.clone();
             let bounds = text_bounds.clone();
             let wrapped_layout = wrapped_layout.clone();
-            let handler: Rc<LongPressHandler> = Rc::new(on_long_press);
+            let press = on_long_press.clone();
+            let drag = on_drag.clone();
             area = area.child(
                 canvas(
                     |_, _, _| (),
                     move |canvas_bounds, _, window, _| {
-                        let handler = handler.clone();
+                        let press = press.clone();
+                        let drag = drag.clone();
                         let value = value.clone();
                         let bounds = bounds.clone();
                         let wrapped_layout = wrapped_layout.clone();
                         window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Bubble
-                                || !accepts_long_press(
-                                    event.phase,
-                                    canvas_bounds.contains(&event.start_position),
-                                )
-                            {
+                            if phase != DispatchPhase::Bubble {
                                 return;
                             }
-                            let index = {
-                                let layout = wrapped_layout.borrow();
-                                match layout.as_ref() {
-                                    Some(layout) => {
-                                        wrapped_cursor_index(layout, &value, event.start_position)
-                                    }
-                                    None => cursor_index(
+                            let started_inside = canvas_bounds.contains(&event.start_position);
+                            match touch_select_action(event.phase, started_inside) {
+                                TouchSelectAction::Begin => {
+                                    let Some(press) = press.as_ref() else {
+                                        return;
+                                    };
+                                    let index = field_index(
                                         window,
+                                        &wrapped_layout,
                                         &value,
                                         masked,
                                         font_size,
                                         multiline,
                                         bounds.get(),
                                         event.start_position,
-                                    ),
+                                    );
+                                    // Claim the gesture so its release does
+                                    // not also arrive as a tap.
+                                    window.prevent_default();
+                                    press(index, event, window, cx);
                                 }
-                            };
-                            // Claim the gesture so its release does not
-                            // also arrive as a tap.
-                            window.prevent_default();
-                            handler(index, event, window, cx);
+                                TouchSelectAction::Extend => {
+                                    let Some(drag) = drag.as_ref() else {
+                                        return;
+                                    };
+                                    let index = field_index(
+                                        window,
+                                        &wrapped_layout,
+                                        &value,
+                                        masked,
+                                        font_size,
+                                        multiline,
+                                        bounds.get(),
+                                        event.position,
+                                    );
+                                    // Feed the desktop drag handler a synthetic
+                                    // left-button move so a finger pan extends
+                                    // the selection through the same view logic
+                                    // as a mouse drag.
+                                    let moved = MouseMoveEvent {
+                                        position: event.position,
+                                        pressed_button: Some(MouseButton::Left),
+                                        modifiers: Modifiers::default(),
+                                    };
+                                    drag(index, &moved, window, cx);
+                                }
+                                TouchSelectAction::End | TouchSelectAction::Ignore => {}
+                            }
                         });
                     },
                 )
@@ -463,21 +555,16 @@ impl RenderOnce for TextField {
                 // Keep the dialog backdrop or chat pane from treating this as a
                 // tap outside the field.
                 cx.stop_propagation();
-                let index = {
-                    let layout = wrapped_layout.borrow();
-                    match layout.as_ref() {
-                        Some(layout) => wrapped_cursor_index(layout, &value, event.position),
-                        None => cursor_index(
-                            window,
-                            &value,
-                            masked,
-                            font_size,
-                            multiline,
-                            bounds.get(),
-                            event.position,
-                        ),
-                    }
-                };
+                let index = field_index(
+                    window,
+                    &wrapped_layout,
+                    &value,
+                    masked,
+                    font_size,
+                    multiline,
+                    bounds.get(),
+                    event.position,
+                );
                 on_activate(index, event, window, cx);
             });
         }
@@ -490,21 +577,16 @@ impl RenderOnce for TextField {
                 if !event.dragging() {
                     return;
                 }
-                let index = {
-                    let layout = wrapped_layout.borrow();
-                    match layout.as_ref() {
-                        Some(layout) => wrapped_cursor_index(layout, &value, event.position),
-                        None => cursor_index(
-                            window,
-                            &value,
-                            masked,
-                            font_size,
-                            multiline,
-                            bounds.get(),
-                            event.position,
-                        ),
-                    }
-                };
+                let index = field_index(
+                    window,
+                    &wrapped_layout,
+                    &value,
+                    masked,
+                    font_size,
+                    multiline,
+                    bounds.get(),
+                    event.position,
+                );
                 on_drag(index, event, window, cx);
             });
         }
@@ -515,25 +597,91 @@ impl RenderOnce for TextField {
             let wrapped_layout = wrapped_layout.clone();
             field = field.on_mouse_down(MouseButton::Right, move |event, window, cx| {
                 cx.stop_propagation();
-                let index = {
-                    let layout = wrapped_layout.borrow();
-                    match layout.as_ref() {
-                        Some(layout) => wrapped_cursor_index(layout, &value, event.position),
-                        None => cursor_index(
-                            window,
-                            &value,
-                            masked,
-                            font_size,
-                            multiline,
-                            bounds.get(),
-                            event.position,
-                        ),
-                    }
-                };
+                let index = field_index(
+                    window,
+                    &wrapped_layout,
+                    &value,
+                    masked,
+                    font_size,
+                    multiline,
+                    bounds.get(),
+                    event.position,
+                );
                 on_context(index, event, window, cx);
             });
         }
 
         field
+    }
+}
+
+/// Character index under a window-space point.
+///
+/// Uses the wrapped layout painted by [`WrappedTextField`] when it is ready and
+/// falls back to the per-line measured advance otherwise, so the index stays
+/// correct before the first prepaint.
+#[allow(clippy::too_many_arguments)]
+fn field_index(
+    window: &mut Window,
+    wrapped_layout: &RefCell<Option<TextLayout>>,
+    value: &str,
+    masked: bool,
+    font_size: f32,
+    multiline: bool,
+    bounds: Bounds<Pixels>,
+    position: Point<Pixels>,
+) -> usize {
+    let layout = wrapped_layout.borrow();
+    match layout.as_ref() {
+        Some(layout) => wrapped_cursor_index(layout, value, position),
+        None => cursor_index(
+            window, value, masked, font_size, multiline, bounds, position,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_press_begins_selection_only_inside_the_field() {
+        assert_eq!(
+            touch_select_action(TouchPhase::Started, true),
+            TouchSelectAction::Begin
+        );
+        assert_eq!(
+            touch_select_action(TouchPhase::Started, false),
+            TouchSelectAction::Ignore
+        );
+    }
+
+    #[test]
+    fn a_held_finger_extends_the_selection() {
+        assert_eq!(
+            touch_select_action(TouchPhase::Moved, true),
+            TouchSelectAction::Extend
+        );
+        // A move whose press started elsewhere belongs to another element.
+        assert_eq!(
+            touch_select_action(TouchPhase::Moved, false),
+            TouchSelectAction::Ignore
+        );
+    }
+
+    #[test]
+    fn release_and_cancel_end_the_selection() {
+        assert_eq!(
+            touch_select_action(TouchPhase::Ended, true),
+            TouchSelectAction::End
+        );
+        assert_eq!(
+            touch_select_action(TouchPhase::Cancelled, true),
+            TouchSelectAction::End
+        );
+        assert_eq!(
+            touch_select_action(TouchPhase::Ended, false),
+            TouchSelectAction::Ignore
+        );
     }
 }
