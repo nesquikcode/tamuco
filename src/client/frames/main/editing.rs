@@ -347,8 +347,9 @@ impl MainView {
         cx.notify();
     }
 
-    /// Opens the context menu for a message bubble. The layout has no editable
-    /// selection inside bubbles, so a long press copies the whole message.
+    /// Opens the context menu for a message bubble. `text` is the selected
+    /// substring when the long press landed on a word or a link, or the whole
+    /// trimmed message when it landed on whitespace/punctuation.
     pub(crate) fn open_message_context(
         &mut self,
         text: SharedString,
@@ -610,11 +611,15 @@ impl MainView {
                 Some(target)
             }
             MenuTarget::Message(text) => {
-                // A bubble has no editable selection in this layout, so the
-                // whole message text is the copy unit.
+                // Copy the live bubble selection when one is still active, so
+                // it wins over the payload captured when the menu opened, and
+                // fall back to the whole message for a press on whitespace.
                 if command == EditCommand::Copy {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
+                    let copy = chat::message_selection::selected_text_for(text.as_str())
+                        .unwrap_or_else(|| text.to_string());
+                    cx.write_to_clipboard(ClipboardItem::new_string(copy));
                 }
+                chat::message_selection::clear();
                 None
             }
         };
@@ -633,6 +638,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         if self.context_menu.take().is_some() {
+            chat::message_selection::clear();
             cx.notify();
         }
     }
@@ -684,6 +690,7 @@ impl MainView {
         self.recovery_focused = false;
         self.message_focused = false;
         self.context_menu = None;
+        chat::message_selection::clear();
         if let Some(draft) = self.account_dialog.as_mut() {
             draft.focused = false;
         }

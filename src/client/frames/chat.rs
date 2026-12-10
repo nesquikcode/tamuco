@@ -5,6 +5,7 @@
 
 mod attachments;
 mod composer;
+pub(crate) mod message_selection;
 mod messages;
 #[cfg(test)]
 mod tests;

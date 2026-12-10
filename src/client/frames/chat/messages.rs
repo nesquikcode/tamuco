@@ -8,13 +8,14 @@ use std::time::Duration;
 
 use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, DispatchPhase, Div, ElementId, FontId, FontStyle,
-    FontWeight, Hsla, InteractiveText, ListState, LongPressEvent, PathBuilder, Pixels, Rgba,
-    SharedString, StyledText, TextRun, UnderlineStyle, WeakEntity, Window, canvas, div,
-    ease_in_out, hsla, list, point, prelude::*, px, rgba,
+    FontWeight, Hsla, ListState, LongPressEvent, PathBuilder, Pixels, Rgba, SharedString,
+    StyledText, TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window, canvas, div, ease_in_out,
+    hsla, list, point, prelude::*, px, rgba,
 };
 use uuid::Uuid;
 
 use super::attachments::{attachment_content_width, attachments_container, media_only};
+use super::message_selection::{self, MessageTextLayout, SelectableMessageText};
 use super::*;
 use crate::client::avatar;
 use crate::client::display;
@@ -67,6 +68,11 @@ pub(super) fn message_list(
     // The list owns the scroll container: only rows inside the viewport (plus
     // a small overdraw) are built and laid out, so a long history costs the
     // same per frame as a short one.
+    //
+    // A bubble selection outlives a frame, so advance its frame stamp first:
+    // this drops one that belongs to another chat or to a row the virtualized
+    // list stopped painting.
+    message_selection::begin_frame(chat_uuid);
     let theme = theme.clone();
     let messages = messages.clone();
     let pending = pending.to_vec();
@@ -137,6 +143,7 @@ pub(super) fn message_list(
             new_group = starts_group && index > 0;
             let row = message_row(
                 &theme,
+                chat_uuid,
                 message,
                 &members,
                 server_index,
@@ -173,6 +180,7 @@ pub(super) fn message_list(
             fade_in_row(
                 pending_row(
                     &theme,
+                    chat_uuid,
                     message,
                     server_index,
                     max_message_width,
@@ -428,6 +436,7 @@ fn measure_wrapped_text(
 
 fn pending_row(
     theme: &Theme,
+    chat_uuid: Uuid,
     message: &PendingMessage,
     server_index: Option<usize>,
     max_message_width: f32,
@@ -498,6 +507,7 @@ fn pending_row(
     }
 
     if !text.is_empty() {
+        let text_layout = message_selection::layout_slot();
         bubble = bubble.child(
             div()
                 .px(px(edge))
@@ -510,7 +520,11 @@ fn pending_row(
                 .child(message_text(
                     text,
                     ElementId::Name(format!("pending-text-{}", message.client_msg_id).into()),
+                    chat_uuid,
+                    message.client_msg_id,
                     prepared,
+                    text_layout,
+                    rgba(0xFFFFFF52),
                     view,
                 )),
         );
@@ -896,31 +910,43 @@ const MONO_FONT_FAMILY: &str = "Lilex";
 /// Text child of a bubble: links are underlined and painted in the link colour,
 /// a completed tap on one opens it in the system browser (or routes a
 /// `tamuco://` target through the main view), and the author's
-/// bold/italic/mono/colour spans are painted in place.
+/// bold/italic/mono/colour spans are painted in place. The same layout is
+/// exposed to the row so a long press can map the finger to a word and paint
+/// the selection highlight under the glyphs.
 fn message_text(
     text: &str,
     id: ElementId,
+    chat_uuid: Uuid,
+    message_uuid: Uuid,
     prepared: PreparedText,
+    layout_out: MessageTextLayout,
+    selection_color: Rgba,
     view: &WeakEntity<MainView>,
 ) -> AnyElement {
-    if prepared.runs.is_empty() {
-        return text.to_string().into_any_element();
-    }
-
-    let styled = StyledText::new(text.to_string()).with_runs(prepared.runs);
-    if prepared.links.is_empty() {
-        return styled.into_any_element();
-    }
-
-    let ranges = prepared
-        .links
-        .iter()
-        .map(|link| link.range.clone())
-        .collect();
-    let view = view.clone();
-    InteractiveText::new(id, styled)
-        .on_click(ranges, move |index, window, cx| {
-            let Some(link) = prepared.links.get(index) else {
+    let styled = if prepared.runs.is_empty() {
+        StyledText::new(text.to_string())
+    } else {
+        StyledText::new(text.to_string()).with_runs(prepared.runs)
+    };
+    let mut element = SelectableMessageText::new(
+        id,
+        chat_uuid,
+        message_uuid,
+        text.to_string(),
+        styled,
+        selection_color,
+        layout_out,
+    );
+    if !prepared.links.is_empty() {
+        let ranges = prepared
+            .links
+            .iter()
+            .map(|link| link.range.clone())
+            .collect();
+        let links = prepared.links;
+        let view = view.clone();
+        element = element.links(ranges, move |index, window, cx| {
+            let Some(link) = links.get(index) else {
                 return;
             };
             match &link.kind {
@@ -932,12 +958,14 @@ fn message_text(
                     });
                 }
             }
-        })
-        .into_any_element()
+        });
+    }
+    element.into_any_element()
 }
 
 fn message_row(
     theme: &Theme,
+    chat_uuid: Uuid,
     message: &ClientMessage,
     members: &[ClientChatMember],
     server_index: Option<usize>,
@@ -1103,36 +1131,118 @@ fn message_row(
         bubble = bubble.w(px((bubble_width + 1.0).ceil()));
     }
 
-    // A long press anywhere on the bubble opens the message menu. The canvas
-    // only registers the window gesture listener during paint; it paints
-    // nothing and has no hitbox, so links and attachment taps keep working.
-    // Only text bubbles get it: an attachment-only bubble has nothing to copy.
+    // A long press selects the word under the finger and the menu opens on
+    // release; dragging before the release grows the selection. The canvas only
+    // registers the window gesture listeners during paint; it paints nothing and
+    // has no hitbox, so links and attachment taps keep working. Only text
+    // bubbles get it: an attachment-only bubble has nothing to copy.
+    let text_layout = message_selection::layout_slot();
+    // A translucent highlight reads on both the accent and the neutral bubble.
+    let selection_color = if own {
+        rgba(0xFFFFFF52)
+    } else {
+        theme.colors.accent.rgba().alpha(0.38)
+    };
     if !text.is_empty() {
+        let message_uuid = message.uuid;
         let view = view.clone();
         let payload: SharedString = text.to_string().into();
+        let selection_text = payload.clone();
+        let link_ranges: Vec<std::ops::Range<usize>> = prepared
+            .links
+            .iter()
+            .map(|link| link.range.clone())
+            .collect();
+        let layout = text_layout.clone();
         bubble = bubble.child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
                     let view = view.clone();
                     let payload = payload.clone();
+                    let selection_text = selection_text.clone();
+                    let link_ranges = link_ranges.clone();
+                    let layout = layout.clone();
                     window.on_mouse_event(move |event: &LongPressEvent, phase, window, cx| {
-                        if phase != DispatchPhase::Bubble
-                            || !accepts_long_press(
-                                event.phase,
-                                bounds.contains(&event.start_position),
-                            )
+                        if phase != DispatchPhase::Bubble || !bounds.contains(&event.start_position)
                         {
                             return;
                         }
-                        // Claim the gesture so the release is not a tap.
-                        window.prevent_default();
-                        let payload = payload.clone();
                         let x = f32::from(event.start_position.x);
                         let y = f32::from(event.start_position.y);
-                        let _ = view.update(cx, |view, cx| {
-                            view.open_message_context(payload, x, y, cx);
-                        });
+                        match event.phase {
+                            TouchPhase::Started => {
+                                if !accepts_long_press(
+                                    event.phase,
+                                    bounds.contains(&event.start_position),
+                                ) {
+                                    return;
+                                }
+                                // Claim the gesture so the release is not a tap.
+                                window.prevent_default();
+                                message_selection::clear_if_other(chat_uuid, message_uuid);
+                                let text = selection_text.as_str();
+                                let byte = message_selection::index_at_layout(
+                                    &layout,
+                                    text,
+                                    event.start_position,
+                                );
+                                let range =
+                                    message_selection::word_or_link_range(text, &link_ranges, byte);
+                                message_selection::begin(
+                                    chat_uuid,
+                                    message_uuid,
+                                    selection_text.clone(),
+                                    range.start.min(byte)..range.end.max(byte),
+                                    x,
+                                    y,
+                                );
+                                window.refresh();
+                            }
+                            TouchPhase::Moved => {
+                                if message_selection::owns_drag(chat_uuid, message_uuid, x, y) {
+                                    let byte = message_selection::index_at_layout(
+                                        &layout,
+                                        selection_text.as_str(),
+                                        event.position,
+                                    );
+                                    if message_selection::extend_to(
+                                        chat_uuid,
+                                        message_uuid,
+                                        x,
+                                        y,
+                                        byte,
+                                    ) {
+                                        window.refresh();
+                                    }
+                                }
+                            }
+                            TouchPhase::Ended => {
+                                if !message_selection::owns_drag(chat_uuid, message_uuid, x, y) {
+                                    return;
+                                }
+                                // The release can land past the start point, so
+                                // take its final position before showing the menu.
+                                let byte = message_selection::index_at_layout(
+                                    &layout,
+                                    selection_text.as_str(),
+                                    event.position,
+                                );
+                                message_selection::extend_to(chat_uuid, message_uuid, x, y, byte);
+                                // The menu acts on the whole trimmed text; the
+                                // copy command reads the live selection and
+                                // falls back to this payload.
+                                let _ = view.update(cx, |view, cx| {
+                                    view.open_message_context(payload.clone(), x, y, cx);
+                                });
+                            }
+                            TouchPhase::Cancelled => {
+                                if message_selection::owns_drag(chat_uuid, message_uuid, x, y) {
+                                    message_selection::clear();
+                                    window.refresh();
+                                }
+                            }
+                        }
                     });
                 },
             )
@@ -1192,7 +1302,11 @@ fn message_row(
                         .child(message_text(
                             text,
                             ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                            chat_uuid,
+                            message.uuid,
                             prepared,
+                            text_layout.clone(),
+                            selection_color,
                             view,
                         )),
                 )
@@ -1229,7 +1343,11 @@ fn message_row(
                         .child(message_text(
                             text,
                             ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                            chat_uuid,
+                            message.uuid,
                             prepared,
+                            text_layout.clone(),
+                            selection_color,
                             view,
                         )),
                 )
@@ -1265,7 +1383,11 @@ fn message_row(
                 .child(message_text(
                     text,
                     ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                    chat_uuid,
+                    message.uuid,
                     prepared,
+                    text_layout.clone(),
+                    selection_color,
                     view,
                 )),
         );

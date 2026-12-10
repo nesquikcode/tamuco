@@ -348,6 +348,18 @@ impl Render for MainView {
             .text_color(theme.colors.text_primary.rgba())
             .text_size(px(theme.metrics.font_size))
             .on_key_down(cx.listener(MainView::root_key))
+            // Any press outside an open menu drops a message selection. A long
+            // press does not synthesize a mouse down, so starting a new
+            // selection is unaffected; attachment taps stop propagation but
+            // still bubble through this window listener.
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|view, _: &gpui::MouseDownEvent, _, cx| {
+                    if view.context_menu.is_none() && chat::message_selection::clear() {
+                        cx.notify();
+                    }
+                }),
+            )
             .child(
                 div()
                     .absolute()
@@ -566,12 +578,12 @@ impl Render for MainView {
                     let current_color = formatting::color_of(&self.message_formatting, selection);
 
                     let mut items: Vec<(&'static str, &'static str, EditCommand, bool)> = vec![
-                        ("ctx-cut", "Cut", EditCommand::Cut, has_selection),
-                        ("ctx-copy", "Copy", EditCommand::Copy, has_selection),
-                        ("ctx-paste", "Paste", EditCommand::Paste, true),
+                        ("ctx-cut", "Вырезать", EditCommand::Cut, has_selection),
+                        ("ctx-copy", "Копировать", EditCommand::Copy, has_selection),
+                        ("ctx-paste", "Вставить", EditCommand::Paste, true),
                         (
                             "ctx-select-all",
-                            "Select all",
+                            "Выделить всё",
                             EditCommand::SelectAll,
                             has_text,
                         ),
@@ -579,35 +591,35 @@ impl Render for MainView {
                     if can_format {
                         items.push((
                             "ctx-bold",
-                            "Bold",
+                            "Жирный",
                             EditCommand::Format(formatting::Toggle::Bold),
                             true,
                         ));
                         items.push((
                             "ctx-italic",
-                            "Italic",
+                            "Курсив",
                             EditCommand::Format(formatting::Toggle::Italic),
                             true,
                         ));
                         items.push((
                             "ctx-mono",
-                            "Mono",
+                            "Моноширинный",
                             EditCommand::Format(formatting::Toggle::Mono),
                             true,
                         ));
                         items.push((
                             "ctx-clear",
-                            "Clear",
+                            "Очистить",
                             EditCommand::Format(formatting::Toggle::Clear),
                             true,
                         ));
                     }
                     (items, can_format, current_color)
                 }
-                // A bubble has no editable selection: the whole message is the
-                // copy unit, so the menu only offers Copy.
+                // A bubble has no editable text field: the menu copies the
+                // selected word (or the whole message) when it is closed.
                 MenuTarget::Message(_) => (
-                    vec![("ctx-copy", "Copy", EditCommand::Copy, true)],
+                    vec![("ctx-copy", "Копировать", EditCommand::Copy, true)],
                     false,
                     None,
                 ),
