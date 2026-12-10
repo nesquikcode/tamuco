@@ -9,7 +9,9 @@
 //! Rotation is applied to the pixels instead of the layout because this GPUI
 //! snapshot has no transform for raster sprites. Photos are displayed from the
 //! bounded chat thumbnail (512 px), so decoding, rotating and re-encoding one
-//! is cheap and happens only when the quarter turn changes.
+//! is cheap, but it still must not run on the UI thread: [`RotationJob`] carries
+//! the work to the background executor and [`RotationResult`] brings the raster
+//! back. The viewer keeps painting the last good raster until then.
 
 use std::sync::Arc;
 
@@ -130,6 +132,112 @@ const PREVIEW_STEP: f32 = std::f32::consts::PI / 45.0;
 /// Quantizes a display angle to the twist-preview step.
 pub fn quantize_angle(angle: f32) -> f32 {
     (angle / PREVIEW_STEP).round() * PREVIEW_STEP
+}
+
+/// Cache key of the fractional-rotation raster: source digest plus the
+/// quantized display angle. Two samples inside one step share a raster, so a
+/// twist re-renders only when the quantized angle actually moves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewKey {
+    pub sha256: String,
+    pub angle: f32,
+}
+
+impl PreviewKey {
+    pub fn new(sha256: &str, angle: f32) -> Self {
+        Self {
+            sha256: sha256.to_string(),
+            angle: quantize_angle(angle),
+        }
+    }
+
+    /// True when `other` describes the same raster.
+    pub fn matches(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256 && (self.angle - other.angle).abs() < 1e-5
+    }
+}
+
+/// Cache key of a settled quarter-turn raster: source digest plus quarter turns.
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuarterKey {
+    pub sha256: String,
+    pub turns: u8,
+}
+
+impl QuarterKey {
+    pub fn new(sha256: &str, turns: u8) -> Self {
+        Self {
+            sha256: sha256.to_string(),
+            turns: turns % 4,
+        }
+    }
+
+    pub fn matches(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256 && self.turns == other.turns
+    }
+}
+
+/// What a [`RotationJob`] should produce.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RotationTarget {
+    /// A fractional-rotation raster for `key.angle`.
+    Preview(PreviewKey),
+    /// The photo re-encoded at `key.turns` quarter turns.
+    Quarter(QuarterKey),
+}
+
+/// One unit of rotation work. It owns everything it needs, so it can run on any
+/// background executor thread without touching the viewer or GPUI state.
+pub struct RotationJob {
+    /// Monotonic id; results of a replaced job are dropped by the viewer.
+    pub token: u64,
+    pub target: RotationTarget,
+    /// Source photo bytes: the cached chat thumbnail or the message preview.
+    pub image: Arc<Image>,
+    /// Already decoded small bitmap for the twist preview, when the viewer
+    /// still holds one. `None` makes the job decode and downscale it first.
+    pub source: Option<Arc<image::RgbaImage>>,
+}
+
+/// Result of a [`RotationJob`], handed back to the UI thread.
+pub struct RotationResult {
+    pub token: u64,
+    pub target: RotationTarget,
+    pub image: Option<Arc<Image>>,
+    /// The decoded small bitmap, returned so the viewer can reuse it for the
+    /// next step of the same twist without decoding again.
+    pub source: Option<Arc<image::RgbaImage>>,
+}
+
+impl RotationJob {
+    pub fn run(self) -> RotationResult {
+        let Self {
+            token,
+            target,
+            image,
+            source,
+        } = self;
+        match target {
+            RotationTarget::Preview(key) => {
+                let source = source.or_else(|| preview_source(&image).map(Arc::new));
+                let raster = source
+                    .as_ref()
+                    .and_then(|source| rotate_preview(source, key.angle));
+                RotationResult {
+                    token,
+                    target: RotationTarget::Preview(key),
+                    image: raster,
+                    source,
+                }
+            }
+            RotationTarget::Quarter(key) => RotationResult {
+                token,
+                image: rotate_image(&image, key.turns),
+                target: RotationTarget::Quarter(key),
+                source: None,
+            },
+        }
+    }
 }
 
 /// Decodes a chat thumbnail into the small RGBA bitmap the twist preview is
@@ -358,6 +466,68 @@ mod tests {
         assert_eq!(quantize_angle(PREVIEW_STEP * 0.4), 0.0);
         assert!((quantize_angle(PREVIEW_STEP * 0.6) - PREVIEW_STEP).abs() < 1e-6);
         assert!(quantize_angle(PREVIEW_STEP * 0.6) > 0.0);
+    }
+
+    #[test]
+    fn preview_keys_share_a_raster_inside_one_step() {
+        let first = PreviewKey::new("abc", PREVIEW_STEP * 2.1);
+        let second = PreviewKey::new("abc", PREVIEW_STEP * 2.4);
+        assert!(first.matches(&second), "same step must hit the cache");
+
+        let next = PreviewKey::new("abc", PREVIEW_STEP * 3.1);
+        assert!(!first.matches(&next), "a new step must re-render");
+
+        let other = PreviewKey::new("def", PREVIEW_STEP * 2.1);
+        assert!(
+            !first.matches(&other),
+            "another photo must not hit the cache"
+        );
+    }
+
+    #[test]
+    fn quarter_keys_wrap_and_match_on_digest_and_turn() {
+        assert_eq!(QuarterKey::new("abc", 5).turns, 1);
+        assert!(QuarterKey::new("abc", 1).matches(&QuarterKey::new("abc", 5)));
+        assert!(!QuarterKey::new("abc", 1).matches(&QuarterKey::new("abc", 2)));
+        assert!(!QuarterKey::new("abc", 1).matches(&QuarterKey::new("def", 1)));
+    }
+
+    #[test]
+    fn a_preview_job_reuses_a_held_source() {
+        let source = Arc::new(image::RgbaImage::from_pixel(
+            40,
+            20,
+            image::Rgba([10, 20, 30, 255]),
+        ));
+        let job = RotationJob {
+            token: 7,
+            target: RotationTarget::Preview(PreviewKey::new("abc", std::f32::consts::FRAC_PI_4)),
+            image: gradient(40, 20),
+            source: Some(Arc::clone(&source)),
+        };
+        let result = job.run();
+        assert_eq!(result.token, 7);
+        assert!(result.source.is_some(), "job must hand the source back");
+        let decoded =
+            image::load_from_memory(&result.image.expect("raster").bytes).expect("decode");
+        assert_eq!(decoded.width(), 43);
+        assert_eq!(decoded.height(), 43);
+    }
+
+    #[test]
+    fn a_quarter_job_encodes_the_turned_photo() {
+        let job = RotationJob {
+            token: 3,
+            target: RotationTarget::Quarter(QuarterKey::new("abc", 1)),
+            image: gradient(40, 20),
+            source: None,
+        };
+        let result = job.run();
+        assert!(result.source.is_none());
+        let decoded =
+            image::load_from_memory(&result.image.expect("raster").bytes).expect("decode");
+        assert_eq!(decoded.width(), 20);
+        assert_eq!(decoded.height(), 40);
     }
 
     #[test]

@@ -43,6 +43,14 @@ const PROBE_RETRY_BYTES: u64 = 64 * 1024;
 /// Ease applied when a twist (or a button press) settles on a quarter turn.
 const SNAP_DURATION: Duration = Duration::from_millis(180);
 
+/// Page navigation stays suppressed for this long after the last transform
+/// gesture. A touch that ends over an invisible edge strip can still produce a
+/// synthetic click; the window absorbs it without delaying a deliberate tap.
+const NAV_SUPPRESS: Duration = Duration::from_millis(400);
+
+/// How long the video controls stay on screen after the last pointer activity.
+pub const VIDEO_CONTROLS_IDLE: Duration = Duration::from_millis(2800);
+
 /// Header probe result for the current video item.
 struct StreamProbe {
     sha256: String,
@@ -79,12 +87,23 @@ pub struct MediaViewer {
     twisting: bool,
     /// Eased rotation after a twist or a button press.
     snap: Option<RotationSnap>,
-    /// Downscaled source used to paint a fractional rotation.
+    /// Small source bitmap used for fractional-rotation rasters, keyed by the
+    /// source digest so a page step discards it.
     preview_source: Option<(String, Arc<image::RgbaImage>)>,
-    /// Raster of `preview_source` at the quantized display angle.
-    preview_image: Option<(f32, Arc<Image>)>,
-    /// Photo image re-encoded at the current quarter turns.
-    rotated: Option<(u8, Arc<Image>)>,
+    /// Fractional-rotation raster keyed by `(sha256, quantized angle)`.
+    preview_image: Option<(transform::PreviewKey, Arc<Image>)>,
+    /// Settled quarter-turn raster keyed by `(sha256, turns)`.
+    rotated: Option<(transform::QuarterKey, Arc<Image>)>,
+    /// Token of the background rotation job in flight, if any.
+    rotation_job: Option<u64>,
+    /// Monotonic source of rotation job tokens.
+    rotation_token: u64,
+    /// Deadline after which the video controls hide again; `None` keeps them
+    /// hidden until the next pointer activity.
+    video_controls_until: Option<Instant>,
+    /// Page taps are ignored before this instant, covering the synthetic click
+    /// a touch synthesizes when it lifts at the end of a gesture.
+    nav_suppressed_until: Instant,
     /// Picture rectangle drawn last frame `(x, y, width, height)`, used to
     /// clamp panning and to place the Android platform view.
     media_rect: Rc<Cell<(f32, f32, f32, f32)>>,
@@ -126,6 +145,10 @@ impl MediaViewer {
             preview_source: None,
             preview_image: None,
             rotated: None,
+            rotation_job: None,
+            rotation_token: 0,
+            video_controls_until: None,
+            nav_suppressed_until: Instant::now(),
             media_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             media_size: Rc::new(Cell::new((0.0, 0.0))),
             viewport_size: Rc::new(Cell::new((0.0, 0.0))),
@@ -164,6 +187,7 @@ impl MediaViewer {
     /// Multiplies the zoom by `factor` and keeps the pan inside the new
     /// picture overhang. Zooming back to 1 cancels every offset.
     pub fn zoom_by(&mut self, factor: f32) {
+        self.note_gesture(Instant::now());
         self.zoom = (self.zoom * factor).clamp(transform::MIN_ZOOM, transform::MAX_ZOOM);
         if self.zoom <= transform::MIN_ZOOM {
             self.pan = (0.0, 0.0);
@@ -176,6 +200,7 @@ impl MediaViewer {
     /// the button feels the same as a gesture that snaps.
     pub fn rotate_by(&mut self, delta: isize) {
         let now = Instant::now();
+        self.note_gesture(now);
         let from = self.rotation_angle(now);
         let to = (f32::from(self.turns) + delta as f32) * std::f32::consts::FRAC_PI_2;
         self.twisting = false;
@@ -193,6 +218,7 @@ impl MediaViewer {
             return;
         }
         let now = Instant::now();
+        self.note_gesture(now);
         // A new twist during a settle picks up from the angle on screen.
         if self.snap.is_some() {
             let angle = self.rotation_angle(now);
@@ -212,6 +238,7 @@ impl MediaViewer {
             return;
         }
         let now = Instant::now();
+        self.note_gesture(now);
         self.twisting = false;
         let from = self.rotation_angle(now);
         self.twist = 0.0;
@@ -233,10 +260,44 @@ impl MediaViewer {
         self.twisting || self.snap.is_some()
     }
 
-    /// The fractional-rotation raster painted while a twist runs.
+    /// Marks the start or end of a transform gesture. Page navigation stays
+    /// suppressed for [`NAV_SUPPRESS`] afterwards, so a click synthesized when
+    /// the last finger lifts over an edge strip cannot switch the item.
+    pub fn note_gesture(&mut self, now: Instant) {
+        self.nav_suppressed_until = now + NAV_SUPPRESS;
+    }
+
+    /// Whether an edge tap may switch items right now. A zoomed or panned photo
+    /// owns the screen, and a transform gesture (or the click it synthesizes)
+    /// keeps navigation off until its suppression window expires.
+    pub fn can_navigate(&self, now: Instant) -> bool {
+        self.zoom <= transform::MIN_ZOOM
+            && self.pan == (0.0, 0.0)
+            && !self.is_rotating()
+            && !self.is_panning()
+            && now >= self.nav_suppressed_until
+    }
+
+    /// Shows the video controls and pushes their auto-hide deadline out.
+    /// Returns `true` when they were hidden, so the caller only repaints on the
+    /// transition instead of on every pointer move.
+    pub fn poke_video_controls(&mut self, now: Instant) -> bool {
+        let was_visible = self.video_controls_visible(now);
+        self.video_controls_until = Some(now + VIDEO_CONTROLS_IDLE);
+        !was_visible
+    }
+
+    /// Whether the video controls are currently on screen.
+    pub fn video_controls_visible(&self, now: Instant) -> bool {
+        self.video_controls_until.is_some_and(|until| now < until)
+    }
+
+    /// The fractional-rotation raster, filtered to the current item.
     pub fn rotation_preview(&self) -> Option<Arc<Image>> {
+        let item = self.items.get(self.index)?;
         self.preview_image
             .as_ref()
+            .filter(|(key, _)| key.sha256 == item.sha256)
             .map(|(_, image)| Arc::clone(image))
     }
 
@@ -254,15 +315,20 @@ impl MediaViewer {
         self.snap = Some(RotationSnap { tween, from, to });
     }
 
-    /// Stores the settled quarter turn and drops the gesture rasters.
+    /// Stores the settled quarter turn. The last gesture raster stays on screen
+    /// until the background job delivers the settled quarter-turn image.
     fn commit_rotation(&mut self, angle: f32) {
         let quarters = (angle / std::f32::consts::FRAC_PI_2).round();
         self.turns = quarters.rem_euclid(4.0) as u8;
         self.twist = 0.0;
         self.twisting = false;
         self.snap = None;
-        self.rotated = None;
-        self.preview_image = None;
+        if self.turns == 0 {
+            // Back at the source orientation: the cached thumbnail is the
+            // sharp raster, so drop the gesture preview instead of upscaling it.
+            self.preview_image = None;
+            self.rotated = None;
+        }
         self.pan = (0.0, 0.0);
     }
 
@@ -296,6 +362,7 @@ impl MediaViewer {
         if self.zoom <= transform::MIN_ZOOM {
             return false;
         }
+        self.note_gesture(Instant::now());
         self.pan_anchor = Some((f32::from(position.x), f32::from(position.y)));
         true
     }
@@ -306,6 +373,7 @@ impl MediaViewer {
         let Some((last_x, last_y)) = self.pan_anchor else {
             return;
         };
+        self.note_gesture(Instant::now());
         let x = f32::from(position.x);
         let y = f32::from(position.y);
         self.pan_anchor = Some((x, y));
@@ -313,6 +381,10 @@ impl MediaViewer {
     }
 
     pub fn end_pan(&mut self) {
+        if self.pan_anchor.is_none() {
+            return;
+        }
+        self.note_gesture(Instant::now());
         self.pan_anchor = None;
     }
 
@@ -346,9 +418,20 @@ impl MediaViewer {
         self.viewport_size.set((width, height));
     }
 
-    /// The photo rotated to the current quarter turns, when rotation is on.
+    /// The photo rotated to the current quarter turns, when that raster exists.
     pub fn rotated_image(&self) -> Option<Arc<Image>> {
-        self.rotated.as_ref().map(|(_, image)| Arc::clone(image))
+        let item = self.items.get(self.index)?;
+        self.rotated
+            .as_ref()
+            .filter(|(key, _)| key.sha256 == item.sha256 && key.turns == self.turns)
+            .map(|(_, image)| Arc::clone(image))
+    }
+
+    /// True while a rotation raster is being generated. The worker polls at
+    /// frame rate while this holds so the settled image replaces the gesture
+    /// preview promptly, and idles otherwise.
+    pub fn rotation_busy(&self) -> bool {
+        self.is_rotating() || self.rotation_job.is_some()
     }
 
     /// Header probe of the selected video: `Some(true)` when the container can
@@ -389,6 +472,7 @@ impl MediaViewer {
                 .as_ref()
                 .is_some_and(|snap| snap.tween.is_animating(now))
             || self.video.as_ref().is_some_and(|video| video.is_playing())
+            || self.video_controls_visible(now)
     }
 
     pub fn finished(&self, now: Instant) -> bool {
@@ -421,8 +505,12 @@ impl MediaViewer {
         self.twist = 0.0;
         self.twisting = false;
         self.snap = None;
+        self.preview_source = None;
         self.preview_image = None;
         self.rotated = None;
+        // A job for the old item is dropped when its result comes back.
+        self.rotation_job = None;
+        self.video_controls_until = None;
         self.scroll = 0.0;
         true
     }
@@ -434,6 +522,7 @@ impl MediaViewer {
         self.closing = true;
         self.stop_video();
         self.stream = None;
+        self.rotation_job = None;
         self.anim.animate_to_with(0.0, now, self.spec);
     }
 
@@ -467,8 +556,6 @@ impl MediaViewer {
         if !item.video {
             self.stop_video();
             self.finish_rotation_snap(now);
-            self.refresh_rotation_preview(net, now);
-            self.refresh_rotated(net);
             return;
         }
 
@@ -522,6 +609,9 @@ impl MediaViewer {
                 }
             }
             self.video = Some(video);
+            // A fresh player starts with its controls on screen; the auto-hide
+            // deadline takes over from the first pointer activity.
+            self.video_controls_until = Some(now + VIDEO_CONTROLS_IDLE);
         }
         if let Some(video) = self.video.as_mut() {
             video.sync(now);
@@ -602,62 +692,108 @@ impl MediaViewer {
         });
     }
 
-    /// Builds the raster painted while a twist runs. Rebuilt only when the
-    /// display angle crosses a quantization step, so a gesture repaints the
-    /// small photo instead of decoding or rotating the original every frame.
-    fn refresh_rotation_preview(&mut self, net: &NetState, now: Instant) {
-        let Some(item) = self.items.get(self.index) else {
-            return;
-        };
-        if item.video || !self.is_rotating() {
-            self.preview_image = None;
-            return;
+    /// Picks the raster the cache is missing, if any. Pure: it never decodes,
+    /// reads files or blocks, so it is cheap to call from a gesture or a tick.
+    pub fn plan_rotation(&self, now: Instant) -> Option<transform::RotationTarget> {
+        let item = self.items.get(self.index)?;
+        if item.video {
+            return None;
         }
-        if self
-            .preview_source
-            .as_ref()
-            .is_none_or(|(sha256, _)| sha256 != &item.sha256)
-        {
-            self.preview_source = transform::photo_image(net, item)
-                .and_then(|image| transform::preview_source(&image))
-                .map(|source| (item.sha256.clone(), Arc::new(source)));
-            self.preview_image = None;
+        let sha256 = &item.sha256;
+
+        // A twist paints the fractional raster; a settled turn paints the
+        // re-encoded quarter-turn image. The twist wins so the gesture stays
+        // smooth, and the settled raster is encoded right after the fingers
+        // stop.
+        let rotating = self.is_rotating();
+        let preview_key =
+            rotating.then(|| transform::PreviewKey::new(sha256, self.rotation_angle(now)));
+        let preview_cached = preview_key.as_ref().is_some_and(|key| {
+            self.preview_image
+                .as_ref()
+                .is_some_and(|(cached, _)| cached.matches(key))
+        });
+        if let Some(key) = preview_key.filter(|_| !preview_cached) {
+            return Some(transform::RotationTarget::Preview(key));
         }
-        let Some((_, source)) = self.preview_source.as_ref() else {
-            return;
-        };
-        let angle = transform::quantize_angle(self.rotation_angle(now));
-        if self
-            .preview_image
-            .as_ref()
-            .is_some_and(|(cached, _)| *cached == angle)
-        {
-            return;
-        }
-        if let Some(image) = transform::rotate_preview(source, angle) {
-            self.preview_image = Some((angle, image));
-        }
+
+        let quarter_key = (self.turns != 0).then(|| transform::QuarterKey::new(sha256, self.turns));
+        let quarter_cached = quarter_key.as_ref().is_some_and(|key| {
+            self.rotated
+                .as_ref()
+                .is_some_and(|(cached, _)| cached.matches(key))
+        });
+        quarter_key
+            .filter(|_| !quarter_cached)
+            .map(transform::RotationTarget::Quarter)
     }
 
-    /// Re-encodes the current photo when the quarter turn changed.
-    fn refresh_rotated(&mut self, net: &NetState) {
-        if self.turns == 0 {
-            self.rotated = None;
-            return;
+    /// Builds the next background rotation job when the raster cache cannot
+    /// paint the current state. The caller runs it on the background executor
+    /// and hands the result back through [`Self::apply_rotation_result`]; while
+    /// the job runs the last good raster stays on screen, so neither the twist
+    /// nor the settle ever blocks the UI thread.
+    pub fn prepare_rotation_job(
+        &mut self,
+        net: &NetState,
+        now: Instant,
+    ) -> Option<transform::RotationJob> {
+        if self.rotation_job.is_some() {
+            return None;
         }
-        if self
-            .rotated
+        let target = self.plan_rotation(now)?;
+        let item = self.items.get(self.index)?;
+        let sha256 = item.sha256.clone();
+        let image = transform::photo_image(net, item)?;
+        let source = self
+            .preview_source
             .as_ref()
-            .is_some_and(|(turns, _)| *turns == self.turns)
-        {
+            .filter(|(sha, _)| sha == &sha256)
+            .map(|(_, source)| Arc::clone(source));
+        self.rotation_token += 1;
+        let token = self.rotation_token;
+        self.rotation_job = Some(token);
+        Some(transform::RotationJob {
+            token,
+            target,
+            image,
+            source,
+        })
+    }
+
+    /// Applies a finished background job. Results of a job that a page step or
+    /// a newer request replaced are dropped.
+    pub fn apply_rotation_result(&mut self, result: transform::RotationResult) {
+        if self.rotation_job != Some(result.token) {
             return;
         }
+        self.rotation_job = None;
         let Some(item) = self.items.get(self.index) else {
             return;
         };
-        self.rotated = transform::photo_image(net, item).and_then(|image| {
-            transform::rotate_image(&image, self.turns).map(|image| (self.turns, image))
-        });
+        match result.target {
+            transform::RotationTarget::Preview(key) => {
+                if key.sha256 != item.sha256 {
+                    return;
+                }
+                if let Some(source) = result.source {
+                    self.preview_source = Some((key.sha256.clone(), source));
+                }
+                if let Some(image) = result.image {
+                    self.preview_image = Some((key, image));
+                }
+            }
+            transform::RotationTarget::Quarter(key) => {
+                if key.sha256 != item.sha256 || key.turns != self.turns {
+                    return;
+                }
+                if let Some(image) = result.image {
+                    self.rotated = Some((key, image));
+                    // The settled raster is sharper than the gesture preview.
+                    self.preview_image = None;
+                }
+            }
+        }
     }
 }
 
@@ -865,6 +1001,167 @@ mod tests {
         assert_eq!(viewer.consume_scroll(-0.3), None);
         assert_eq!(viewer.consume_scroll(-0.4), Some(1));
         assert_eq!(viewer.consume_scroll(0.0), None);
+    }
+
+    #[test]
+    fn navigation_is_suppressed_right_after_a_gesture() {
+        let mut viewer = viewer();
+        let now = Instant::now();
+        viewer.note_gesture(now);
+        assert!(!viewer.can_navigate(now), "gesture must block the edge tap");
+        assert!(!viewer.can_navigate(now + NAV_SUPPRESS - Duration::from_millis(1)));
+        assert!(viewer.can_navigate(now + NAV_SUPPRESS + Duration::from_millis(1)));
+    }
+
+    #[test]
+    fn a_zoomed_picture_never_navigates() {
+        let mut viewer = viewer();
+        viewer.zoom_by(2.0);
+        assert!(!viewer.can_navigate(Instant::now() + NAV_SUPPRESS * 2));
+        viewer.zoom_by(0.5);
+        assert_eq!(viewer.zoom(), transform::MIN_ZOOM);
+        assert!(viewer.can_navigate(Instant::now() + NAV_SUPPRESS * 2));
+    }
+
+    #[test]
+    fn video_controls_hide_after_inactivity_and_come_back() {
+        let mut viewer = viewer();
+        let now = Instant::now();
+        assert!(!viewer.video_controls_visible(now));
+        assert!(viewer.poke_video_controls(now), "first touch reveals them");
+        assert!(viewer.video_controls_visible(now + Duration::from_millis(500)));
+        loader_hidden_by_deadline(&viewer, now);
+
+        // Pointer movement while they are visible only pushes the deadline.
+        assert!(!viewer.poke_video_controls(now + Duration::from_millis(500)));
+        assert!(viewer.video_controls_visible(now + VIDEO_CONTROLS_IDLE));
+        loader_hidden_by_deadline(&viewer, now + Duration::from_millis(500));
+    }
+
+    fn loader_hidden_by_deadline(viewer: &MediaViewer, touched: Instant) {
+        assert!(
+            !viewer.video_controls_visible(touched + VIDEO_CONTROLS_IDLE),
+            "controls must be gone once the idle window elapsed"
+        );
+    }
+
+    #[test]
+    fn a_result_from_a_replaced_rotation_job_is_dropped() {
+        let mut viewer = viewer();
+        viewer.rotation_token = 5;
+        viewer.rotation_job = Some(5);
+        viewer.apply_rotation_result(transform::RotationResult {
+            token: 4,
+            target: transform::RotationTarget::Preview(transform::PreviewKey::new("abc", 0.5)),
+            image: None,
+            source: None,
+        });
+        assert_eq!(
+            viewer.rotation_job,
+            Some(5),
+            "an older job must not clear the request in flight"
+        );
+        viewer.apply_rotation_result(transform::RotationResult {
+            token: 5,
+            target: transform::RotationTarget::Preview(transform::PreviewKey::new("abc", 0.5)),
+            image: None,
+            source: None,
+        });
+        assert_eq!(viewer.rotation_job, None);
+    }
+
+    #[test]
+    fn a_rotation_job_is_not_requested_twice() {
+        let mut viewer = photo_viewer();
+        viewer.twist_by(0.6);
+        assert!(viewer.plan_rotation(Instant::now()).is_some());
+        viewer.rotation_job = Some(1);
+        assert!(
+            viewer.plan_rotation(Instant::now()).is_some(),
+            "plan still describes the missing raster"
+        );
+    }
+
+    #[test]
+    fn the_raster_cache_skips_a_job_that_is_already_painted() {
+        let mut viewer = photo_viewer();
+        let now = Instant::now();
+        // A settled photo has nothing to render.
+        assert_eq!(viewer.plan_rotation(now), None);
+
+        // A twist asks for the fractional raster at its quantized angle.
+        viewer.twist_by(0.6);
+        let target = viewer.plan_rotation(now).expect("preview target");
+        let transform::RotationTarget::Preview(key) = target.clone() else {
+            panic!("a twist must request a preview");
+        };
+        // `prepare_rotation_job` sets the token; emulate it here.
+        viewer.rotation_token = 1;
+        viewer.rotation_job = Some(1);
+        viewer.apply_rotation_result(transform::RotationResult {
+            token: 1,
+            target: target.clone(),
+            image: Some(gradient(20, 20)),
+            source: None,
+        });
+        assert_eq!(
+            viewer.plan_rotation(now),
+            None,
+            "the same quantized angle must hit the cache"
+        );
+
+        // The whole angle step is one cache entry; a small nudge still hits.
+        assert!(key.matches(&transform::PreviewKey::new("abc", key.angle + 0.01)));
+
+        // Settling on the quarter turn asks for the re-encoded photo, and the
+        // settled raster then satisfies the cache.
+        viewer.settle_rotation();
+        viewer.finish_rotation_snap(Instant::now() + SNAP_DURATION);
+        assert_eq!(viewer.turns(), 1);
+        let target = viewer.plan_rotation(now).expect("quarter target");
+        let transform::RotationTarget::Quarter(key) = target.clone() else {
+            panic!("a settled turn must request the quarter raster");
+        };
+        assert_eq!(key.turns, 1);
+        viewer.rotation_token = 2;
+        viewer.rotation_job = Some(2);
+        viewer.apply_rotation_result(transform::RotationResult {
+            token: 2,
+            target,
+            image: Some(gradient(20, 20)),
+            source: None,
+        });
+        assert_eq!(viewer.plan_rotation(now), None);
+    }
+
+    fn photo_viewer() -> MediaViewer {
+        let item = MediaItem {
+            sha256: "abc".to_string(),
+            server_index: 0,
+            name: "Фотография".to_string(),
+            size: None,
+            width: 40,
+            height: 20,
+            duration_ms: 0,
+            video: false,
+            preview: None,
+        };
+        MediaViewer::new(vec![item], 0, Duration::from_millis(160))
+    }
+
+    fn gradient(width: u32, height: u32) -> Arc<Image> {
+        let mut image = image::RgbaImage::new(width, height);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = image::Rgba([(x % 255) as u8, (y % 255) as u8, 90, 255]);
+        }
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(image)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        Arc::new(Image::from_bytes(gpui::ImageFormat::Png, bytes))
     }
 
     #[test]

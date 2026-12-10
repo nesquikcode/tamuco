@@ -1,17 +1,22 @@
 //! Viewer chrome: counter, close button, video controls and the canvas-painted
-//! icons they use. Navigation lives in invisible edge strips painted by
-//! `render`, not in arrow buttons.
+//! icons they use. Photos navigate through the invisible edge strips painted by
+//! `render`; videos also get explicit arrows in their control bar, because the
+//! Android platform view swallows touches over the picture.
 
 use super::*;
 
 use gpui::{
     Bounds, ClickEvent, Context, MouseButton, PathBuilder, Pixels, Rgba, Window, canvas, div, fill,
-    point, prelude::*, px, size,
+    linear_color_stop, linear_gradient, point, prelude::*, px, size,
 };
 
 use crate::client::audio;
 use crate::client::frames::main::MainView;
 use crate::client::theme::Theme;
+
+/// Height of the overlaid video control bar. Render reserves nothing extra for
+/// it on desktop: it sits on top of the bottom of the picture.
+pub(super) const VIDEO_BAR_HEIGHT: f32 = 84.0;
 
 pub(super) fn counter_chip(theme: &Theme, index: usize, len: usize) -> gpui::AnyElement {
     div()
@@ -74,17 +79,28 @@ pub(super) fn rotate_controls(
     margin: f32,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
-    let counter_clockwise =
-        icon_button(theme, "media-rotate-ccw", true, |bounds, color, window| {
+    let counter_clockwise = icon_button(
+        theme,
+        "media-rotate-ccw",
+        true,
+        32.0,
+        |bounds, color, window| {
             paint_rotate(bounds, false, color, window);
-        })
-        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-            view.media_rotate(-1, cx);
-        }));
-    let clockwise = icon_button(theme, "media-rotate-cw", true, |bounds, color, window| {
-        paint_rotate(bounds, true, color, window);
-    })
+        },
+    )
+    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+        cx.stop_propagation();
+        view.media_rotate(-1, cx);
+    }));
+    let clockwise = icon_button(
+        theme,
+        "media-rotate-cw",
+        true,
+        32.0,
+        |bounds, color, window| {
+            paint_rotate(bounds, true, color, window);
+        },
+    )
     .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
         cx.stop_propagation();
         view.media_rotate(1, cx);
@@ -108,6 +124,7 @@ pub(super) fn video_controls(
     left: f32,
     top: f32,
     width: f32,
+    overlay: bool,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
     let video = viewer.video();
@@ -130,7 +147,7 @@ pub(super) fn video_controls(
     );
     let time_label = div()
         .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_secondary.rgba())
+        .text_color(theme.colors.text_primary.rgba())
         .child(format!(
             "{} / {}",
             audio::format_time(position),
@@ -140,13 +157,31 @@ pub(super) fn video_controls(
         theme,
         "media-play",
         enabled,
+        40.0,
         move |bounds, color, window| paint_play_pause(bounds, playing, color, window),
     );
     let mut mute = icon_button(
         theme,
         "media-mute",
         enabled,
+        40.0,
         move |bounds, color, window| paint_speaker(bounds, muted, color, window),
+    );
+    // Side arrows mirror the edge strips: the Android native surface swallows
+    // touches over the picture, so the control bar is the reliable path there.
+    let mut prev = icon_button(
+        theme,
+        "media-prev",
+        enabled && viewer.index() > 0,
+        40.0,
+        |bounds, color, window| paint_chevron(bounds, true, color, window),
+    );
+    let mut next = icon_button(
+        theme,
+        "media-next",
+        enabled && viewer.index() + 1 < viewer.len(),
+        40.0,
+        |bounds, color, window| paint_chevron(bounds, false, color, window),
     );
     if enabled {
         play = play.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
@@ -158,6 +193,18 @@ pub(super) fn video_controls(
             view.media_toggle_mute(cx);
         }));
     }
+    if enabled && viewer.index() > 0 {
+        prev = prev.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            view.media_navigate(-1, cx);
+        }));
+    }
+    if enabled && viewer.index() + 1 < viewer.len() {
+        next = next.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+            cx.stop_propagation();
+            view.media_navigate(1, cx);
+        }));
+    }
 
     div()
         .id("media-controls")
@@ -167,7 +214,21 @@ pub(super) fn video_controls(
         .w(px(width))
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(4.0))
+        // On desktop the bar is an overlay on the video, so it carries a dark
+        // gradient that fades into the picture instead of a hard panel edge.
+        .when(overlay, |bar| {
+            bar.h(px(VIDEO_BAR_HEIGHT))
+                .justify_end()
+                .px(px(theme.metrics.small_spacing + 4.0))
+                .pb(px(8.0))
+                .bg(linear_gradient(
+                    0.0,
+                    linear_color_stop(with_alpha(gpui::black().into(), 0.0), 0.0),
+                    linear_color_stop(with_alpha(gpui::black().into(), 0.76), 1.0),
+                ))
+        })
+        .when(!overlay, |bar| bar.px(px(2.0)))
         .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
         .child(timeline)
         .child(
@@ -175,9 +236,11 @@ pub(super) fn video_controls(
                 .flex()
                 .items_center()
                 .gap(px(theme.metrics.small_spacing))
+                .child(prev)
                 .child(play)
                 .child(time_label)
                 .child(div().flex_1())
+                .child(next)
                 .child(mute),
         )
         .into_any_element()
@@ -187,6 +250,7 @@ fn icon_button(
     theme: &Theme,
     id: &'static str,
     enabled: bool,
+    size: f32,
     paint: impl Fn(Bounds<Pixels>, Rgba, &mut Window) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let color = if enabled {
@@ -199,10 +263,10 @@ fn icon_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(32.0))
+        .size(px(size))
         .rounded_full()
         .bg(if enabled {
-            theme.colors.selected.rgba()
+            with_alpha(theme.colors.selected.rgba(), 0.9)
         } else {
             with_alpha(theme.colors.selected.rgba(), 0.4)
         })
@@ -211,7 +275,7 @@ fn icon_button(
                 |_, _, _| (),
                 move |bounds, _, window, _| paint(bounds, color, window),
             )
-            .size(px(16.0)),
+            .size(px(size * 0.45)),
         );
     if enabled {
         button = button.cursor_pointer();
@@ -245,7 +309,7 @@ fn timeline_slider(
     let dragging = Rc::new(Cell::new(false));
     let paint_dragging = Rc::clone(&dragging);
     let view = cx.weak_entity();
-    let mut slider = div().id("media-timeline").h(px(20.0)).w_full().child(
+    let mut slider = div().id("media-timeline").h(px(32.0)).w_full().child(
         canvas(
             |_, _, _| (),
             move |element_bounds, _, window, _| {
@@ -519,7 +583,9 @@ fn paint_slider(
         return;
     }
     let y = f32::from(bounds.center().y);
-    let height = 4.0;
+    // A wider track and thumb than the old 4/10 px slider: it is the main
+    // scrub target and has to be comfortable under a finger.
+    let height = 6.0;
     let track_bounds = Bounds::new(
         point(px(f32::from(bounds.left())), px(y - height / 2.0)),
         size(px(width), px(height)),
@@ -535,13 +601,41 @@ fn paint_slider(
         window.paint_quad(fill(filled_bounds, fill_color).corner_radii(px(height / 2.0)));
     }
 
-    let knob = 10.0;
+    let knob = 16.0;
     let knob_x = f32::from(bounds.left()) + width * fraction.clamp(0.0, 1.0) - knob / 2.0;
     let knob_bounds = Bounds::new(
         point(px(knob_x), px(y - knob / 2.0)),
         size(px(knob), px(knob)),
     );
     window.paint_quad(fill(knob_bounds, fill_color).corner_radii(px(knob / 2.0)));
+}
+
+/// Chevron for the video side arrows. `back` points left, otherwise right.
+fn paint_chevron(bounds: Bounds<Pixels>, back: bool, color: Rgba, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let thickness = px((width * 0.16).max(1.6));
+    let inset_x = width * 0.24;
+    let tip_x = if back {
+        left + inset_x
+    } else {
+        left + width - inset_x
+    };
+    let tail_x = if back {
+        left + width - inset_x
+    } else {
+        left + inset_x
+    };
+
+    let mut path = PathBuilder::stroke(thickness);
+    path.move_to(point(px(tail_x), px(top + height * 0.18)));
+    path.line_to(point(px(tip_x), px(top + height * 0.5)));
+    path.line_to(point(px(tail_x), px(top + height * 0.82)));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
 }
 
 #[cfg(test)]

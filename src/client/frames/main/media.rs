@@ -1,5 +1,5 @@
 //! Fullscreen media viewer and inline audio player actions.
-use gpui::{Context, KeyDownEvent, PinchEvent, ScrollEvent, Window};
+use gpui::{AsyncApp, Context, KeyDownEvent, PinchEvent, ScrollEvent, WeakEntity, Window};
 use std::time::{Duration, Instant};
 
 use crate::client::audio::AudioPlayer;
@@ -47,6 +47,7 @@ impl MainView {
         ));
         self.media_viewer_focus = false;
         self.ensure_current_media_download(cx);
+        self.spawn_media_rotation_worker(cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();
     }
@@ -59,7 +60,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.step_media(-1, cx);
+        self.media_navigate(-1, cx);
     }
 
     /// Shows the next photo or video.
@@ -70,12 +71,43 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         cx.stop_propagation();
-        self.step_media(1, cx);
+        self.media_navigate(1, cx);
+    }
+
+    /// Page navigation from an edge tap or a control-bar arrow. Ignored while
+    /// the photo is zoomed or moving and for a short window after any
+    /// transform gesture, so a finger that lifts over an edge strip cannot
+    /// switch the item by accident.
+    pub fn media_navigate(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let allowed = self
+            .media_viewer
+            .as_ref()
+            .is_some_and(|viewer| viewer.can_navigate(now));
+        if allowed {
+            self.step_media(delta, cx);
+        }
+    }
+
+    /// Pointer activity over the viewer: reveals the video controls and pushes
+    /// their auto-hide deadline out.
+    pub fn media_poke_controls(&mut self, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let Some(viewer) = self.media_viewer.as_mut() else {
+            return;
+        };
+        if !viewer.current().is_some_and(|item| item.video) {
+            return;
+        }
+        if viewer.poke_video_controls(now) {
+            cx.notify();
+        }
     }
 
     /// Starts or pauses the current video.
     pub fn media_toggle_playback(&mut self, cx: &mut Context<Self>) {
         let now = Instant::now();
+        self.media_poke_controls(cx);
         if let Some(video) = self
             .media_viewer
             .as_mut()
@@ -88,6 +120,7 @@ impl MainView {
 
     /// Mutes or unmutes the current video.
     pub fn media_toggle_mute(&mut self, cx: &mut Context<Self>) {
+        self.media_poke_controls(cx);
         if let Some(video) = self
             .media_viewer
             .as_mut()
@@ -101,6 +134,7 @@ impl MainView {
     /// Seeks the current video to a fraction of its duration.
     pub fn media_seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
         let now = Instant::now();
+        self.media_poke_controls(cx);
         if let Some(video) = self
             .media_viewer
             .as_mut()
@@ -170,6 +204,7 @@ impl MainView {
             true
         });
         if rotated {
+            self.pump_media_rotation(Instant::now(), cx);
             cx.notify();
         }
     }
@@ -197,17 +232,24 @@ impl MainView {
             .and_then(|viewer| viewer.consume_scroll(steps));
         if let Some(page) = page {
             cx.stop_propagation();
-            self.step_media(page, cx);
+            // Same guard as the edge taps: a wheel notch must not switch items
+            // while a photo is zoomed, panned or still moving under a gesture.
+            self.media_navigate(page, cx);
         }
     }
 
     /// Two-finger gesture over a photo: pinching zooms, twisting rotates.
     pub fn media_pinch(&mut self, event: &PinchEvent, cx: &mut Context<Self>) {
         let action = media_viewer::pinch_action(event);
+        let now = Instant::now();
         let changed = self.media_viewer.as_mut().is_some_and(|viewer| {
             if viewer.current().is_some_and(|item| item.video) {
                 return false;
             }
+            // Every pinch sample marks a transform gesture, including its end,
+            // so the click a lifting finger synthesizes over an edge strip is
+            // absorbed by the suppression window.
+            viewer.note_gesture(now);
             match action {
                 media_viewer::PinchAction::Zoom(delta) if delta != 0.0 => {
                     viewer.zoom_by((1.0 + delta).clamp(0.1, 4.0));
@@ -225,9 +267,65 @@ impl MainView {
             }
         });
         if changed {
+            self.pump_media_rotation(now, cx);
             cx.stop_propagation();
             cx.notify();
         }
+    }
+
+    /// Queues rotation raster work and runs it on the background executor. The
+    /// viewer keeps painting its last good raster, so the UI thread only
+    /// schedules the job and applies the result when it arrives.
+    fn pump_media_rotation(&mut self, now: Instant, cx: &mut Context<Self>) {
+        let net = cx.global::<NetGlobal>().net.clone();
+        let Some(viewer) = self.media_viewer.as_mut() else {
+            return;
+        };
+        let Some(job) = viewer.prepare_rotation_job(&net, now) else {
+            return;
+        };
+        cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { job.run() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(viewer) = view.media_viewer.as_mut() {
+                    viewer.apply_rotation_result(result);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Keeps the rotation cache warm while the viewer is mounted. Gestures pump
+    /// a job directly; this poll only covers the eased snap, whose angle moves
+    /// without a new input event.
+    fn spawn_media_rotation_worker(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
+            loop {
+                let Ok(state) = this.update(cx, |view, cx| {
+                    view.pump_media_rotation(Instant::now(), cx);
+                    view.media_viewer
+                        .as_ref()
+                        .map(|viewer| viewer.rotation_busy())
+                }) else {
+                    return;
+                };
+                let Some(busy) = state else {
+                    // The viewer was closed; the next open spawns a new worker.
+                    return;
+                };
+                let tick = if busy {
+                    Duration::from_millis(16)
+                } else {
+                    Duration::from_millis(120)
+                };
+                cx.background_executor().timer(tick).await;
+            }
+        })
+        .detach();
     }
 
     pub(super) fn sync_media_viewer(&mut self, net: &NetState, now: Instant) {

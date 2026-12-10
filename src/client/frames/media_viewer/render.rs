@@ -18,7 +18,9 @@ use crate::client::thumbnail;
 #[cfg(target_os = "android")]
 use gpui_mobile::components::platform_view_element::platform_view_element;
 
-use super::controls::{close_button, counter_chip, rotate_controls, video_controls};
+use super::controls::{
+    VIDEO_BAR_HEIGHT, close_button, counter_chip, rotate_controls, video_controls,
+};
 
 /// Paints the fullscreen viewer over the whole application root.
 pub fn render(
@@ -38,11 +40,16 @@ pub fn render(
     let height = layout.height.max(1.0);
     let margin = theme.metrics.spacing.max(12.0);
     let top_reserved = theme.metrics.small_font_size * 3.0 + margin;
-    let bottom_reserved = if item.video { 92.0 } else { margin };
-    // The navigation arrows are gone, so the media may use the whole pane
-    // width. The height budget starts below the close/counter row and ends
-    // above the video controls. `min` keeps the source aspect ratio: the tile
-    // is full width for wide media and full height for tall media, never
+    // On the desktop the video controls overlay the bottom of the picture, so
+    // the player keeps the space its own timeline used to reserve. Android
+    // paints the native surface over the media rect and needs a real strip
+    // below it, so that space stays reserved there.
+    let android = cfg!(target_os = "android");
+    let bottom_reserved = if item.video && android { 92.0 } else { margin };
+    // The navigation strips sit inside the picture, so the media may use the
+    // whole pane width. The height budget starts below the close/counter row and
+    // ends above the video controls. `min` keeps the source aspect ratio: the
+    // tile is full width for wide media and full height for tall media, never
     // stretched.
     let available_width = (width - margin * 2.0).max(80.0);
     let available_height = (height - top_reserved - bottom_reserved).max(80.0);
@@ -148,7 +155,12 @@ pub fn render(
         .items_center()
         .justify_center()
         .overflow_hidden()
-        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.stop_propagation()))
+        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+            // A tap on the video brings its controls back on screen; the tap
+            // does not reach the backdrop, so it must not close the viewer.
+            view.media_poke_controls(cx);
+            cx.stop_propagation();
+        }))
         .on_pinch(cx.listener(|view, event: &PinchEvent, _, cx| {
             view.media_pinch(event, cx);
         }))
@@ -270,41 +282,46 @@ pub fn render(
     }
 
     // Edge taps replace the arrow buttons: the left strip of the picture goes
-    // back, the right strip advances. The strips are invisible and live inside
-    // the media rectangle, so they never cover the backdrop's close-on-tap
-    // area outside the picture.
+    // back, the right strip advances. For a photo the invisible strips live
+    // inside the media rectangle; for a video the Android platform view covers
+    // that rectangle and swallows GPUI touches, so they move into the gutters
+    // beside the player instead.
     let strip = (media_width * 0.18).clamp(44.0, 110.0);
-    if viewer.index() > 0 {
-        media = media.child(
-            div()
-                .id("media-prev-zone")
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .w(px(strip))
-                .h_full()
-                .cursor_pointer()
-                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    view.step_media(-1, cx);
-                })),
-        );
-    }
-    if viewer.index() + 1 < viewer.len() {
-        media = media.child(
-            div()
-                .id("media-next-zone")
-                .absolute()
-                .top(px(0.0))
-                .right(px(0.0))
-                .w(px(strip))
-                .h_full()
-                .cursor_pointer()
-                .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-                    cx.stop_propagation();
-                    view.step_media(1, cx);
-                })),
-        );
+    let has_prev = viewer.index() > 0;
+    let has_next = viewer.index() + 1 < viewer.len();
+    if !item.video {
+        if has_prev {
+            media = media.child(
+                div()
+                    .id("media-prev-zone")
+                    .absolute()
+                    .top(px(0.0))
+                    .left(px(0.0))
+                    .w(px(strip))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        view.media_navigate(-1, cx);
+                    })),
+            );
+        }
+        if has_next {
+            media = media.child(
+                div()
+                    .id("media-next-zone")
+                    .absolute()
+                    .top(px(0.0))
+                    .right(px(0.0))
+                    .w(px(strip))
+                    .h_full()
+                    .cursor_pointer()
+                    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        view.media_navigate(1, cx);
+                    })),
+            );
+        }
     }
 
     let mut backdrop = div()
@@ -323,27 +340,82 @@ pub fn render(
         .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
             view.close_media_viewer(window, cx);
         }))
+        .on_mouse_move(cx.listener(|view, _: &MouseMoveEvent, _, cx| {
+            // Any pointer activity revives the auto-hiding video controls.
+            view.media_poke_controls(cx);
+        }))
         .on_scroll(cx.listener(|view, event: &ScrollEvent, _, cx| {
             view.media_scroll(event, cx);
         }))
         .child(media);
 
+    if item.video {
+        // The strips stay beside the video rectangle, from the picture's top to
+        // its bottom, so the close-on-tap area above and below still works.
+        let gutter = media_left.max(0.0).min(96.0);
+        if gutter >= 44.0 {
+            if has_prev {
+                backdrop = backdrop.child(
+                    div()
+                        .id("media-video-prev-zone")
+                        .absolute()
+                        .top(px(media_top))
+                        .left(px(0.0))
+                        .w(px(gutter))
+                        .h(px(media_height))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.media_navigate(-1, cx);
+                        })),
+                );
+            }
+            if has_next {
+                backdrop = backdrop.child(
+                    div()
+                        .id("media-video-next-zone")
+                        .absolute()
+                        .top(px(media_top))
+                        .right(px(0.0))
+                        .w(px(gutter))
+                        .h(px(media_height))
+                        .cursor_pointer()
+                        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            view.media_navigate(1, cx);
+                        })),
+                );
+            }
+        }
+    }
+
     backdrop = backdrop.child(counter_chip(theme, viewer.index() + 1, viewer.len()));
     backdrop = backdrop.child(close_button(theme, margin, cx));
 
     if item.video {
-        let controls_width = media_width;
-        let controls_left = media_left;
-        let controls_top = media_top + media_height + theme.metrics.small_spacing;
-        backdrop = backdrop.child(video_controls(
-            theme,
-            viewer,
-            controls_enabled,
-            controls_left,
-            controls_top,
-            controls_width,
-            cx,
-        ));
+        // Desktop overlays the controls on the video; the Android native
+        // surface sits above this layer, so its controls stay in a strip below
+        // the picture (where the reserved space is) and never auto-hide out of
+        // reach.
+        let overlay = !android;
+        let controls_visible = controls_enabled && (android || viewer.video_controls_visible(now));
+        if controls_visible {
+            let controls_top = if overlay {
+                media_top + (media_height - VIDEO_BAR_HEIGHT).max(0.0)
+            } else {
+                media_top + media_height + theme.metrics.small_spacing
+            };
+            backdrop = backdrop.child(video_controls(
+                theme,
+                viewer,
+                controls_enabled,
+                media_left,
+                controls_top,
+                media_width,
+                overlay,
+                cx,
+            ));
+        }
     } else {
         backdrop = backdrop.child(rotate_controls(theme, margin, cx));
     }
