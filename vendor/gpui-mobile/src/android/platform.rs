@@ -49,42 +49,267 @@ use std::{
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
 use super::{
+    AndroidBackend,
     dispatcher::AndroidDispatcher,
     display::{AndroidDisplay, DisplayList},
     window::{AndroidWindow, WindowList},
-    AndroidBackend,
 };
 use gpui_wgpu::GpuContext;
 
-// ── stub: clipboard ───────────────────────────────────────────────────────────
+// ── clipboard ─────────────────────────────────────────────────────────────────
 
-/// Android clipboard (thin wrapper over `ClipboardManager` via JNI).
+/// Label attached to every clip Tamuco puts on the Android clipboard.
+const CLIPBOARD_LABEL: &str = "Tamuco";
+
+/// Android clipboard: a thin wrapper over `android.content.ClipboardManager`
+/// reached over JNI, with an in-process fallback.
 ///
-/// A real implementation would call into Java via `jni-rs`; for now we use
-/// an in-process string store so the rest of the platform compiles.
+/// Writes go to the system clipboard (`ClipData.newPlainText` +
+/// `ClipboardManager.setPrimaryClip`) and are mirrored into `fallback`, so a
+/// write is observable on paths without a JVM or Activity (host-driven tests,
+/// headless runs) and survives a transient JNI failure. Reads prefer the system
+/// clipboard: the fallback is consulted only when the JNI path fails, so text
+/// copied in another app always wins over a stale mirror.
+///
+/// The fallback is a `Mutex` rather than `&mut self` state because the platform
+/// keeps the clipboard behind an `Arc`: `read`/`write` therefore run without
+/// the platform-state mutex held. That matters because the JNI call can run
+/// Java code that re-enters the platform (clip listeners, dispatched tasks),
+/// and `parking_lot::Mutex` is not re-entrant.
 #[derive(Default)]
 pub struct AndroidClipboard {
-    contents: Option<String>,
+    /// Last value written by this process, used when JNI is unavailable.
+    fallback: Mutex<Option<String>>,
 }
 
 impl AndroidClipboard {
+    /// Read the system clipboard, or the fallback when JNI cannot be used.
     pub fn read(&self) -> Option<String> {
-        self.contents.clone()
+        if !jvm_available() {
+            log::debug!("clipboard read: no JVM, using in-process fallback");
+            return self.fallback.lock().clone();
+        }
+        match Self::read_via_jni() {
+            Ok(text) => text,
+            Err(err) => {
+                log::warn!("clipboard read via JNI failed, using in-process fallback: {err}");
+                self.fallback.lock().clone()
+            }
+        }
     }
 
-    pub fn write(&mut self, text: String) {
-        self.contents = Some(text);
+    /// Write `text` both to the system clipboard and the fallback store.
+    pub fn write(&self, text: String) {
+        if !jvm_available() {
+            log::debug!("clipboard write: no JVM, storing in-process fallback only");
+        } else if let Err(err) = Self::write_via_jni(&text) {
+            log::warn!("clipboard write via JNI failed, storing in-process fallback only: {err}");
+        }
+        *self.fallback.lock() = Some(text);
     }
 
-    pub fn clear(&mut self) {
-        self.contents = None;
+    /// Drop the in-process fallback.
+    ///
+    /// Unused by the client today; the system clipboard is left untouched
+    /// because `ClipboardManager.clearPrimaryClip` only exists on API 28+.
+    pub fn clear(&self) {
+        *self.fallback.lock() = None;
     }
+
+    /// Read `ClipboardManager.getPrimaryClip().getItemAt(0).getText()`.
+    ///
+    /// Returns `Ok(None)` when the clipboard holds no clip, no item, or an item
+    /// without text (e.g. a URI or an image). Java exceptions are cleared and
+    /// reported as `Err` so the caller can fall back instead of unwinding
+    /// through JNI.
+    fn read_via_jni() -> Result<Option<String>, String> {
+        use crate::android::jni::get_string;
+
+        super::jni::with_env(|env| {
+            let Some(manager) = clipboard_manager(env)? else {
+                return Ok(None);
+            };
+
+            // ClipboardManager.getPrimaryClip()
+            let clip = env
+                .call_method(
+                    &manager,
+                    jni::jni_str!("getPrimaryClip"),
+                    jni::jni_sig!("()Landroid/content/ClipData;"),
+                    &[],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    format!("getPrimaryClip failed: {e}")
+                })?;
+            if clip.is_null() {
+                return Ok(None);
+            }
+
+            // ClipData.getItemCount()
+            let count = env
+                .call_method(
+                    &clip,
+                    jni::jni_str!("getItemCount"),
+                    jni::jni_sig!("()I"),
+                    &[],
+                )
+                .and_then(|value| value.i())
+                .map_err(|e| {
+                    env.exception_clear();
+                    format!("getItemCount failed: {e}")
+                })?;
+            if count <= 0 {
+                return Ok(None);
+            }
+
+            // ClipData.getItemAt(0)
+            let item = env
+                .call_method(
+                    &clip,
+                    jni::jni_str!("getItemAt"),
+                    jni::jni_sig!("(I)Landroid/content/ClipData$Item;"),
+                    &[jni::objects::JValue::Int(0)],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    format!("getItemAt(0) failed: {e}")
+                })?;
+            if item.is_null() {
+                return Ok(None);
+            }
+
+            // ClipData.Item.getText() -> CharSequence
+            let text = env
+                .call_method(
+                    &item,
+                    jni::jni_str!("getText"),
+                    jni::jni_sig!("()Ljava/lang/CharSequence;"),
+                    &[],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    format!("ClipData.Item.getText failed: {e}")
+                })?;
+            if text.is_null() {
+                return Ok(None);
+            }
+
+            // The clip may carry any CharSequence (e.g. SpannedString), not a
+            // java.lang.String, so go through toString() before reading it.
+            let text = env
+                .call_method(
+                    &text,
+                    jni::jni_str!("toString"),
+                    jni::jni_sig!("()Ljava/lang/String;"),
+                    &[],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    format!("CharSequence.toString failed: {e}")
+                })?;
+
+            let text = get_string(env, &text);
+            Ok(if text.is_empty() { None } else { Some(text) })
+        })
+    }
+
+    /// Write via `ClipData.newPlainText` + `ClipboardManager.setPrimaryClip`.
+    fn write_via_jni(text: &str) -> Result<(), String> {
+        use crate::android::jni::JniExt;
+
+        super::jni::with_env(|env| {
+            let Some(manager) = clipboard_manager(env)? else {
+                return Err("ClipboardManager unavailable".to_string());
+            };
+
+            let label = env.new_string(CLIPBOARD_LABEL).e()?;
+            let text = env.new_string(text).e()?;
+
+            // ClipData.newPlainText(CharSequence label, CharSequence text)
+            let clip = env
+                .call_static_method(
+                    jni::jni_str!("android/content/ClipData"),
+                    jni::jni_str!("newPlainText"),
+                    jni::jni_sig!(
+                        "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;"
+                    ),
+                    &[
+                        jni::objects::JValue::Object(&label),
+                        jni::objects::JValue::Object(&text),
+                    ],
+                )
+                .and_then(|value| value.l())
+                .map_err(|e| {
+                    env.exception_clear();
+                    format!("ClipData.newPlainText failed: {e}")
+                })?;
+            if clip.is_null() {
+                return Err("ClipData.newPlainText returned null".to_string());
+            }
+
+            // ClipboardManager.setPrimaryClip(ClipData)
+            env.call_method(
+                &manager,
+                jni::jni_str!("setPrimaryClip"),
+                jni::jni_sig!("(Landroid/content/ClipData;)V"),
+                &[jni::objects::JValue::Object(&clip)],
+            )
+            .map_err(|e| {
+                env.exception_clear();
+                format!("setPrimaryClip failed: {e}")
+            })?;
+
+            Ok(())
+        })
+    }
+}
+
+/// Whether a Java VM is available to make JNI calls at all.
+fn jvm_available() -> bool {
+    !super::jni::java_vm().is_null()
+}
+
+/// Resolve the Activity's `ClipboardManager`.
+///
+/// `Context.getSystemService(Context.CLIPBOARD_SERVICE)` with the string
+/// constant `"clipboard"`. Returns `Ok(None)` when the service is missing,
+/// which is treated as an empty clipboard rather than an error.
+fn clipboard_manager<'local>(
+    env: &mut jni::Env<'local>,
+) -> Result<Option<jni::objects::JObject<'local>>, String> {
+    use crate::android::jni::{self as jni_helpers, JniExt};
+
+    let activity = jni_helpers::activity(env)?;
+
+    let service_name = env.new_string("clipboard").e()?;
+    let manager = env
+        .call_method(
+            &activity,
+            jni::jni_str!("getSystemService"),
+            jni::jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"),
+            &[jni::objects::JValue::Object(&service_name)],
+        )
+        .and_then(|value| value.l())
+        .map_err(|e| {
+            env.exception_clear();
+            format!("getSystemService(clipboard) failed: {e}")
+        })?;
+
+    if manager.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(manager))
 }
 
 // ── stub: credential store ────────────────────────────────────────────────────
@@ -139,7 +364,9 @@ struct AndroidPlatformState {
     text_system: Arc<CosmicTextSystem>,
 
     // ── I/O ───────────────────────────────────────────────────────────────────
-    clipboard: AndroidClipboard,
+    /// Shared separately from the rest of the state so read/write can run
+    /// their JNI calls without this mutex held — see `AndroidClipboard`.
+    clipboard: Arc<AndroidClipboard>,
     credentials: AndroidCredentialStore,
 
     // ── lifecycle callbacks ───────────────────────────────────────────────────
@@ -406,7 +633,7 @@ impl AndroidPlatform {
                 windows: WindowList::default(),
                 displays,
                 text_system,
-                clipboard: AndroidClipboard::default(),
+                clipboard: Arc::new(AndroidClipboard::default()),
                 credentials: AndroidCredentialStore::default(),
                 finish_launching: None,
                 quit_callback: None,
@@ -649,14 +876,20 @@ impl AndroidPlatform {
 
     // ── clipboard ─────────────────────────────────────────────────────────────
 
-    /// Write `text` to the clipboard.
+    /// Take a shared handle to the clipboard without holding the state lock
+    /// across the JNI round-trip.
+    fn clipboard(&self) -> Arc<AndroidClipboard> {
+        Arc::clone(&self.state.lock().clipboard)
+    }
+
+    /// Write `text` to the system clipboard.
     pub fn write_to_clipboard(&self, text: String) {
-        self.state.lock().clipboard.write(text);
+        self.clipboard().write(text);
     }
 
     /// Read the current clipboard contents.
     pub fn read_from_clipboard(&self) -> Option<String> {
-        self.state.lock().clipboard.read()
+        self.clipboard().read()
     }
 
     // ── credential store ──────────────────────────────────────────────────────
@@ -1302,18 +1535,11 @@ impl Platform for AndroidPlatform {
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        self.state
-            .lock()
-            .clipboard
-            .read()
-            .map(ClipboardItem::new_string)
+        self.clipboard().read().map(ClipboardItem::new_string)
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        self.state
-            .lock()
-            .clipboard
-            .write(item.text().unwrap_or_default());
+        self.clipboard().write(item.text().unwrap_or_default());
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1686,10 +1912,11 @@ mod tests {
     #[test]
     fn credentials_missing_returns_none() {
         let p = headless();
-        assert!(p
-            .read_credentials("no-such-service", "user")
-            .unwrap()
-            .is_none());
+        assert!(
+            p.read_credentials("no-such-service", "user")
+                .unwrap()
+                .is_none()
+        );
     }
 
     // ── misc platform queries ─────────────────────────────────────────────────

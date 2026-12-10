@@ -16,9 +16,9 @@ The upstream `example/` app (demos, sample Android/iOS projects) and build
 artifacts are not vendored: nothing in the library references them.
 
 Upstream is unchanged except for the frame pacing, Back/IME, volume
-pass-through and two-finger gesture work below. Everything else still tracks
-the git branch, so re-applying these edits when the crate is updated is a
-small, well-contained diff.
+pass-through, two-finger gesture and clipboard work below. Everything else
+still tracks the git branch, so re-applying these edits when the crate is
+updated is a small, well-contained diff.
 
 ## Why: animations ran at 28 fps on a 60 Hz phone
 
@@ -207,6 +207,63 @@ was dead in both directions.
 - Test: `volume_keys_are_handed_back_to_the_system` pins the three volume
   codes and checks that Back and ordinary keys still go to GPUI.
 
+## Why: copying a message put nothing on the clipboard
+
+`cx.write_to_clipboard` reached `AndroidPlatform::write_to_clipboard`, but
+`AndroidClipboard` in `src/android/platform.rs` was an in-memory
+`Option<String>` stub: nothing ever called `ClipboardManager`. A "copy" looked
+like it worked inside the app and pasting anywhere (or reading the clipboard
+from another app) still showed the previous contents.
+
+## Changes: system clipboard over JNI
+
+### `src/android/platform.rs`
+
+- `AndroidClipboard` is now a real `android.content.ClipboardManager` client
+  reached through the existing `android::jni` helpers (`with_env`, `activity`,
+  `JniExt`, `get_string`), the same path `open_url` uses.
+  `Context.getSystemService("clipboard")` resolves the manager.
+- Write: `ClipData.newPlainText("Tamuco", text)` then
+  `ClipboardManager.setPrimaryClip(clip)`.
+- Read: `getPrimaryClip()` → `getItemCount()` (bail on 0) → `getItemAt(0)` →
+  `getText()` → `toString()`. `getText()` returns a `CharSequence`, not
+  necessarily a `java.lang.String`, so the extra `toString()` keeps
+  `GetStringUTFChars` on a real String. Null clip, null item, null text and Java
+  exceptions all end as `None` or the fallback; failures are logged with
+  `log::warn!`, never panicked.
+- Exact JNI signatures:
+  `getSystemService(Ljava/lang/String;)Ljava/lang/Object;`,
+  `setPrimaryClip(Landroid/content/ClipData;)V`,
+  `getPrimaryClip()Landroid/content/ClipData;`,
+  `getItemCount()I`,
+  `getItemAt(I)Landroid/content/ClipData$Item;`,
+  `getText()Ljava/lang/CharSequence;`,
+  `toString()Ljava/lang/String;`, and the static
+  `newPlainText(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;`.
+- Fallback: the last written string stays in an in-process
+  `Mutex<Option<String>>`. A write always mirrors into it; a read uses it only
+  when no JVM exists or the JNI read fails, so text copied in another app wins
+  over a stale mirror. This keeps the headless round-trip tests and any
+  host-driven path working without a JVM or Activity.
+- Locking: the platform state now stores `Arc<AndroidClipboard>` and
+  `write_to_clipboard` / `read_from_clipboard` clone the handle before the JNI
+  call, so `Mutex<AndroidPlatformState>` is never held across JNI. The call can
+  run Java code that re-enters the platform (clip listeners, dispatched tasks)
+  and that `parking_lot::Mutex` is not re-entrant.
+- Tests: `clipboard_round_trip` and `clipboard_overwrite` are unchanged. They
+  run through the fallback on a JVM-less build; on a device they exercise the
+  real clipboard, where `clipboard_round_trip`'s initial `is_none()` assumes an
+  empty system clipboard.
+
+### Re-applying after an upstream update
+
+Replace the whole `// ── clipboard ──` block (`CLIPBOARD_LABEL` through
+`clipboard_manager`) and the three call sites:
+`AndroidPlatformState.clipboard`, the inherent
+`read_from_clipboard`/`write_to_clipboard`, and the `Platform` impl pair. No
+Java-side helper is needed: unlike `packages/clipboard`, this path calls the
+framework classes directly.
+
 ## What is not verifiable here
 
 No device, emulator, adb or GUI is used. The pacing numbers above come from
@@ -224,4 +281,9 @@ stream and show the system volume panel without the app swallowing the press.
 Watch `adb logcat -s gpui-android` and check for
 `back ime_visible=true -> hide ime`
 on the first Back press with the keyboard open and
-`back ime_visible=false -> forward` on the next one.
+`back ime_visible=false -> forward` on the next one. The clipboard path is in
+the same category: `cargo check` proves the JNI calls type-check, not that
+`ClipboardManager` accepts them. On the device, copy a message, switch to
+another app and paste; then copy there and read the clipboard back in Tamuco.
+A `clipboard ... via JNI failed` warning under the same tag means the framework
+call was rejected and the app fell back to the in-process value.
