@@ -1,14 +1,15 @@
 //! Attachment tiles of the message list: photo and video thumbnails, generic
 //! file rows, the audio player and their download and size overlays.
 
+use std::cell::Cell;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Bounds, Div, Image, ObjectFit, Pixels, Rgba, WeakEntity, Window, canvas, div, fill, img, point,
-    prelude::*, px, size,
+    Bounds, DispatchPhase, Div, Image, MouseButton, ObjectFit, PathBuilder, Pixels, Rgba,
+    WeakEntity, Window, canvas, div, fill, img, point, prelude::*, px, size,
 };
 
 use super::composer::paint_progress_ring;
@@ -31,6 +32,21 @@ const FILE_TILE_WIDTH: f32 = 340.0;
 
 /// Fixed width of an audio player tile in the chat message list.
 const AUDIO_TILE_WIDTH: f32 = 360.0;
+
+/// Round transport button of the audio mini-player. Big enough to be a
+/// comfortable touch target on a phone.
+const AUDIO_TRANSPORT_SIZE: f32 = 40.0;
+
+/// Height of the seek row. The painted track is much thinner, so the whole row
+/// stays a comfortable touch target instead of an 18 px sliver.
+const AUDIO_SLIDER_HEIGHT: f32 = 30.0;
+
+/// Thickness of the painted seek track.
+const AUDIO_TRACK_HEIGHT: f32 = 6.0;
+
+/// Diameter of the seek thumb. The track is inset by half of it so the thumb
+/// never paints past the row's ends.
+const AUDIO_THUMB_SIZE: f32 = 16.0;
 
 /// One 2 px inset around every attachment of a message. The inset and the gap
 /// between tiles are the same size, so stacked images look evenly spaced and
@@ -215,7 +231,7 @@ fn attachment_min_width(attachment: &Attachments, max_media_width: f32) -> f32 {
         | Attachments::Video { width, height, .. } => {
             media_dimensions(*width, *height, max_media_width).0
         }
-        Attachments::Audio { .. } => AUDIO_TILE_WIDTH.min(max_media_width),
+        Attachments::Audio { .. } => audio_tile_width(max_media_width),
         Attachments::File { .. } => FILE_TILE_WIDTH.min(max_media_width),
         Attachments::PhotoUrl { .. } => 0.0,
     }
@@ -717,6 +733,11 @@ fn file_tile(
     .into_any_element()
 }
 
+/// Width of the audio mini-player: follows a narrow pane, capped for desktop.
+fn audio_tile_width(max_width: f32) -> f32 {
+    max_width.min(AUDIO_TILE_WIDTH).max(1.0)
+}
+
 fn audio_tile(
     theme: &Theme,
     sha256: &str,
@@ -749,40 +770,49 @@ fn audio_tile(
         (position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
     };
 
-    let upload_name = name.to_string();
+    // The transport icon is painted, not typed. Android fonts have no "▶"/"⏸"
+    // glyphs, so the old text glyphs showed up as empty boxes there.
+    let transport_color = if cached {
+        theme.colors.text_primary.rgba()
+    } else {
+        theme.colors.text_muted.rgba()
+    };
+    let play_sha = sha256.to_string();
+    let play_name = name.to_string();
     let mut play = div()
         .id(("audio-play", attachment_id(sha256)))
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
-        .size(px(36.0))
+        .size(px(AUDIO_TRANSPORT_SIZE))
         .rounded_full()
         .bg(if cached {
             theme.colors.accent.rgba()
         } else {
             theme.colors.selected.rgba()
         })
-        .text_size(px(16.0))
-        .text_color(if cached {
-            theme.colors.text_primary.rgba()
-        } else {
-            theme.colors.text_muted.rgba()
-        })
         .cursor_pointer()
         .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
-        .child(if playing { "⏸" } else { "▶" });
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    paint_transport_icon(bounds, playing, transport_color, window);
+                },
+            )
+            .size_full(),
+        );
 
     if downloading {
         play = play.child(download_progress_overlay(theme, progress));
     }
 
-    let play_sha = sha256.to_string();
     play = play.on_click(view_listener(
         view,
         move |view, _: &gpui::ClickEvent, _, cx| {
             cx.stop_propagation();
-            view.play_audio(server_index, &play_sha, &upload_name, duration_ms, cx);
+            view.play_audio(server_index, &play_sha, &play_name, duration_ms, cx);
         },
     ));
 
@@ -796,67 +826,66 @@ fn audio_tile(
         view,
     );
 
-    // Compact vertical player: one header row with the transport, name and
-    // total duration, then a full-width seek bar. The old three-column layout
-    // squeezed the slider between the play button and the name on phones.
+    // Landscape mini-player: transport on the left, then a two-row column with
+    // the file name over the timeline. It reads wide and low instead of the
+    // tall stacked player the tile used to be.
     let mut header = div()
         .flex()
         .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .w_full();
-    header = header.child(play).child(
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w(px(0.0))
-            .gap(px(1.0))
-            .child(
-                div()
-                    .truncate()
-                    .text_size(px(theme.metrics.font_size))
-                    .text_color(theme.colors.text_primary.rgba())
-                    .child(if name.trim().is_empty() {
-                        "Аудио".to_string()
-                    } else {
-                        name.to_string()
-                    }),
-            )
-            .child(
-                div()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_muted.rgba())
-                    .child(format_size(size)),
-            ),
-    );
+        .gap(px(6.0))
+        .w_full()
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(theme.metrics.font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(if name.trim().is_empty() {
+                    "Аудио".to_string()
+                } else {
+                    name.to_string()
+                }),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child(format_size(size)),
+        );
     if !cached && !downloading {
         header = header.child(download_button(theme));
     }
 
+    let timeline = div()
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .w_full()
+        .child(audio_time_label(theme, audio::format_time(position)))
+        .child(slider)
+        .child(audio_time_label(theme, audio::format_time(duration)));
+
     let row = div()
         .id(("audio-row", attachment_id(sha256)))
         .flex()
-        .flex_col()
-        .gap(px(4.0))
-        // The player follows the pane, but never grows past a comfortable
-        // mini-player width on desktop.
-        // Follows the bubble: no background of its own, so the player reads as
-        // part of the message instead of a tile inside it.
-        .w(px(max_width.min(AUDIO_TILE_WIDTH).max(1.0)))
+        .items_center()
+        .gap(px(10.0))
+        .w(px(audio_tile_width(max_width)))
         .p(px(8.0))
         .rounded(px(theme.metrics.corner_radius))
         .cursor_pointer()
-        .child(header)
-        .child(slider)
+        .child(play)
         .child(
             div()
                 .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child(audio::format_time(position))
-                .child(audio::format_time(duration)),
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .gap(px(3.0))
+                .child(header)
+                .child(timeline),
         );
 
     let sha256 = sha256.to_string();
@@ -870,18 +899,24 @@ fn audio_tile(
     .into_any_element()
 }
 
+fn audio_time_label(theme: &Theme, label: String) -> Div {
+    div()
+        .flex_shrink_0()
+        .text_size(px(theme.metrics.small_font_size))
+        .text_color(theme.colors.text_muted.rgba())
+        .child(label)
+}
+
 fn audio_slider(
     theme: &Theme,
     sha256: &str,
     fraction: f32,
     enabled: bool,
     server_index: Option<usize>,
-    slider_bounds: &SliderBounds,
+    _slider_bounds: &SliderBounds,
     view: &WeakEntity<MainView>,
 ) -> gpui::Stateful<Div> {
     let fraction = fraction.clamp(0.0, 1.0);
-    let bounds = Rc::clone(slider_bounds);
-    let paint_bounds = Rc::clone(slider_bounds);
     let track = with_alpha(
         theme.colors.text_primary.rgba(),
         if enabled { 0.28 } else { 0.14 },
@@ -892,35 +927,125 @@ fn audio_slider(
         theme.colors.text_muted.rgba()
     };
 
-    div()
+    // This slider keeps its own painted geometry. The shared `slider_bounds`
+    // in the chat frame is written by every audio tile, so a press could be
+    // resolved against a different player's bar.
+    let bounds = Rc::new(Cell::new((0.0_f32, 0.0_f32)));
+    let paint_bounds = Rc::clone(&bounds);
+    let rect = Rc::new(Cell::new((0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32)));
+    let paint_rect = Rc::clone(&rect);
+    let paint_view = view.clone();
+
+    let mut slider = div()
         .id(("audio-slider", attachment_id(sha256)))
-        .h(px(18.0))
-        .w_full()
-        .cursor_pointer()
-        .on_click(view_listener(
-            view,
-            move |view, event: &gpui::ClickEvent, _, cx| {
+        .flex()
+        .items_center()
+        .flex_1()
+        .min_w(px(48.0))
+        .h(px(AUDIO_SLIDER_HEIGHT))
+        .cursor_pointer();
+
+    if enabled {
+        // A seek press must not also reach the row and toggle playback. While
+        // the track is disabled there is nothing to seek, so the click is left
+        // to bubble up and start the download/playback.
+        slider = slider.on_click(|_, _, cx| cx.stop_propagation());
+        let press_bounds = Rc::clone(&bounds);
+        slider = slider.on_mouse_down(
+            MouseButton::Left,
+            view_listener(view, move |view, event: &gpui::MouseDownEvent, _, cx| {
                 cx.stop_propagation();
-                let (left, width) = bounds.get();
-                if enabled && width > 0.0 {
-                    let fraction = ((f32::from(event.position().x) - left) / width).clamp(0.0, 1.0);
-                    view.seek_audio(server_index, fraction, cx);
+                let fraction = audio_fraction_at(&press_bounds, f32::from(event.position.x));
+                view.seek_audio(server_index, fraction, cx);
+            }),
+        );
+        let move_bounds = Rc::clone(&bounds);
+        slider = slider.on_mouse_move(view_listener(
+            view,
+            move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                if event.pressed_button != Some(MouseButton::Left) {
+                    return;
                 }
+                cx.stop_propagation();
+                let fraction = audio_fraction_at(&move_bounds, f32::from(event.position.x));
+                view.seek_audio(server_index, fraction, cx);
             },
-        ))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |element_bounds, _, window, _| {
-                    paint_bounds.set((
-                        f32::from(element_bounds.left()),
-                        f32::from(element_bounds.size.width),
-                    ));
-                    paint_slider(element_bounds, fraction, track, fill_color, window);
-                },
-            )
-            .size_full(),
+        ));
+    }
+
+    slider.child(
+        canvas(
+            |_, _, _| (),
+            move |element_bounds, _, window, _| {
+                let left = f32::from(element_bounds.left());
+                let top = f32::from(element_bounds.top());
+                let width = f32::from(element_bounds.size.width);
+                let height = f32::from(element_bounds.size.height);
+                paint_bounds.set((left, width));
+                paint_rect.set((left, top, width, height));
+                if enabled {
+                    register_audio_seek_drag(
+                        window,
+                        &paint_view,
+                        &paint_bounds,
+                        &paint_rect,
+                        server_index,
+                    );
+                }
+                paint_slider(element_bounds, fraction, track, fill_color, window);
+            },
         )
+        .size_full(),
+    )
+}
+
+/// Fraction of the painted track under `x`. Uses the same inset as
+/// [`paint_slider`], so a press on the thumb maps to its painted position.
+fn audio_fraction(left: f32, width: f32, x: f32) -> f32 {
+    let inset = AUDIO_THUMB_SIZE / 2.0;
+    let track_width = width - inset * 2.0;
+    if track_width <= 0.0 {
+        return 0.0;
+    }
+    ((x - left - inset) / track_width).clamp(0.0, 1.0)
+}
+
+fn audio_fraction_at(bounds: &Rc<Cell<(f32, f32)>>, x: f32) -> f32 {
+    let (left, width) = bounds.get();
+    audio_fraction(left, width, x)
+}
+
+/// Follows a finger that started on the seek row. This GPUI build streams a
+/// touch drag only while the gesture is claimed; an unclaimed one becomes a
+/// list pan. Claiming it keeps the move samples and their absolute positions.
+fn register_audio_seek_drag(
+    window: &mut Window,
+    view: &WeakEntity<MainView>,
+    bounds: &Rc<Cell<(f32, f32)>>,
+    rect: &Rc<Cell<(f32, f32, f32, f32)>>,
+    server_index: Option<usize>,
+) {
+    let view = view.clone();
+    let bounds = Rc::clone(bounds);
+    let rect = Rc::clone(rect);
+    window.on_mouse_event(move |event: &gpui::TouchDragEvent, phase, window, cx| {
+        if phase != DispatchPhase::Bubble {
+            return;
+        }
+        let (left, top, width, height) = rect.get();
+        let start_x = f32::from(event.start_position.x);
+        let start_y = f32::from(event.start_position.y);
+        if start_x < left || start_x > left + width || start_y < top || start_y > top + height {
+            return;
+        }
+        match event.phase {
+            gpui::TouchPhase::Started => window.prevent_default(),
+            gpui::TouchPhase::Moved | gpui::TouchPhase::Ended => {}
+            gpui::TouchPhase::Cancelled => return,
+        }
+        let fraction = audio_fraction_at(&bounds, f32::from(event.position.x));
+        let _ = view.update(cx, |view, cx| view.seek_audio(server_index, fraction, cx));
+    });
 }
 
 fn paint_slider(
@@ -934,30 +1059,130 @@ fn paint_slider(
     if width <= 0.0 {
         return;
     }
+    let inset = AUDIO_THUMB_SIZE / 2.0;
+    let track_width = (width - inset * 2.0).max(1.0);
+    let left = f32::from(bounds.left()) + inset;
     let y = f32::from(bounds.center().y);
-    let height = 4.0;
+    let height = AUDIO_TRACK_HEIGHT;
+
     let track_bounds = Bounds::new(
-        point(px(f32::from(bounds.left())), px(y - height / 2.0)),
-        size(px(width), px(height)),
+        point(px(left), px(y - height / 2.0)),
+        size(px(track_width), px(height)),
     );
     window.paint_quad(fill(track_bounds, track).corner_radii(px(height / 2.0)));
 
-    let filled = (width * fraction).max(0.0);
+    let fraction = fraction.clamp(0.0, 1.0);
+    let filled = track_width * fraction;
     if filled > 0.0 {
         let filled_bounds = Bounds::new(
-            point(px(f32::from(bounds.left())), px(y - height / 2.0)),
+            point(px(left), px(y - height / 2.0)),
             size(px(filled), px(height)),
         );
         window.paint_quad(fill(filled_bounds, fill_color).corner_radii(px(height / 2.0)));
     }
 
-    let knob = 10.0;
-    let knob_x = f32::from(bounds.left()) + width * fraction - knob / 2.0;
+    let knob_x = left + filled - AUDIO_THUMB_SIZE / 2.0;
     let knob_bounds = Bounds::new(
-        point(px(knob_x), px(y - knob / 2.0)),
-        size(px(knob), px(knob)),
+        point(px(knob_x), px(y - AUDIO_THUMB_SIZE / 2.0)),
+        size(px(AUDIO_THUMB_SIZE), px(AUDIO_THUMB_SIZE)),
     );
-    window.paint_quad(fill(knob_bounds, fill_color).corner_radii(px(knob / 2.0)));
+    window.paint_quad(fill(knob_bounds, fill_color).corner_radii(px(AUDIO_THUMB_SIZE / 2.0)));
+}
+
+/// Filled play triangle or two rounded pause bars, drawn into the transport
+/// button. Nothing here depends on a font glyph, so Android renders it.
+fn paint_transport_icon(bounds: Bounds<Pixels>, playing: bool, color: Rgba, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let center_x = left + width / 2.0;
+    let center_y = top + height / 2.0;
+    let icon = width.min(height) * 0.44;
+
+    if playing {
+        let bar_width = (icon * 0.30).max(2.0);
+        let bar_height = icon;
+        let gap = (icon * 0.28).max(2.0);
+        let bar_top = center_y - bar_height / 2.0;
+        for side in [-1.0_f32, 1.0] {
+            let bar_left = center_x + side * (bar_width + gap) / 2.0 - bar_width / 2.0;
+            window.paint_quad(
+                fill(
+                    Bounds::new(
+                        point(px(bar_left), px(bar_top)),
+                        size(px(bar_width), px(bar_height)),
+                    ),
+                    color,
+                )
+                .corner_radii(px(bar_width / 2.0)),
+            );
+        }
+    } else {
+        let mut path = PathBuilder::fill();
+        path.move_to(point(px(center_x - icon * 0.36), px(center_y - icon * 0.5)));
+        path.line_to(point(px(center_x + icon * 0.5), px(center_y)));
+        path.line_to(point(px(center_x - icon * 0.36), px(center_y + icon * 0.5)));
+        path.close();
+        if let Ok(path) = path.build() {
+            window.paint_path(path, color);
+        }
+    }
+}
+
+/// Download affordance of the audio player. The arrow is painted for the same
+/// reason as the transport icon: no font glyph, no missing-box on Android.
+fn download_button(theme: &Theme) -> Div {
+    let color = theme.colors.text_muted.rgba();
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(24.0))
+        .rounded_full()
+        .bg(theme.colors.selected.rgba())
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| paint_download_icon(bounds, color, window),
+            )
+            .size_full(),
+        )
+}
+
+fn paint_download_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
+    let width = f32::from(bounds.size.width);
+    let height = f32::from(bounds.size.height);
+    if width <= 0.0 || height <= 0.0 {
+        return;
+    }
+    let left = f32::from(bounds.left());
+    let top = f32::from(bounds.top());
+    let center_x = left + width / 2.0;
+    let tip_y = top + height * 0.60;
+    let thickness = px((width * 0.10).max(1.5));
+
+    let mut path = PathBuilder::stroke(thickness);
+    path.move_to(point(px(center_x), px(top + height * 0.16)));
+    path.line_to(point(px(center_x), px(tip_y)));
+    path.move_to(point(
+        px(center_x - width * 0.20),
+        px(tip_y - height * 0.20),
+    ));
+    path.line_to(point(px(center_x), px(tip_y)));
+    path.line_to(point(
+        px(center_x + width * 0.20),
+        px(tip_y - height * 0.20),
+    ));
+    path.move_to(point(px(center_x - width * 0.24), px(top + height * 0.82)));
+    path.line_to(point(px(center_x + width * 0.24), px(top + height * 0.82)));
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
 }
 
 fn download_badge(theme: &Theme) -> Div {
@@ -981,19 +1206,6 @@ fn download_badge(theme: &Theme) -> Div {
                 .text_color(theme.colors.text_primary.rgba())
                 .child("↓"),
         )
-}
-
-fn download_button(theme: &Theme) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(32.0))
-        .rounded_full()
-        .bg(theme.colors.selected.rgba())
-        .text_size(px(16.0))
-        .text_color(theme.colors.text_primary.rgba())
-        .child("↓")
 }
 
 fn download_progress_overlay(theme: &Theme, progress: Option<f32>) -> Div {
@@ -1063,4 +1275,28 @@ pub(super) fn size_chip(theme: &Theme, label: String) -> Div {
 
 fn attachment_id(sha256: &str) -> u64 {
     u64::from_str_radix(sha256.get(..16).unwrap_or(sha256), 16).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AUDIO_TILE_WIDTH, audio_fraction, audio_tile_width};
+
+    #[test]
+    fn audio_seek_maps_positions_to_the_painted_track() {
+        // The painted track is inset by half a thumb at both ends.
+        let (left, width, inset) = (100.0, 200.0, 8.0);
+        assert_eq!(audio_fraction(left, width, left), 0.0);
+        assert_eq!(audio_fraction(left, width, left + inset), 0.0);
+        assert!((audio_fraction(left, width, left + width / 2.0) - 0.5).abs() < 1e-6);
+        assert!((audio_fraction(left, width, left + width - inset) - 1.0).abs() < 1e-6);
+        assert_eq!(audio_fraction(left, width, left + width + 20.0), 1.0);
+        // A row too narrow to hold the inset thumb cannot divide by zero.
+        assert_eq!(audio_fraction(left, 0.0, left + 10.0), 0.0);
+    }
+
+    #[test]
+    fn audio_tile_stays_wide_and_width_capped() {
+        assert_eq!(audio_tile_width(800.0), AUDIO_TILE_WIDTH);
+        assert_eq!(audio_tile_width(240.0), 240.0);
+    }
 }
