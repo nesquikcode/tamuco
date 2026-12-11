@@ -184,3 +184,72 @@ fn update_channel_roundtrips_through_json() {
     assert_eq!(decoded.updates.channel, UpdateChannel::Dev);
     assert!(encoded.contains("\"dev\""));
 }
+
+#[test]
+fn notifications_are_enabled_by_default() {
+    let config = ClientConfig::default();
+    let chat = Uuid::new_v4();
+    assert!(config.notifications.enabled);
+    assert!(config.notifications.chat_enabled("one.example:8080", chat));
+    assert!(
+        config
+            .notifications
+            .user_enabled("one.example:8080", chat, "Alice")
+    );
+}
+
+#[test]
+fn notification_settings_are_keyed_per_server_chat_and_author() {
+    let mut settings = NotificationsConfig::default();
+    let chat = Uuid::new_v4();
+    let other = Uuid::new_v4();
+
+    settings.set_chat_enabled("one.example:8080", chat, false);
+    assert!(!settings.chat_enabled("one.example:8080", chat));
+    // The same chat UUID on another server keeps its own setting.
+    assert!(settings.chat_enabled("two.example:9000", chat));
+    assert!(settings.chat_enabled("one.example:8080", other));
+    // Re-enable the chat before testing per-user silencing.
+    settings.set_chat_enabled("one.example:8080", chat, true);
+    assert!(settings.chat_enabled("one.example:8080", chat));
+
+    settings.set_user_enabled("one.example:8080", chat, "Alice", false);
+    assert!(!settings.user_enabled("one.example:8080", chat, "Alice"));
+    assert!(settings.user_enabled("one.example:8080", chat, "Bob"));
+    // A silenced user is local only: the chat stays enabled.
+    assert!(settings.chat_enabled("one.example:8080", chat));
+
+    settings.set_user_enabled("one.example:8080", chat, "Alice", true);
+    assert!(settings.user_enabled("one.example:8080", chat, "Alice"));
+
+    // The master switch overrides both levels but keeps their stored state.
+    settings.enabled = false;
+    assert!(!settings.chat_enabled("one.example:8080", chat));
+    assert!(!settings.user_enabled("one.example:8080", chat, "Bob"));
+}
+
+#[test]
+fn notification_settings_roundtrip_through_json() {
+    let mut config = ClientConfig::default();
+    let chat = Uuid::new_v4();
+    config.notifications.enabled = false;
+    config
+        .notifications
+        .set_chat_enabled("one.example:8080", chat, false);
+    config
+        .notifications
+        .set_user_enabled("one.example:8080", chat, "Alice", false);
+
+    let encoded = serde_json::to_string(&config).unwrap();
+    let decoded: ClientConfig = serde_json::from_str(&encoded).unwrap();
+    assert!(!decoded.notifications.enabled);
+    assert!(!decoded.notifications.chat_enabled("one.example:8080", chat));
+    assert!(
+        !decoded
+            .notifications
+            .user_enabled("one.example:8080", chat, "Alice")
+    );
+    // Unknown or old configs simply keep the defaults.
+    let legacy: ClientConfig = serde_json::from_str("{}").unwrap();
+    assert!(legacy.notifications.enabled);
+}

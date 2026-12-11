@@ -50,6 +50,21 @@ impl MainView {
         cx.notify();
     }
 
+    /// Opens the panel straight on the notification settings, for the
+    /// three-dot header button. The info tab stays one click away.
+    pub fn open_chat_settings(
+        &mut self,
+        event: &ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_chat_info(event, window, cx);
+        if let Some(draft) = self.chat_info.as_mut() {
+            draft.page = ChatInfoPage::Notifications;
+        }
+        cx.notify();
+    }
+
     /// Starts the closing fade. The draft is dropped once the tween settles.
     pub fn close_chat_info(
         &mut self,
@@ -74,11 +89,9 @@ impl MainView {
         {
             return false;
         }
-        if self
-            .chat_info
-            .as_ref()
-            .is_some_and(|draft| draft.page != ChatInfoPage::Info)
-        {
+        if self.chat_info.as_ref().is_some_and(|draft| {
+            !matches!(draft.page, ChatInfoPage::Info | ChatInfoPage::Notifications)
+        }) {
             self.chat_info_return_to_info(window, cx);
         } else {
             self.close_chat_info_panel(window, cx);
@@ -122,6 +135,128 @@ impl MainView {
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();
+    }
+
+    /// Switches the panel between the info page and the notification settings.
+    /// The tab is purely local, so an in-flight profile edit is left alone.
+    pub fn chat_info_set_page(
+        &mut self,
+        page: ChatInfoPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.chat_info.as_mut() else {
+            return;
+        };
+        if draft.pending {
+            return;
+        }
+        draft.page = page;
+        draft.focused = false;
+        draft.error = None;
+        window.focus(&self.key_focus, cx);
+        crate::client::keyboard::hide_keyboard();
+        cx.notify();
+    }
+
+    /// Address (`host:port`) of the chat's server, used to key notification
+    /// settings. Settings are local, so the address is the only identity the
+    /// client has for a server between runs.
+    fn active_server_address(&self, config: &ClientConfig) -> Option<String> {
+        self.active_server_index(config)
+            .and_then(|index| config.servers.get(index))
+            .map(|server| server.address())
+    }
+
+    /// Persists one change to the notification settings. A failed save reverts
+    /// the change so the checkbox never lies about what is on disk.
+    fn save_notifications_config(
+        &self,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut crate::client::config::NotificationsConfig),
+    ) {
+        let config = cx.global_mut::<ClientConfig>();
+        let previous = config.notifications.clone();
+        apply(&mut config.notifications);
+        config.normalize();
+        let mut saved = None;
+        if let Err(err) = config.save() {
+            config.notifications = previous;
+            eprintln!("tamuco: failed to save notification settings: {err}");
+        } else {
+            saved = Some(config.notifications.clone());
+        }
+        if let Some(settings) = saved {
+            crate::client::notifications::set_settings(settings);
+        }
+        cx.notify();
+    }
+
+    /// Master switch for OS notifications.
+    pub fn chat_info_toggle_notifications(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_notifications_config(cx, |settings| {
+            settings.enabled = !settings.enabled;
+        });
+    }
+
+    /// Silences every member of the chat at once.
+    pub fn chat_info_toggle_chat_notifications(
+        &mut self,
+        _event: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self.selected_chat else {
+            return;
+        };
+        let Some(address) = self.active_server_address(cx.global::<ClientConfig>()) else {
+            return;
+        };
+        self.save_notifications_config(cx, |settings| {
+            let key = crate::client::config::NotificationsConfig::chat_key(&address, chat);
+            let enabled = !settings.disabled_chats.contains(&key);
+            settings.set_chat_enabled(&address, chat, !enabled);
+        });
+    }
+
+    /// Silences one member inside the chat. This is not a mute: the member can
+    /// still send messages, only the OS notification is suppressed.
+    pub fn chat_info_toggle_member_notifications(&mut self, member: Uuid, cx: &mut Context<Self>) {
+        let Some(chat_uuid) = self.selected_chat else {
+            return;
+        };
+        let Some(server_index) = self.active_server_index(cx.global::<ClientConfig>()) else {
+            return;
+        };
+        let Some(address) = self.active_server_address(cx.global::<ClientConfig>()) else {
+            return;
+        };
+        let name = cx
+            .global::<NetGlobal>()
+            .net
+            .chats(server_index)
+            .iter()
+            .find(|chat| chat.uuid == chat_uuid)
+            .and_then(|chat| {
+                chat.members
+                    .iter()
+                    .find(|candidate| candidate.uuid == member)
+            })
+            .map(crate::client::frames::chat_info::notification_member_name);
+        let Some(name) = name else {
+            return;
+        };
+        self.save_notifications_config(cx, |settings| {
+            let key =
+                crate::client::config::NotificationsConfig::user_key(&address, chat_uuid, &name);
+            let enabled = !settings.disabled_users.contains(&key);
+            settings.set_user_enabled(&address, chat_uuid, &name, !enabled);
+        });
     }
 
     pub fn chat_info_open_edit(

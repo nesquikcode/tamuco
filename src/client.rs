@@ -21,6 +21,8 @@ pub mod app;
 pub mod frames;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod net;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
+pub mod notifications;
 pub mod path_cache;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod theme;

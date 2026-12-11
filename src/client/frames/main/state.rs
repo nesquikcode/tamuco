@@ -139,6 +139,7 @@ impl MainView {
             audio_slider_bounds: Rc::new(Cell::new((0.0, 0.0))),
             media_viewer: None,
             media_viewer_focus: false,
+            deferred_link: None,
             key_focus: cx.focus_handle(),
             plugins,
             pending_plugin_commands,
@@ -456,6 +457,82 @@ impl MainView {
         for command in commands {
             self.apply_plugin_command(command, window, cx);
         }
+    }
+
+    /// Delivers OS notifications for messages peers sent since the last frame,
+    /// and routes notification taps / external deep links through the normal
+    /// `tamuco://` handler. Filtering happens here because the network workers
+    /// only know that a message arrived, not which chat the user is reading.
+    pub(super) fn sync_notifications(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.retry_deferred_link(window, cx);
+        for raw in crate::client::notifications::take_links() {
+            let Some(link) = crate::client::links::parse_tamuco(&raw) else {
+                continue;
+            };
+            self.route_link(link, window, cx);
+        }
+
+        let pending = crate::client::notifications::take();
+        if pending.is_empty() {
+            return;
+        }
+
+        let settings = cx.global::<ClientConfig>().notifications.clone();
+        // A notification for the chat already on screen is noise while the
+        // window has focus. A background window still notifies: that is the
+        // whole point of the feature.
+        let window_active = window.is_window_active();
+        for notification in pending {
+            if !settings.user_enabled(
+                &notification.server_address,
+                notification.chat,
+                &notification.author,
+            ) {
+                continue;
+            }
+            if window_active && self.selected_chat == Some(notification.chat) {
+                continue;
+            }
+            crate::client::notifications::show(cx, &notification);
+        }
+    }
+
+    /// Routes one deep link, holding a chat link until its server has sent the
+    /// chat list. A notification tap on a cold start arrives before the first
+    /// connection completes, so the chat is usually not known yet.
+    fn route_link(&mut self, link: TamucoLink, window: &mut Window, cx: &mut Context<Self>) {
+        if let TamucoLink::Chat(chat) = &link {
+            if !self.chat_known(*chat, cx) {
+                self.deferred_link = Some((link, 0));
+                return;
+            }
+        }
+        self.open_tamuco_link(link, window, cx);
+    }
+
+    /// Retries the held link once per frame, giving up after ~10 seconds so a
+    /// stale notification cannot keep a target pending forever.
+    fn retry_deferred_link(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        const MAX_ATTEMPTS: u32 = 600;
+        let Some((link, attempts)) = self.deferred_link.take() else {
+            return;
+        };
+        let TamucoLink::Chat(chat) = &link else {
+            self.open_tamuco_link(link, window, cx);
+            return;
+        };
+        if self.chat_known(*chat, cx) {
+            self.open_tamuco_link(link, window, cx);
+        } else if attempts < MAX_ATTEMPTS {
+            self.deferred_link = Some((link, attempts + 1));
+        }
+    }
+
+    /// Whether any configured server's chat list already contains `chat`.
+    fn chat_known(&self, chat: Uuid, cx: &mut Context<Self>) -> bool {
+        let count = cx.global::<ClientConfig>().servers.len();
+        let net = cx.global::<NetGlobal>().net.clone();
+        (0..count).any(|index| net.chats(index).iter().any(|known| known.uuid == chat))
     }
 
     /// Applies one plugin command through the normal UI paths. Server packets,

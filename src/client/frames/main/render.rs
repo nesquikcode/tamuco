@@ -74,6 +74,8 @@ impl Render for MainView {
         // Deliver server plugin packets before this frame reads the chats and
         // composer they can change.
         self.sync_plugins(window, cx);
+        // OS notifications for messages that arrived since the last frame.
+        self.sync_notifications(window, cx);
 
         self.adopt_server_metadata(cx);
         let config = cx.global::<ClientConfig>().clone();
@@ -473,12 +475,17 @@ impl Render for MainView {
         }
 
         if let (Some(draft), Some(chat)) = (self.chat_info.as_ref(), selected_chat_data) {
+            let server_address = server_index
+                .and_then(|index| config.servers.get(index))
+                .map(|server| server.address())
+                .unwrap_or_default();
             root = root.child(chat_info::render(
                 &theme,
                 layout,
                 chat,
                 draft,
                 own_uuid,
+                &server_address,
                 &net,
                 self.chat_info_anim.value(now),
                 cx,

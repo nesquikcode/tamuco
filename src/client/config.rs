@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -51,6 +52,10 @@ pub struct ClientConfig {
     /// keeps loading exactly zero plugins until the user opts in.
     pub plugins: PluginsConfig,
 
+    /// OS notifications for incoming chat messages. Purely local: the server
+    /// never learns which chats or users are silenced.
+    pub notifications: NotificationsConfig,
+
     /// Address (`host:port`) of the server selected on the previous run. It is
     /// resolved back to an index on startup, so a reordered list still opens
     /// the same server and a removed one falls back to the first entry.
@@ -81,6 +86,7 @@ impl Default for ClientConfig {
             profile: ProfileConfig::default(),
             servers: Vec::new(),
             plugins: PluginsConfig::default(),
+            notifications: NotificationsConfig::default(),
             last_server: None,
             legacy_nickname: None,
             legacy_avatar: None,
@@ -122,6 +128,79 @@ impl Default for PluginsConfig {
         Self {
             enabled: false,
             directory: PathBuf::from(DEFAULT_PLUGINS_DIR),
+        }
+    }
+}
+
+/// OS notification preferences for incoming chat messages.
+///
+/// Chats and users are keyed by the server address (`host:port`), so a chat
+/// with the same UUID on two servers keeps independent settings. Everything
+/// here is local: the server is never told about a disabled chat, and a
+/// silenced user can still send messages (unlike a chat mute).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationsConfig {
+    /// Master switch. When off, no OS notification is posted at all.
+    pub enabled: bool,
+    /// Chats that never raise a notification, as `chat_key` strings.
+    pub disabled_chats: BTreeSet<String>,
+    /// Users silenced inside one chat, as `user_key` strings.
+    pub disabled_users: BTreeSet<String>,
+}
+
+impl Default for NotificationsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            disabled_chats: BTreeSet::new(),
+            disabled_users: BTreeSet::new(),
+        }
+    }
+}
+
+impl NotificationsConfig {
+    /// Key of one chat on one server.
+    pub fn chat_key(server: &str, chat: Uuid) -> String {
+        format!("{server}|{chat}")
+    }
+
+    /// Key of one author inside one chat. `author` is the display name the
+    /// notification would show, because the protocol exposes no author UUID.
+    pub fn user_key(server: &str, chat: Uuid, author: &str) -> String {
+        format!("{server}|{chat}|{author}")
+    }
+
+    /// Whether a chat may raise notifications.
+    pub fn chat_enabled(&self, server: &str, chat: Uuid) -> bool {
+        self.enabled && !self.disabled_chats.contains(&Self::chat_key(server, chat))
+    }
+
+    /// Whether one author's messages may raise notifications in a chat.
+    pub fn user_enabled(&self, server: &str, chat: Uuid, author: &str) -> bool {
+        self.chat_enabled(server, chat)
+            && !self
+                .disabled_users
+                .contains(&Self::user_key(server, chat, author))
+    }
+
+    /// Turns the whole-chat notifications on or off.
+    pub fn set_chat_enabled(&mut self, server: &str, chat: Uuid, enabled: bool) {
+        let key = Self::chat_key(server, chat);
+        if enabled {
+            self.disabled_chats.remove(&key);
+        } else {
+            self.disabled_chats.insert(key);
+        }
+    }
+
+    /// Turns one author's notifications in a chat on or off.
+    pub fn set_user_enabled(&mut self, server: &str, chat: Uuid, author: &str, enabled: bool) {
+        let key = Self::user_key(server, chat, author);
+        if enabled {
+            self.disabled_users.remove(&key);
+        } else {
+            self.disabled_users.insert(key);
         }
     }
 }

@@ -19,6 +19,7 @@ use crate::client::frames::chat_info::ChatInfoDraft;
 use crate::client::frames::media_viewer;
 use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::frames::settings::{self, SettingsPage};
+use crate::client::links::TamucoLink;
 use crate::client::net::{CacheKind, RegistrationRequest};
 use crate::client::plugins::{Command, PluginHost};
 use crate::client::widgets::text_edit::TextCursor;
@@ -315,6 +316,11 @@ pub struct MainView {
     /// Set once the viewer has taken keyboard focus on the render that follows
     /// `open_media_viewer`, so the opening animation cannot keep stealing it.
     media_viewer_focus: bool,
+    /// Chat deep link from a notification tap that arrived before the chat
+    /// list had loaded, with the number of frames spent waiting. A cold start
+    /// from a notification needs this: the link is delivered before the first
+    /// server answer, so the target chat is not known yet.
+    deferred_link: Option<(TamucoLink, u32)>,
     /// Invisible focus anchor. Keeping focus here routes key events through the
     /// root view without adding a full-window hitbox (which would break
     /// dragging the window by the top bar).

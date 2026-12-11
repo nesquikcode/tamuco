@@ -11,7 +11,7 @@ use crate::client::frames::main::{MainView, drawer_width, register_drawer_gestur
 use crate::client::layout::Layout;
 use crate::client::net::NetState;
 use crate::client::theme::Theme;
-use crate::protocol::chat::{Attachments, ClientChat, ClientMessage};
+use crate::protocol::chat::{ClientChat, ClientMessage};
 
 pub fn render(
     config: &ClientConfig,
@@ -411,20 +411,5 @@ fn subtitle(chat: &ClientChat, server_index: Option<usize>, net: &NetState) -> S
 }
 
 fn message_summary(message: &ClientMessage) -> String {
-    let text = message.content.text.trim();
-    if !text.is_empty() {
-        return text.split_whitespace().collect::<Vec<_>>().join(" ");
-    }
-
-    match message.attachments.first() {
-        Some(Attachments::Photo { .. })
-        | Some(Attachments::PhotoUrl { .. })
-        | Some(Attachments::PhotoFile { .. }) => "Фотография".to_string(),
-        Some(Attachments::Video { .. }) => "Видео".to_string(),
-        Some(Attachments::Audio { name, .. }) if !name.trim().is_empty() => name.clone(),
-        Some(Attachments::Audio { .. }) => "Аудио".to_string(),
-        Some(Attachments::File { name, .. }) if !name.trim().is_empty() => name.clone(),
-        Some(Attachments::File { .. }) => "Файл".to_string(),
-        None => "Сообщение".to_string(),
-    }
+    crate::client::notifications::message_preview(message)
 }

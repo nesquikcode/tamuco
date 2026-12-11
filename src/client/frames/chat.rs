@@ -28,7 +28,7 @@ use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
-use crate::client::widgets::icons::back_icon;
+use crate::client::widgets::icons::{back_icon, more_icon};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextScroll;
 use crate::protocol::chat::{ClientChat, ClientMessage};
@@ -246,6 +246,21 @@ fn header(
                         .text_color(theme.colors.text_muted.rgba())
                         .child(members_label(members)),
                 ),
+        )
+        // Settings entry point: opens the chat panel on its notification tab.
+        .child(
+            div()
+                .id("chat-settings-button")
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.0))
+                .rounded(px(4.0))
+                .cursor_pointer()
+                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .child(more_icon(theme.colors.text_secondary.rgba(), 18.0))
+                .on_click(cx.listener(MainView::open_chat_settings)),
         )
 }
 

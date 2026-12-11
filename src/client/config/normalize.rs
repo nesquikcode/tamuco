@@ -18,6 +18,7 @@ impl ClientConfig {
         self.compact.normalize();
         self.appearance.ui_scale = self.appearance.ui_scale.clamp(0.5, 3.0);
         self.memory.normalize();
+        self.notifications.normalize();
 
         let base = self
             .path
@@ -164,6 +165,13 @@ impl CompactConfig {
 impl MemoryConfig {
     fn normalize(&mut self) {
         self.auto_download_max_mb = self.auto_download_max_mb.min(MAX_AUTO_DOWNLOAD_MAX_MB);
+    }
+}
+
+impl NotificationsConfig {
+    fn normalize(&mut self) {
+        self.disabled_chats.retain(|key| !key.trim().is_empty());
+        self.disabled_users.retain(|key| !key.trim().is_empty());
     }
 }
 

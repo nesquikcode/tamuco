@@ -15,6 +15,7 @@ use strum::VariantArray;
 use uuid::Uuid;
 
 use crate::client::avatar;
+use crate::client::config::{ClientConfig, NotificationsConfig};
 use crate::client::display;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::{
@@ -32,6 +33,7 @@ use crate::protocol::chat::{ChatPermissions, ClientChat, ClientChatMember};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatInfoPage {
     Info,
+    Notifications,
     Edit,
     AddMember,
     Permissions,
@@ -110,6 +112,7 @@ pub fn render(
     chat: &ClientChat,
     draft: &ChatInfoDraft,
     own_uuid: Option<Uuid>,
+    server_address: &str,
     net: &NetState,
     appear: f32,
     cx: &mut Context<MainView>,
@@ -126,12 +129,15 @@ pub fn render(
 
     let body = match draft.page {
         ChatInfoPage::Info => info_body(theme, chat, draft, own_uuid, net, cx),
+        ChatInfoPage::Notifications => {
+            notifications_body(theme, chat, own_uuid, server_address, net, cx)
+        }
         ChatInfoPage::Edit => edit_body(theme, draft, cx),
         ChatInfoPage::AddMember => add_member_body(theme, draft, cx),
         ChatInfoPage::Permissions => permissions_body(theme, chat, draft, own_uuid, cx),
     };
 
-    let panel = div()
+    let mut panel = div()
         .w(px(panel_width))
         .opacity(appear)
         .mt(px((1.0 - appear) * 14.0))
@@ -167,17 +173,24 @@ pub fn render(
                     action_button("chat-info-close", "Закрыть", theme, false)
                         .on_click(cx.listener(MainView::close_chat_info)),
                 ),
-        )
-        .child(
-            div()
-                .id("chat-info-body")
-                .flex()
-                .flex_col()
-                .gap(px(theme.metrics.spacing))
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .child(body),
         );
+
+    // The two top-level pages share one tab row; edit/add-member/permissions
+    // are sub-pages reached from the info page and keep the old back button.
+    if matches!(draft.page, ChatInfoPage::Info | ChatInfoPage::Notifications) {
+        panel = panel.child(tab_row(theme, draft.page, cx));
+    }
+
+    panel = panel.child(
+        div()
+            .id("chat-info-body")
+            .flex()
+            .flex_col()
+            .gap(px(theme.metrics.spacing))
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .child(body),
+    );
 
     div()
         .absolute()
@@ -208,10 +221,266 @@ pub fn render(
 fn page_title(page: ChatInfoPage) -> &'static str {
     match page {
         ChatInfoPage::Info => "Информация о чате",
+        ChatInfoPage::Notifications => "Уведомления",
         ChatInfoPage::Edit => "Изменить чат",
         ChatInfoPage::AddMember => "Добавить участника",
         ChatInfoPage::Permissions => "Права участника",
     }
+}
+
+/// Display name used both in the member list and as the per-user notification
+/// settings key. The protocol carries no author UUID on messages, so the name
+/// is the only stable identity shared by both sides.
+pub(crate) fn notification_member_name(member: &ClientChatMember) -> String {
+    display::user_name(
+        member.nickname.as_deref().or(member.username.as_deref()),
+        member.uuid,
+    )
+}
+
+/// Two-tab switch between the info page and the notification settings.
+fn tab_row(theme: &Theme, page: ChatInfoPage, cx: &mut Context<MainView>) -> Div {
+    let tab = |id: &'static str,
+               label: &'static str,
+               target: ChatInfoPage,
+               cx: &mut Context<MainView>| {
+        let active = page == target;
+        div()
+            .id(id)
+            .flex_1()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(32.0))
+            .cursor_pointer()
+            .border_b_2()
+            .border_color(if active {
+                theme.colors.accent.rgba()
+            } else {
+                theme.colors.divider.rgba()
+            })
+            .text_size(px(theme.metrics.font_size))
+            .text_color(if active {
+                theme.colors.text_primary.rgba()
+            } else {
+                theme.colors.text_secondary.rgba()
+            })
+            .hover(|style| style.bg(theme.colors.hover.rgba()))
+            .child(label)
+            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+                view.chat_info_set_page(target, window, cx);
+            }))
+    };
+
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(theme.metrics.small_spacing))
+        .child(tab(
+            "chat-info-tab-info",
+            "Информация",
+            ChatInfoPage::Info,
+            cx,
+        ))
+        .child(tab(
+            "chat-info-tab-notifications",
+            "Уведомления",
+            ChatInfoPage::Notifications,
+            cx,
+        ))
+}
+
+/// Notification settings page. Everything here is local to this device: chats
+/// and members are silenced only for this client, and a silenced member can
+/// still send messages.
+fn notifications_body(
+    theme: &Theme,
+    chat: &ClientChat,
+    own_uuid: Option<Uuid>,
+    server_address: &str,
+    net: &NetState,
+    cx: &mut Context<MainView>,
+) -> Div {
+    let settings = cx.global::<ClientConfig>().notifications.clone();
+    // Chat-level flag ignores the master switch so the row keeps showing the
+    // chat's own state while the master switch is off.
+    let chat_key = NotificationsConfig::chat_key(server_address, chat.uuid);
+    let chat_enabled = !settings.disabled_chats.contains(&chat_key);
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(theme.metrics.small_spacing))
+        .child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child(
+                    "Уведомления показываются, когда приложение свёрнуто \
+                     или открыт другой чат.",
+                ),
+        )
+        .child(notification_toggle_row(
+            "chat-info-notify-enabled",
+            "Уведомления",
+            settings.enabled,
+            theme,
+            cx.listener(MainView::chat_info_toggle_notifications),
+        ));
+
+    if !settings.enabled {
+        return body.child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child("Уведомления выключены полностью. Включите их, чтобы настроить чат."),
+        );
+    }
+
+    body = body
+        .child(div().w_full().h(px(1.0)).bg(theme.colors.divider.rgba()))
+        .child(notification_toggle_row(
+            "chat-info-notify-chat",
+            "Уведомления в этом чате",
+            chat_enabled,
+            theme,
+            cx.listener(MainView::chat_info_toggle_chat_notifications),
+        ));
+
+    if !chat_enabled {
+        body = body.child(
+            div()
+                .text_size(px(theme.metrics.small_font_size))
+                .text_color(theme.colors.text_muted.rgba())
+                .child("Чат отключён: уведомления не приходят от всех участников."),
+        );
+        return body;
+    }
+
+    body = body.child(
+        div()
+            .pt(px(theme.metrics.small_spacing))
+            .text_size(px(theme.metrics.small_font_size))
+            .text_color(theme.colors.text_secondary.rgba())
+            .child("Уведомления от участников"),
+    );
+
+    for member in chat.members.iter() {
+        if own_uuid == Some(member.uuid) {
+            continue;
+        }
+        let name = notification_member_name(member);
+        let enabled = settings.user_enabled(server_address, chat.uuid, &name);
+        let uuid = member.uuid;
+        body = body.child(notification_member_row(
+            theme,
+            member,
+            &name,
+            enabled,
+            net,
+            cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
+                view.chat_info_toggle_member_notifications(uuid, cx);
+            }),
+        ));
+    }
+
+    body.child(
+        div()
+            .text_size(px(theme.metrics.small_font_size))
+            .text_color(theme.colors.text_muted.rgba())
+            .child("Выключенный участник не замолкает: он по-прежнему может писать."),
+    )
+}
+
+fn notification_toggle_row(
+    id: &'static str,
+    label: &'static str,
+    enabled: bool,
+    theme: &Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(theme.metrics.small_spacing))
+        .h(px(38.0))
+        .px(px(theme.metrics.small_spacing))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.colors.hover.rgba()))
+        .on_click(on_click)
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_size(px(theme.metrics.font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(label),
+        )
+        .child(toggle_box(theme, enabled))
+}
+
+fn notification_member_row(
+    theme: &Theme,
+    member: &ClientChatMember,
+    name: &str,
+    enabled: bool,
+    net: &NetState,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(gpui::ElementId::Name(
+            format!("chat-info-notify-member-{}", member.uuid).into(),
+        ))
+        .w_full()
+        .flex()
+        .items_center()
+        .gap(px(theme.metrics.small_spacing))
+        .h(px(44.0))
+        .px(px(theme.metrics.small_spacing))
+        .rounded(px(4.0))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.colors.hover.rgba()))
+        .on_click(on_click)
+        .child(member_avatar(theme, member, net, 32.0))
+        .child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_size(px(theme.metrics.font_size))
+                .text_color(theme.colors.text_primary.rgba())
+                .child(name.to_string()),
+        )
+        .child(toggle_box(theme, enabled))
+}
+
+/// Small square switch shared by the notification rows.
+fn toggle_box(theme: &Theme, enabled: bool) -> Div {
+    div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.0))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(if enabled {
+            theme.colors.accent.rgba()
+        } else {
+            theme.colors.divider.rgba()
+        })
+        .when(enabled, |this| {
+            this.child(
+                div()
+                    .size(px(10.0))
+                    .rounded(px(2.0))
+                    .bg(theme.colors.accent.rgba()),
+            )
+        })
 }
 
 /// Body of the first page: centered avatar with an edit button, name,

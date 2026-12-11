@@ -215,6 +215,37 @@ fn chat_update_packet(chat: Uuid, request: ChatUpdateRequest) -> Client {
     }
 }
 
+/// Queues an OS notification for a message another user sent. The UI drains the
+/// queue on the next frame; this runs on the server worker thread, which must
+/// not touch GPUI. `store_message` already bumps the revision, so the idle poll
+/// wakes the UI even when nothing else changed.
+fn queue_message_notification(net: &NetState, index: usize, message: &ClientMessage) {
+    let (server_name, server_address) = net
+        .runtimes()
+        .iter()
+        .find(|runtime| runtime.config_index == index)
+        .map(|runtime| (runtime.name.clone(), runtime.address.clone()))
+        .unwrap_or_default();
+    let chat_name = net
+        .chats(index)
+        .iter()
+        .find(|chat| chat.uuid == message.chat_uuid)
+        .map(|chat| chat.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "Чат".to_string());
+    let author = crate::client::display::user_name(Some(&message.author.text), message.uuid);
+
+    crate::client::notifications::queue(crate::client::notifications::PendingNotification {
+        server_address,
+        server_name,
+        chat: message.chat_uuid,
+        chat_name,
+        author,
+        preview: crate::client::notifications::message_preview(message),
+        link: format!("tamuco://chat/{}", message.chat_uuid),
+    });
+}
+
 /// Handles a server push that arrives while the session loop waits for a
 /// response. Returns the packet unchanged when it is not a known push.
 fn dispatch_push(net: &NetState, index: usize, packet: Server) -> Option<Server> {
@@ -225,7 +256,12 @@ fn dispatch_push(net: &NetState, index: usize, packet: Server) -> Option<Server>
         } => {
             match client_msg_id {
                 Some(client_msg_id) => net.complete_message(index, client_msg_id, message),
-                None => net.store_message(index, message),
+                None => {
+                    // A message from another user. The author echo carries a
+                    // `client_msg_id`; only this branch can be a peer message.
+                    queue_message_notification(net, index, &message);
+                    net.store_message(index, message)
+                }
             }
             None
         }

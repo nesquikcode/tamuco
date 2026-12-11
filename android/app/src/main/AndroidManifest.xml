@@ -3,6 +3,9 @@
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <!-- Android 13+ asks the user before any notification is posted. The
+         client requests it at startup through the permission_handler package. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Installing a downloaded APK on Android 8+ requires this user-granted
          permission; the installer prompt still controls the actual install. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -65,6 +68,17 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Notification taps and external links use the same scheme the
+                 desktop client handles. The explicit PendingIntent in
+                 GpuiNotifications already targets this Activity; the filter
+                 lets `tamuco://` links from other apps resolve too. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="tamuco" />
             </intent-filter>
         </activity>
 

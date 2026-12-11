@@ -40,6 +40,39 @@ pub fn back_icon(color: Rgba, size: f32) -> impl IntoElement {
     .size(px(size))
 }
 
+/// Three horizontal dots, used by the chat-settings button in the header.
+///
+/// Each dot is a small filled octagon: `PathBuilder` has no circle primitive,
+/// and eight segments already look round at icon sizes.
+pub fn more_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
+            let radius = size * 0.09;
+            let mut dots = PathBuilder::fill();
+            for x in [0.22_f32, 0.5, 0.78] {
+                let cx = left + width * x;
+                let cy = top + height * 0.5;
+                let points: Vec<_> = (0..8)
+                    .map(|step| {
+                        let angle = step as f32 / 8.0 * std::f32::consts::TAU;
+                        point(px(cx + radius * angle.cos()), px(cy + radius * angle.sin()))
+                    })
+                    .collect();
+                dots.add_polygon(&points, true);
+            }
+            if let Ok(path) = dots.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+}
+
 /// Diagonal pencil with a triangular tip, used by the chat avatar button.
 pub fn pencil_icon(color: Rgba, size: f32) -> impl IntoElement {
     canvas(

@@ -50,6 +50,21 @@ pub fn take_ime_text() -> Vec<String> {
     std::mem::take(&mut *queue).into_iter().collect()
 }
 
+/// Routes notification taps and external `tamuco://` links into the UI queue.
+/// `onNewIntent` calls the registered handler while the app runs; the initial
+/// intent is read once here, for a tap that cold-starts the process.
+#[cfg(target_os = "android")]
+pub fn install_deep_link_handler() {
+    use gpui_mobile::packages::deeplink;
+
+    deeplink::set_deep_link_handler(|url| {
+        crate::client::notifications::queue_link(url.to_string());
+    });
+    if let Ok(Some(url)) = deeplink::get_initial_link() {
+        crate::client::notifications::queue_link(url);
+    }
+}
+
 /// Height of the software keyboard in logical points, pushed by
 /// `GpuiInputActivity`'s layout listener. gpui-mobile uses it to schedule a
 /// frame, and the root shrinks by this amount so nothing hides behind the IME.
@@ -103,6 +118,7 @@ fn android_main(app: android_activity::AndroidApp) {
 
     gpui::Application::with_platform(shared.into_rc()).run(|cx: &mut gpui::App| {
         crate::client::mobile::install_ime_callback();
+        crate::client::mobile::install_deep_link_handler();
         crate::client::app::bootstrap(cx);
         crate::client::app::open_main_window(cx);
     });

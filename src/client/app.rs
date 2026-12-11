@@ -89,7 +89,11 @@ fn install_fonts(cx: &App) {
 /// once a window context exists.
 pub fn bootstrap(cx: &mut App) {
     install_fonts(cx);
+    // Platform notification identity/channel before any message can arrive.
+    crate::client::notifications::initialize(cx);
     let config = load_config();
+    // Network workers filter incoming messages against this snapshot.
+    crate::client::notifications::set_settings(config.notifications.clone());
     let (theme, theme_warnings) =
         Theme::load_or_create(&config.appearance.themes_dir, &config.appearance.theme);
     // `appearance.ui_scale` applies on every platform; Android defaults to a

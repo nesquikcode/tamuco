@@ -3,7 +3,10 @@ package dev.gpui.mobile;
 import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.Context;
+import android.content.Intent;
+import android.net.Uri;
 import android.os.Build;
 
 import androidx.core.app.NotificationCompat;
@@ -75,6 +78,26 @@ public final class GpuiNotifications {
                 .setContentText(body)
                 .setAutoCancel(true)
                 .setPriority(mapPriority(importance));
+
+        // A `tamuco://` payload (normally `tamuco://chat/<uuid>`) becomes the
+        // tap target. The explicit component goes to GpuiActivity, whose
+        // singleTask launch mode delivers the URI through onNewIntent and the
+        // Rust deep-link handler opens the chat. Non-URI payloads keep the
+        // plain notification with no tap action.
+        String link = payload == null ? "" : payload.trim();
+        if (link.startsWith("tamuco://")) {
+            Intent open = new Intent(activity, GpuiActivity.class);
+            open.setAction(Intent.ACTION_VIEW);
+            open.setData(Uri.parse(link));
+            open.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+            PendingIntent contentIntent = PendingIntent.getActivity(
+                    activity,
+                    id,
+                    open,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
+            builder.setContentIntent(contentIntent);
+        }
 
         nm.notify(id, builder.build());
     }

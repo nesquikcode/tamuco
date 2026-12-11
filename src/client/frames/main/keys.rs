@@ -10,6 +10,18 @@ use crate::client::net::NetGlobal;
 
 use super::*;
 
+/// Marks a handled key-down as consumed.
+///
+/// On Android the Back button is delivered as Escape. If nothing consumes it,
+/// the Activity treats it as its own and finishes the app; `stop_propagation`
+/// is what tells the platform that the app handled the press. On desktop this
+/// only stops the event from bubbling past the root handler.
+fn consume_back(escape: bool, cx: &mut gpui::App) {
+    if escape {
+        cx.stop_propagation();
+    }
+}
+
 impl MainView {
     /// Typing in the active-chat input. Enter sends, Escape is reserved.
     fn message_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -100,50 +112,95 @@ impl MainView {
     }
 
     pub fn root_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keystroke = &event.keystroke;
+        let escape = keystroke.key.as_str() == "escape"
+            && !keystroke.modifiers.control
+            && !keystroke.modifiers.alt
+            && !keystroke.modifiers.platform
+            && !keystroke.modifiers.function;
+
         if self.media_viewer.is_some() {
             self.media_key(event, window, cx);
+            consume_back(escape, cx);
+            return;
+        }
+        if self.context_menu.is_some() && escape {
+            self.context_menu = None;
+            consume_back(escape, cx);
+            cx.notify();
             return;
         }
         if self.handle_edit_key(event, cx) {
+            consume_back(escape, cx);
             return;
         }
         if self.chat_info.is_some() && self.chat_info_key(event, window, cx) {
+            consume_back(escape, cx);
             return;
         }
         if self.recovery_server.is_some() {
             self.recovery_key(event, window, cx);
+            // The recovery popup cannot be dismissed; swallow Back so the
+            // Activity does not finish the whole app instead.
+            consume_back(escape, cx);
             return;
         }
         if self.account_dialog.is_some() {
             self.account_dialog_key(event, window, cx);
+            consume_back(escape, cx);
             return;
         }
         if self.server_dialog.is_some() {
             self.dialog_key(event, window, cx);
+            consume_back(escape, cx);
             return;
         }
         if self.chat_dialog.is_some() {
             self.chat_dialog_key(event, window, cx);
+            consume_back(escape, cx);
             return;
         }
-        if self.settings_page.is_some() && event.keystroke.key.as_str() == "escape" {
+        if self.settings_page.is_some() && escape {
             self.close_settings_overlay();
+            consume_back(escape, cx);
             cx.notify();
             return;
         }
-        if self.server_settings_open && event.keystroke.key.as_str() == "escape" {
+        if self.server_settings_open && escape {
             self.begin_server_settings_close();
+            consume_back(escape, cx);
             cx.notify();
             return;
         }
-        if self.menu_open && event.keystroke.key.as_str() == "escape" {
+        if self.menu_open && escape {
             self.set_menu_open(false);
+            consume_back(escape, cx);
             cx.notify();
             return;
         }
+
+        // No overlay is open: on the narrow shell the active chat is the top
+        // layer, so Back returns to the chat list instead of leaving the app.
+        if escape && self.selected_chat.is_some() && !self.chat_closing {
+            let config = cx.global::<crate::client::config::ClientConfig>();
+            let viewport = window.viewport_size();
+            let layout = crate::client::layout::Layout::compute(
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+                &config.layout,
+            );
+            let mobile = !layout.is_desktop();
+            if mobile {
+                self.back_to_chat_list(&gpui::ClickEvent::default(), window, cx);
+                consume_back(escape, cx);
+                return;
+            }
+        }
+
         if self.selected_chat.is_some() {
             self.message_key(event, window, cx);
         }
+        consume_back(escape, cx);
     }
 
     /// Typing in the recovery-password popup. Escape cannot dismiss it because
