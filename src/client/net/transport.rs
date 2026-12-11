@@ -69,7 +69,7 @@ pub(super) fn worker_connect(
 /// Stable per-server key file. Older builds named key files after the server
 /// display name; move those to the UUID name so renames and metadata adoption
 /// cannot lose the client identity.
-fn client_key_path(keys_dir: &Path, config: &ServerConfig) -> PathBuf {
+pub(super) fn client_key_path(keys_dir: &Path, config: &ServerConfig) -> PathBuf {
     let uuid_path = keys_dir.join(format!("{}.key", config.client_uuid()));
     if uuid_path.exists() {
         return uuid_path;

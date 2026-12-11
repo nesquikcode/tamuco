@@ -13,6 +13,7 @@ use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::audio::AudioPlayer;
 use crate::client::formatting;
 use crate::client::frames::account_dialog::AccountDialogDraft;
+use crate::client::frames::account_transfer::AccountTransferDraft;
 use crate::client::frames::chat::{PendingAttachment, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
 use crate::client::frames::chat_info::ChatInfoDraft;
@@ -26,6 +27,7 @@ use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::{ContentTypes, TextScroll};
 
 mod account;
+mod account_transfer;
 mod chat_dialog_actions;
 mod chat_info_actions;
 mod editing;
@@ -70,6 +72,7 @@ type WindowRect = (f32, f32, f32, f32);
 /// overlay tween reaches zero.
 enum ClosingOverlay {
     Account(AccountDialogDraft),
+    Transfer(AccountTransferDraft),
     Server(ServerDialogDraft),
     Servers,
     Settings(SettingsPage),
@@ -200,6 +203,8 @@ pub struct MainView {
     compact_window: Option<AnyWindowHandle>,
     server_dialog: Option<ServerDialogDraft>,
     account_dialog: Option<AccountDialogDraft>,
+    /// Server transfer link and QR code, while the panel is open.
+    account_transfer: Option<AccountTransferDraft>,
     /// Server list / switching dialog.
     server_settings_open: bool,
     /// Appearance or memory page opened from the drawer.

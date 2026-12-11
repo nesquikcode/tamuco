@@ -160,6 +160,12 @@ impl MainView {
             consume_back(escape, cx);
             return;
         }
+        if self.account_transfer.is_some() && escape {
+            self.close_account_transfer(window, cx);
+            consume_back(escape, cx);
+            cx.notify();
+            return;
+        }
         if self.settings_page.is_some() && escape {
             self.close_settings_overlay();
             consume_back(escape, cx);

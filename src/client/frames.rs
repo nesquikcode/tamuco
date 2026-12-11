@@ -1,4 +1,5 @@
 pub mod account_dialog;
+pub mod account_transfer;
 pub mod chat;
 pub mod chat_dialog;
 pub mod chat_info;

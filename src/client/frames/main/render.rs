@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::client::config::ClientConfig;
 use crate::client::formatting;
 use crate::client::frames::account_dialog;
+use crate::client::frames::account_transfer;
 use crate::client::frames::chat::{self, AudioUiState};
 use crate::client::frames::chat_dialog;
 use crate::client::frames::chat_info;
@@ -445,6 +446,10 @@ impl Render for MainView {
             ));
         }
 
+        if let Some(draft) = self.account_transfer.as_ref() {
+            root = root.child(account_transfer::overlay(&theme, layout, draft, appear, cx));
+        }
+
         if let Some(page) = self.settings_page {
             root = root.child(settings::overlay(
                 &config,
@@ -524,6 +529,15 @@ impl Render for MainView {
                 ClosingOverlay::Server(draft) => {
                     root = root.child(server_dialog::overlay(
                         &config,
+                        &theme,
+                        layout,
+                        draft,
+                        closing_appear,
+                        cx,
+                    ));
+                }
+                ClosingOverlay::Transfer(draft) => {
+                    root = root.child(account_transfer::overlay(
                         &theme,
                         layout,
                         draft,

@@ -116,6 +116,38 @@ impl NetState {
         &self.keys_dir
     }
 
+    /// Reads the 32-byte client Noise key of one configured server. Uses the
+    /// same legacy-name fallback as the connection worker, so a server whose
+    /// key file predates UUID naming still exports the identity it really uses.
+    pub fn client_key(&self, config: &ServerConfig) -> Result<[u8; 32], String> {
+        let path = super::transport::client_key_path(&self.keys_dir, config);
+        let raw = std::fs::read(&path)
+            .map_err(|err| format!("failed to read client key '{}': {err}", path.display()))?;
+        raw.try_into().map_err(|raw: Vec<u8>| {
+            format!(
+                "client key '{}' must be 32 bytes, got {}",
+                path.display(),
+                raw.len()
+            )
+        })
+    }
+
+    /// Stores a client key imported from an account link. The server binds a
+    /// user to the first static key it sees, so the imported key must land at
+    /// the UUID-derived path before the next connection starts.
+    pub fn save_client_key(&self, uuid: Uuid, key: [u8; 32]) -> Result<(), String> {
+        if let Err(err) = std::fs::create_dir_all(&self.keys_dir) {
+            return Err(format!(
+                "failed to create client keys directory '{}': {err}",
+                self.keys_dir.display()
+            ));
+        }
+        let path = self.keys_dir.join(format!("{uuid}.key"));
+        crate::protocol::api::Api::with_key(uuid, key)
+            .save_key(&path)
+            .map_err(|err| format!("failed to write client key '{}': {err}", path.display()))
+    }
+
     /// Replaces the shared profile and restarts servers whose effective
     /// profile changed.
     pub fn set_global_profile(self: &Arc<Self>, profile: ProfileConfig) {

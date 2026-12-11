@@ -179,6 +179,7 @@ fn server_row(
     let hover = theme.colors.hover.rgba();
     let view = cx.entity();
     let edit_view = cx.entity();
+    let transfer_view = cx.entity();
 
     div()
         .id(("server-settings-row", index))
@@ -225,6 +226,23 @@ fn server_row(
         })
         .child(
             div()
+                .id(("server-settings-transfer", index))
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(22.0))
+                .rounded(px(4.0))
+                .hover(move |style| style.bg(theme.colors.hover.rgba()))
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    cx.stop_propagation();
+                    let _ = transfer_view.update(cx, |view, cx| {
+                        view.open_account_transfer(index, window, cx);
+                    });
+                })
+                .child(qr_icon(theme.colors.text_muted.rgba(), 14.0)),
+        )
+        .child(
+            div()
                 .id(("server-settings-edit", index))
                 .flex()
                 .items_center()
@@ -265,6 +283,52 @@ fn pencil_icon(color: Rgba, size: f32) -> impl IntoElement {
             underline.move_to(point(px(left + width * 0.22), px(top + height * 0.90)));
             underline.line_to(point(px(left + width * 0.78), px(top + height * 0.90)));
             if let Ok(path) = underline.build() {
+                window.paint_path(path, color);
+            }
+        },
+    )
+    .size(px(size))
+}
+
+/// Hand-drawn QR glyph for the account transfer button: three finder squares
+/// and a handful of data modules, so it reads as a code rather than a generic
+/// "share" arrow.
+fn qr_icon(color: Rgba, size: f32) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let left = f32::from(bounds.left());
+            let top = f32::from(bounds.top());
+            let thickness = px((size * 0.10).max(1.2));
+            let at = |x: f32, y: f32| point(px(left + width * x), px(top + height * y));
+
+            // Three finder squares in the top-left, top-right and bottom-left
+            // corners.
+            let mut finders = PathBuilder::stroke(thickness);
+            for (x, y) in [(0.08_f32, 0.08_f32), (0.56, 0.08), (0.08, 0.56)] {
+                finders.move_to(at(x, y));
+                finders.line_to(at(x + 0.36, y));
+                finders.line_to(at(x + 0.36, y + 0.36));
+                finders.line_to(at(x, y + 0.36));
+                finders.close();
+            }
+            if let Ok(path) = finders.build() {
+                window.paint_path(path, color);
+            }
+
+            // Data modules in the remaining area.
+            let mut modules = PathBuilder::fill();
+            let cell = 0.14;
+            for (x, y) in [(0.56_f32, 0.56_f32), (0.74, 0.56), (0.56, 0.74)] {
+                modules.move_to(at(x, y));
+                modules.line_to(at(x + cell, y));
+                modules.line_to(at(x + cell, y + cell));
+                modules.line_to(at(x, y + cell));
+                modules.close();
+            }
+            if let Ok(path) = modules.build() {
                 window.paint_path(path, color);
             }
         },

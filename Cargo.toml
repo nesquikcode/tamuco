@@ -71,6 +71,10 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 serde_bytes = "0.11.19"
 postcard = { version = "1.2.0", features = ["alloc"] }
 serde_json = "1.0.154"
+# Account transfer links carry a compact binary payload; QR codes render the
+# resulting `tamuco://account/...` URL so another device can import it.
+base64 = "0.22.1"
+qrcodegen = "1.8.0"
 jiff = "1.1.0"
 ctrlc = { version = "3.4.7", optional = true }
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"], optional = true }

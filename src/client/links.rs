@@ -4,15 +4,69 @@
 //! text, so a chat row can style and hit-test those ranges while the message
 //! itself stays byte-for-byte identical.
 
+use std::fmt;
 use std::ops::Range;
 
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+
+use crate::protocol::MAX_NICKNAME_SIZE;
 
 /// The `tamuco://` scheme handled inside the client instead of the browser.
 pub const TAMUCO_SCHEME: &str = "tamuco://";
 
 /// Port assumed when a `tamuco://server/<host>` link names no port.
 pub const DEFAULT_TAMUCO_PORT: u16 = 8080;
+
+/// Version byte prefixed to the encoded account-transfer payload. Bump it when
+/// the payload layout changes so an older client treats the link as plain text
+/// instead of importing garbage.
+const ACCOUNT_LINK_VERSION: u8 = 1;
+
+/// Upper bound on an encoded account payload. A real link is around 200
+/// characters; the cap keeps a hostile message from forcing a huge decode.
+const ACCOUNT_LINK_MAX_CHARS: usize = 4096;
+
+/// Everything needed to add a configured server on another device.
+///
+/// The client Noise private key is what makes this an account transfer: the
+/// server binds a user to the first static key it sees, so a new device can
+/// only reach the same account by presenting the same key. The payload also
+/// carries the account's nickname and username, but never the avatar: avatars
+/// are local files that cannot be moved through a link.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AccountLink {
+    pub host: String,
+    pub port: u16,
+    /// Local display name of the server.
+    pub name: String,
+    pub username: Option<String>,
+    pub nickname: Option<String>,
+    pub uuid: Uuid,
+    /// 32-byte Noise static private key of the client on this server.
+    pub key: [u8; 32],
+    /// Optional pinned server Noise key, as raw bytes.
+    pub pinned_server_key: Option<[u8; 32]>,
+}
+
+// Never print the private key through `Debug`. `TamucoLink` derives `Debug`
+// and the deferred-link state is a `Debug`-able value, so this is the place to
+// redact the secret before it ends up in a log line.
+impl fmt::Debug for AccountLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountLink")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("name", &self.name)
+            .field("username", &self.username)
+            .field("nickname", &self.nickname)
+            .field("uuid", &self.uuid)
+            .field("key", &"<redacted>")
+            .field("pinned_server_key", &self.pinned_server_key.is_some())
+            .finish()
+    }
+}
 
 /// An in-client link target decoded from a `tamuco://` URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +77,8 @@ pub enum TamucoLink {
     Media(String),
     /// Open the add-server dialog prefilled from this address.
     Server { host: String, port: u16 },
+    /// Add a configured server and its client identity on this device.
+    Account(AccountLink),
 }
 
 /// What a recognized link points at.
@@ -164,9 +220,115 @@ pub fn parse_tamuco(raw: &str) -> Option<TamucoLink> {
         is_sha256(value).then(|| TamucoLink::Media(value.to_ascii_lowercase()))
     } else if kind.eq_ignore_ascii_case("server") {
         parse_server(value).map(|(host, port)| TamucoLink::Server { host, port })
+    } else if kind.eq_ignore_ascii_case("account") {
+        parse_account(value).map(TamucoLink::Account)
     } else {
         None
     }
+}
+
+/// Encodes an account transfer as a `tamuco://account/<payload>` URL.
+/// `None` only when the payload cannot be serialized, which the fixed-size
+/// fields make practically impossible.
+pub fn account_link(account: &AccountLink) -> Option<String> {
+    let wire = AccountWire {
+        host: account.host.clone(),
+        port: account.port,
+        name: account.name.clone(),
+        username: account.username.clone(),
+        nickname: account.nickname.clone(),
+        uuid: account.uuid,
+        key: account.key,
+        pinned_server_key: account.pinned_server_key,
+    };
+    let body = postcard::to_allocvec(&wire).ok()?;
+    let mut bytes = Vec::with_capacity(body.len() + 1);
+    bytes.push(ACCOUNT_LINK_VERSION);
+    bytes.extend_from_slice(&body);
+    Some(format!(
+        "{TAMUCO_SCHEME}account/{}",
+        URL_SAFE_NO_PAD.encode(bytes)
+    ))
+}
+
+/// Decodes the base64url payload of an account link. Anything malformed or
+/// from an unknown version is rejected so the scanner leaves it as plain text.
+fn parse_account(value: &str) -> Option<AccountLink> {
+    if value.len() > ACCOUNT_LINK_MAX_CHARS {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(value).ok()?;
+    let (&version, body) = bytes.split_first()?;
+    if version != ACCOUNT_LINK_VERSION {
+        return None;
+    }
+    let wire: AccountWire = postcard::from_bytes(body).ok()?;
+
+    let host = wire.host.trim().to_string();
+    if !valid_account_host(&host) || wire.port == 0 {
+        return None;
+    }
+
+    let name = trim_to_bytes(wire.name.trim().to_string(), 128);
+    let nickname = wire
+        .nickname
+        .map(|nickname| truncate_bytes(nickname.trim().to_string(), MAX_NICKNAME_SIZE - 1))
+        .filter(|nickname| !nickname.is_empty());
+    let username = wire
+        .username
+        .map(|username| username.trim().to_string())
+        .filter(|username| !username.is_empty())
+        .and_then(|username| crate::protocol::validate_username(&username).ok());
+
+    Some(AccountLink {
+        host,
+        port: wire.port,
+        name,
+        username,
+        nickname,
+        uuid: wire.uuid,
+        key: wire.key,
+        pinned_server_key: wire.pinned_server_key,
+    })
+}
+
+/// A host the server dialog would also accept: non-empty, no whitespace and
+/// none of the URL separators that would change the meaning of the link.
+fn valid_account_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host.chars().any(char::is_whitespace)
+        && !host.contains(['/', '?', '#', '@'])
+}
+
+/// Truncates a string to at most `max` bytes on a character boundary.
+fn truncate_bytes(mut text: String, max: usize) -> String {
+    if text.len() > max {
+        let mut end = max;
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(end);
+    }
+    text
+}
+
+/// [`truncate_bytes`] that also trims the result.
+fn trim_to_bytes(text: String, max: usize) -> String {
+    truncate_bytes(text, max).trim().to_string()
+}
+
+/// Serialized form kept separate from [`AccountLink`] so the public type stays
+/// free of a serde contract.
+#[derive(Serialize, Deserialize)]
+struct AccountWire {
+    host: String,
+    port: u16,
+    name: String,
+    username: Option<String>,
+    nickname: Option<String>,
+    uuid: Uuid,
+    key: [u8; 32],
+    pinned_server_key: Option<[u8; 32]>,
 }
 
 /// `host` or `host:port`, with bracketed IPv6 literals. A bare host uses
@@ -490,5 +652,62 @@ mod tests {
         assert_eq!(links[2].kind, LinkKind::Web);
         assert!(links[0].range.end <= links[1].range.start);
         assert!(links[1].range.end <= links[2].range.start);
+    }
+
+    fn account() -> AccountLink {
+        AccountLink {
+            host: "example.com".to_string(),
+            port: 9000,
+            name: "Example".to_string(),
+            username: Some("alice".to_string()),
+            nickname: Some("Алиса".to_string()),
+            uuid: Uuid::parse_str(CHAT).unwrap(),
+            key: [7; 32],
+            pinned_server_key: Some([9; 32]),
+        }
+    }
+
+    #[test]
+    fn account_link_round_trips_through_the_scanner() {
+        let original = account();
+        let url = account_link(&original).unwrap();
+        assert!(url.starts_with("tamuco://account/"));
+        assert_eq!(
+            parse_tamuco(&url),
+            Some(TamucoLink::Account(original.clone()))
+        );
+        // Punctuation around the link must not damage the payload: none of the
+        // base64url characters are trimmed, so the payload survives intact.
+        let text = format!("аккаунт: {url}, пароль не нужен");
+        assert_eq!(chat_link(&text), Some(TamucoLink::Account(original)));
+    }
+
+    #[test]
+    fn account_link_rejects_a_changed_version_and_garbage() {
+        let url = account_link(&account()).unwrap();
+        let payload = url.strip_prefix("tamuco://account/").unwrap();
+        let bytes = URL_SAFE_NO_PAD.decode(payload).unwrap();
+        let mut bumped = bytes.clone();
+        bumped[0] = ACCOUNT_LINK_VERSION + 1;
+        let bumped = format!("tamuco://account/{}", URL_SAFE_NO_PAD.encode(bumped));
+        assert_eq!(parse_tamuco(&bumped), None);
+
+        assert_eq!(parse_tamuco("tamuco://account/not-base64!"), None);
+        assert_eq!(parse_tamuco("tamuco://account/"), None);
+        // A body without the version byte.
+        assert_eq!(
+            parse_tamuco(&format!(
+                "tamuco://account/{}",
+                URL_SAFE_NO_PAD.encode(Vec::<u8>::new())
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn account_link_does_not_log_the_private_key() {
+        let debug = format!("{:?}", account());
+        assert!(debug.contains("<redacted>"));
+        assert!(!debug.contains("7, 7, 7"));
     }
 }

@@ -81,6 +81,7 @@ impl MainView {
             compact_window: None,
             server_dialog: None,
             account_dialog: None,
+            account_transfer: None,
             server_settings_open: false,
             settings_page: None,
             theme_edit: None,
@@ -262,6 +263,7 @@ impl MainView {
         self.server_settings_open
             || self.settings_page.is_some()
             || self.account_dialog.is_some()
+            || self.account_transfer.is_some()
             || self.server_dialog.is_some()
             || self.chat_dialog.is_some()
             || self.recovery_request.is_some()

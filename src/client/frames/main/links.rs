@@ -9,10 +9,10 @@ use std::sync::Arc;
 use gpui::{Context, Window};
 use uuid::Uuid;
 
-use crate::client::config::ClientConfig;
+use crate::client::config::{ClientConfig, ProfileConfig, ServerConfig, hex_32};
 use crate::client::frames::media_viewer;
 use crate::client::frames::server_dialog::{DialogField, ServerDialogDraft};
-use crate::client::links::TamucoLink;
+use crate::client::links::{AccountLink, TamucoLink};
 use crate::client::net::{NetGlobal, NetState};
 use crate::protocol::chat::ClientChat;
 
@@ -36,6 +36,7 @@ impl MainView {
             TamucoLink::Server { host, port } => {
                 self.open_server_link(&host, port, window, cx);
             }
+            TamucoLink::Account(account) => self.open_account_link(account, cx),
         }
         cx.notify();
     }
@@ -89,6 +90,84 @@ impl MainView {
         self.server_dialog = Some(draft);
         self.begin_open_overlay();
         self.focus_text_input(window, cx);
+    }
+
+    /// Adds a server exported by another device. The link already carried the
+    /// client Noise key, so `save_client_key` runs first: once the config entry
+    /// exists the worker may connect immediately and that key must be in place.
+    /// Re-importing the same account updates the existing entry instead of
+    /// creating a second worker for the same identity.
+    fn open_account_link(&mut self, account: AccountLink, cx: &mut Context<Self>) {
+        let net = cx.global::<NetGlobal>().net.clone();
+        if let Err(err) = net.save_client_key(account.uuid, account.key) {
+            eprintln!("tamuco: account link: {err}");
+            return;
+        }
+
+        let imported = imported_server(&account);
+        let outcome = {
+            let config = cx.global_mut::<ClientConfig>();
+            let existing = config.servers.iter().position(|server| {
+                server.address() == imported.address() && server.client_uuid == Some(account.uuid)
+            });
+            let previous = existing.map(|index| config.servers[index].clone());
+
+            let index = match existing {
+                Some(index) => {
+                    config.servers[index] = imported;
+                    index
+                }
+                None => {
+                    config.servers.push(imported);
+                    config.servers.len() - 1
+                }
+            };
+            config.normalize();
+            let server = config.servers[index].clone();
+
+            match config.save() {
+                Ok(()) => Ok((index, server, existing.is_some())),
+                Err(err) => {
+                    match previous {
+                        Some(previous) => config.servers[index] = previous,
+                        None => {
+                            config.servers.pop();
+                        }
+                    }
+                    Err(err)
+                }
+            }
+        };
+
+        match outcome {
+            Ok((index, server, existed)) => {
+                if existed {
+                    net.update_server(index, server);
+                } else {
+                    net.add_server(index, server);
+                }
+                self.select_server(index, cx);
+            }
+            Err(err) => eprintln!("tamuco: account link: failed to save config: {err}"),
+        }
+    }
+}
+
+/// Config entry described by an account link. The avatar is deliberately not
+/// transferred: nick and username are the whole profile a link can carry.
+fn imported_server(account: &AccountLink) -> ServerConfig {
+    ServerConfig {
+        name: account.name.clone(),
+        host: account.host.clone(),
+        port: account.port,
+        username: account.username.clone(),
+        profile: account.nickname.as_ref().map(|nickname| ProfileConfig {
+            nickname: Some(nickname.clone()),
+            avatar: None,
+        }),
+        client_uuid: Some(account.uuid),
+        pinned_server_key: account.pinned_server_key.map(hex_32),
+        auto_connect: true,
     }
 }
 
@@ -175,5 +254,34 @@ mod tests {
         assert_eq!(field, "[::1]:8080");
         let parsed = crate::client::frames::server_dialog::parse_host_port(&field).unwrap();
         assert_eq!(parsed, ("::1".to_string(), 8080));
+    }
+
+    #[test]
+    fn account_link_imports_identity_without_an_avatar() {
+        let uuid = Uuid::new_v4();
+        let account = AccountLink {
+            host: "example.com".to_string(),
+            port: 9000,
+            name: "Example".to_string(),
+            username: Some("alice".to_string()),
+            nickname: Some("Алиса".to_string()),
+            uuid,
+            key: [3; 32],
+            pinned_server_key: Some([5; 32]),
+        };
+
+        let server = imported_server(&account);
+        assert_eq!(server.name, "Example");
+        assert_eq!(server.address(), "example.com:9000");
+        assert_eq!(server.client_uuid, Some(uuid));
+        assert_eq!(server.username.as_deref(), Some("alice"));
+        assert_eq!(
+            server.profile,
+            Some(crate::client::config::ProfileConfig {
+                nickname: Some("Алиса".to_string()),
+                avatar: None,
+            })
+        );
+        assert_eq!(server.pinned_server_key, Some(hex_32([5; 32])));
     }
 }
