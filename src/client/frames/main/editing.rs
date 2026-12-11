@@ -300,7 +300,8 @@ impl MainView {
 
     /// Left click inside a field: focus it, move the caret, open the IME.
     /// A double click selects the word under the pointer and a triple click
-    /// selects the whole field; the caret placement is the click-1 behaviour.
+    /// selects the whole field; both then open the same menu a long press and
+    /// right click show. The caret placement is the click-1 behaviour.
     fn field_clicked(
         &mut self,
         target: EditTarget,
@@ -311,7 +312,8 @@ impl MainView {
     ) {
         self.context_menu = None;
         self.focus_field(target);
-        match field_tap(event.click_count) {
+        let tap = field_tap(event.click_count);
+        match tap {
             FieldTap::Caret => self.set_target_cursor(target, index),
             FieldTap::Word => {
                 self.edit_target = Some(target);
@@ -329,6 +331,15 @@ impl MainView {
                     text_edit::select_all(text, cursor);
                 });
             }
+        }
+        if tap != FieldTap::Caret {
+            self.show_context_menu(
+                MenuTarget::Field(target),
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                None,
+                cx,
+            );
         }
         self.focus_text_input(window, cx);
     }
@@ -748,10 +759,34 @@ impl MainView {
 
     pub(super) fn close_context_menu(
         &mut self,
-        _event: &gpui::MouseDownEvent,
+        event: &gpui::MouseDownEvent,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A double tap opens the menu already, and the third tap of the same
+        // sequence then lands on this backdrop instead of the field or bubble
+        // it covers: gpui reports that press as `click_count == 3`. Finish the
+        // gesture by selecting everything and keep the menu up, rather than
+        // treating the continuation of the tap sequence as an outside click.
+        let target = self.context_menu.as_ref().map(|menu| menu.target.clone());
+        if event.click_count >= 3
+            && let Some(target) = target
+        {
+            let finished = match target {
+                MenuTarget::Field(target) => self
+                    .with_edit(target, |text, cursor, _, _| {
+                        text_edit::select_all(text, cursor);
+                    })
+                    .is_some(),
+                MenuTarget::Message(text) => {
+                    chat::message_selection::select_all_text(text.as_str())
+                }
+            };
+            if finished {
+                cx.notify();
+                return;
+            }
+        }
         if self.context_menu.take().is_some() {
             self.menu_fresh = false;
             self.menu_appear.set(0.0);

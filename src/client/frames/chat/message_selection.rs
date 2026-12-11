@@ -270,6 +270,26 @@ pub(crate) fn index_at(layout: &TextLayout, text: &str, position: Point<Pixels>)
     snap_boundary(text, byte)
 }
 
+/// Grows the live selection to the whole message. A menu opened by a double
+/// tap covers the bubble, so the third tap of the same sequence arrives at the
+/// menu's backdrop instead of the text; the backdrop calls this to finish the
+/// gesture instead of dismissing the menu. Returns `false` when the live
+/// selection no longer belongs to `text`.
+pub(crate) fn select_all_text(text: &str) -> bool {
+    STORE.with(|store| {
+        let mut store = store.borrow_mut();
+        let Some(selection) = store.selection.as_mut() else {
+            return false;
+        };
+        if selection.text.as_str() != text {
+            return false;
+        }
+        selection.anchor = 0;
+        selection.head = selection.text.len();
+        true
+    })
+}
+
 /// [`index_at`] against the shared slot filled during prepaint. Missing layout
 /// (the row has not painted yet) maps to the start of the text.
 pub(crate) fn index_at_layout(
@@ -415,6 +435,9 @@ pub(crate) struct SelectableMessageText {
     /// Byte ranges of links in `text`, in the menu's click order.
     link_ranges: Vec<Range<usize>>,
     on_link_click: Option<Rc<dyn Fn(usize, &mut Window, &mut App)>>,
+    /// Called after a double or triple tap selected a range, so the bubble can
+    /// show the same menu a long press opens.
+    on_multi_tap: Option<Rc<dyn Fn(Range<usize>, f32, f32, &mut Window, &mut App)>>,
     layout_out: MessageTextLayout,
 }
 
@@ -437,6 +460,7 @@ impl SelectableMessageText {
             selection_color,
             link_ranges: Vec::new(),
             on_link_click: None,
+            on_multi_tap: None,
             layout_out,
         }
     }
@@ -450,6 +474,16 @@ impl SelectableMessageText {
     ) -> Self {
         self.link_ranges = ranges;
         self.on_link_click = Some(Rc::new(callback));
+        self
+    }
+
+    /// Runs `callback(range, x, y, window, cx)` after a double or triple tap
+    /// selected `range`, so the menu opens for touch selections too.
+    pub(crate) fn multi_tap(
+        mut self,
+        callback: impl Fn(Range<usize>, f32, f32, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_multi_tap = Some(Rc::new(callback));
         self
     }
 
@@ -538,16 +572,17 @@ impl SelectableMessageText {
     /// Double and triple tap selection. A tap that the window recognized as
     /// part of a multi-tap (touch treats consecutive short taps as one gesture)
     /// selects the word or link under the second tap, and the whole message on
-    /// the third. The menu stays a long-press and right-click affordance, so
-    /// these taps never open it.
+    /// the third. The selected range then opens the same menu a long press or
+    /// right click shows.
     fn register_taps(&self, layout: &TextLayout, hitbox: &Hitbox, window: &mut Window) {
         let layout = layout.clone();
         let text = self.text.clone();
         let link_ranges = self.link_ranges.clone();
         let chat = self.chat;
         let message = self.message;
+        let on_multi_tap = self.on_multi_tap.clone();
         let hitbox = hitbox.clone();
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, _| {
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble
                 || event.button != MouseButton::Left
                 || !hitbox.is_hovered(window)
@@ -566,7 +601,11 @@ impl SelectableMessageText {
             };
             let x = f32::from(event.position.x);
             let y = f32::from(event.position.y);
+            let menu_range = range.clone();
             begin(chat, message, text.clone(), range, x, y);
+            if let Some(on_multi_tap) = on_multi_tap.as_ref() {
+                on_multi_tap(menu_range, x, y, window, cx);
+            }
             window.refresh();
         });
     }
@@ -757,6 +796,20 @@ mod tests {
             &text.as_str()[range_for(chat, message, &text).unwrap()],
             " мир"
         );
+    }
+
+    #[test]
+    fn a_third_tap_can_grow_the_selection_to_the_whole_message() {
+        let chat = Uuid::new_v4();
+        let message = Uuid::new_v4();
+        let text: SharedString = "привет мир".into();
+        let word = word_range_bytes(&text, 0);
+        begin(chat, message, text.clone(), word, 10.0, 20.0);
+        assert!(select_all_text(text.as_str()));
+        assert_eq!(range_for(chat, message, &text), Some(0..text.len()));
+        // A stale menu payload for another message leaves the selection alone.
+        assert!(!select_all_text("другое"));
+        assert_eq!(range_for(chat, message, &text), Some(0..text.len()));
     }
 
     #[test]

@@ -928,6 +928,9 @@ fn message_text(
     } else {
         StyledText::new(text.to_string()).with_runs(prepared.runs)
     };
+    let tap_view = view.clone();
+    let tap_layout = layout_out.clone();
+    let tap_text: SharedString = text.to_string().into();
     let mut element = SelectableMessageText::new(
         id,
         chat_uuid,
@@ -937,6 +940,15 @@ fn message_text(
         selection_color,
         layout_out,
     );
+    element = element.multi_tap(move |range, x, y, window, cx| {
+        let anchor = message_selection::selection_rect_at(&tap_layout, range)
+            .filter(|rect| rect.2 > 0.5 && rect.3 > 0.5);
+        let payload = tap_text.clone();
+        let _ = tap_view.update(cx, |main, cx| {
+            main.open_message_context(payload, x, y, anchor, cx);
+        });
+        window.refresh();
+    });
     if !prepared.links.is_empty() {
         let ranges = prepared
             .links
