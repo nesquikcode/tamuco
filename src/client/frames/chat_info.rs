@@ -144,6 +144,11 @@ pub fn render(
         .bg(theme.colors.chat_list.rgba())
         .border_1()
         .border_color(theme.colors.divider.rgba())
+        // gpui treats every overlapping hitbox as hovered, so without this the
+        // backdrop click handler also fires for clicks inside the panel and
+        // closes it on the next frame. Occluding stops hit testing at the
+        // panel, leaving the backdrop handler for real outside taps.
+        .occlude()
         .child(
             div()
                 .flex()
