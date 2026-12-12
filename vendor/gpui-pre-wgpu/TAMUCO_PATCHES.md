@@ -476,12 +476,12 @@ opaque quads; this extends the same cover to polychrome sprites.
   tracks the largest opaque quad and the largest sprite cover after each quad
   separately. Flat quads choose the bigger cover, exactly as before. `General`
   quads (which the flat cut leaves whole because their edge is part of what they
-  draw) are cut only around the sprite cover: each band keeps the original
-  bounds, radii, border widths, border colour and gradient, and sets its content
-  mask to `band`, which the existing mask→scissor path turns into a scissor per
-  run. The dropped rectangle lies inside a later sprite's full-opacity interior,
-  so the seam is painted over; the border ring and the AA ramp keep their
-  pixels.
+  draw) are cut around the same bigger cover (see the section below): each band
+  keeps the original bounds, radii, border widths, border colour and gradient,
+  and sets its content mask to `band`, which the existing mask→scissor path turns
+  into a scissor per run. The dropped rectangle lies inside a later sprite's
+  full-opacity interior or inside a later opaque quad's full paint, so the seam
+  is painted over; the border ring and the AA ramp keep their pixels.
 - `write_instances` passes no covers when `GPUI_SKIP=sprites` is set: with the
   sprites gone, the cut rectangles would have no painter.
 - `SceneSummary` gained `sprite_covers` and prints it as `sq<count>/<Mpx>M`,
@@ -494,13 +494,48 @@ opaque quads; this extends the same cover to polychrome sprites.
   partition (area and non-overlap) for rounded and flat quads, that every band
   keeps the original geometry, and that a sprite of an earlier order changes
   nothing; `opaque_flag_follows_the_tile_lifetime` checks insert/remove through
-  the real atlas. Crate tests are 54.
+  the real atlas. Crate tests are 55.
 
 Expected: on a photo bubble the rounded fill drops from its interior to four
 bands, up to ~0.7M fewer shaded pixels per photo (the chat background under the
 bubble was already cut by the bubble's own opaque-quad cover). No visual change
 by construction; `probe_gpu` before/after on the same photo chat is the
 measurement.
+
+## `fs_quad` reads no instance record
+
+`fs_quad` serves every rounded, bordered or gradient quad, which on the
+settings/theme screen is nearly all shaded pixels. It called
+`load_quad(input.quad_id)` — a 160-byte storage read, a ten-texel fetch on
+WebGL2 — before any colour math, then branched on fields from that record.
+
+### `src/shaders.wgsl`
+
+- `QuadVarying` gains five flat varyings and loses `quad_id`: `bounds`
+  (origin and size), `corner_radii`, `border_widths`, `background_params` (tag,
+  colour space, gradient angle or pattern height, border style) and
+  `background_stops` (the two gradient percentages). Small integers pass
+  through `f32` exactly and the angle is a bit-exact float pass-through.
+- `vs_quad` fills them from the record it already loads; `fs_quad` rebuilds the
+  `Background` fields `gradient_color` reads — the colours already travelled as
+  `background_solid`/`background_color0`/`background_color1` — and leaves the
+  rest of the arithmetic untouched, so every fragment is computed from the same
+  values as before. Ten varying locations are used; WebGL2 guarantees at least
+  15, and the crate's naga tests validate both variants.
+- `vs_quad_solid`/`fs_quad_solid`, `fs_path_rasterization` and the sprite paths
+  are unchanged.
+
+### `src/wgpu_renderer.rs`
+
+- `bigger_cover(quad, sprite)` is the "larger of the two covers" rule, now
+  shared by flat and `General` quads.
+- A `General` quad can lose the rectangle a later opaque fill repaints, not only
+  the one an opaque sprite does. Bands keep everything the shader antialiases,
+  so the border ring, the rounded edge and the gradient are drawn exactly as
+  before; only the content mask changes, and the dropped pixels are repainted by
+  the later draw. Test:
+  `an_opaque_quad_cuts_the_interior_of_a_rounded_quad` (band partition, area,
+  preserved geometry, draw-order rule). Crate tests are 55.
 
 ## Probe: splitting `qc` and repeatable GPU samples
 

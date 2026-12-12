@@ -3466,6 +3466,23 @@ fn quad_area(bounds: &Bounds<ScaledPixels>) -> f32 {
     bounds.size.width.0.max(0.0) * bounds.size.height.0.max(0.0)
 }
 
+/// The cover to cut around when a quad has both a later opaque quad and a later
+/// opaque sprite behind it: the larger of the two. One hole is enough to bound
+/// the piece count, and the other cover is simply not cut around.
+fn bigger_cover(
+    quad: Option<Bounds<ScaledPixels>>,
+    sprite: Option<Bounds<ScaledPixels>>,
+) -> Option<Bounds<ScaledPixels>> {
+    match (quad, sprite) {
+        (Some(quad), Some(sprite)) => Some(if quad_area(&sprite) > quad_area(&quad) {
+            sprite
+        } else {
+            quad
+        }),
+        (quad, sprite) => quad.or(sprite),
+    }
+}
+
 /// A rectangle a sprite paints with a fully opaque colour in every pixel, in
 /// the draw order of the sprite that owns it.
 struct SpriteCover {
@@ -3766,9 +3783,15 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
         let sprite_cover = sprite_cover_after[index].filter(|cover| overlaps(&bounds, cover));
 
         // Tamuco: a rounded, bordered or gradient quad is left whole by the
-        // flat cut below, because a seam through its antialiased edge would
-        // show. It can still lose its interior to an opaque sprite: the cut
-        // rectangle is a subset of pixels the sprite paints in full.
+        // flat cut below, because its edge is part of what it paints. It can
+        // still lose the pixels any later opaque fill repaints: a sprite
+        // (`sprite_cover`) or another quad (`quad_covers_after`). The cover
+        // rect is painted in full after this quad, so those pixels are dead
+        // even under the border ring and the antialiasing ramp, while every
+        // band keeps the original bounds, radii, border widths and gradient,
+        // which makes the shader compute the same signed distances. Only the
+        // content mask changes, and the existing mask→scissor path turns it
+        // into one scissor per band.
         if kind == QuadKind::General {
             // A border-only quad paints only the ring around its edge, so its
             // interior is dead on its own: every band keeps the original
@@ -3781,11 +3804,14 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
                 Some(hole) => subtract(&bounds, &hole),
                 None => vec![bounds],
             };
+            // The same "larger of the two covers" rule as a flat quad keeps
+            // the band count bounded.
+            let cover = bigger_cover(quad_covers_after[index], sprite_cover);
             for piece in pieces {
                 let visible = piece.intersect(&instance.content_mask.bounds);
-                let bands = match sprite_cover {
-                    Some(cover) => subtract(&visible, &cover),
-                    None => vec![visible],
+                let bands = match cover {
+                    Some(cover) if overlaps(&visible, &cover) => subtract(&visible, &cover),
+                    _ => vec![visible],
                 };
                 for band in bands {
                     if band.size.width.0 <= 0.0 || band.size.height.0 <= 0.0 {
@@ -3807,14 +3833,7 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
         // other cover is simply not cut around. A quad the cover contains
         // entirely produces no piece at all, which is the same as dropping it:
         // the later opaque fill replaces every pixel of it.
-        let cover = match (quad_covers_after[index], sprite_cover) {
-            (Some(quad), Some(sprite)) => Some(if quad_area(&sprite) > quad_area(&quad) {
-                sprite
-            } else {
-                quad
-            }),
-            (quad, sprite) => quad.or(sprite),
-        };
+        let cover = bigger_cover(quad_covers_after[index], sprite_cover);
         let pieces = match cover {
             Some(cover) if overlaps(&bounds, &cover) => subtract(&bounds, &cover),
             _ => vec![bounds],
@@ -4633,6 +4652,85 @@ mod tests {
     fn orthogonal_inset(rect: &Bounds<ScaledPixels>) -> f32 {
         assert_eq!(rect.origin.x.0, rect.origin.y.0);
         rect.origin.x.0
+    }
+
+    /// A rounded quad loses to a later opaque *quad* the same rectangle it
+    /// already loses to an opaque sprite: the cover is repainted in full after
+    /// it, even through the border ring and the antialiasing ramp.
+    #[test]
+    fn an_opaque_quad_cuts_the_interior_of_a_rounded_quad() {
+        let middle = Bounds {
+            origin: Point {
+                x: 20.0.into(),
+                y: 20.0.into(),
+            },
+            size: Size {
+                width: 60.0.into(),
+                height: 60.0.into(),
+            },
+        };
+        let later_quad = |order: u32| {
+            let mut quad = quad_with(8.0, 0.0, gpui::blue().into());
+            quad.order = order;
+            quad.bounds = middle;
+            quad.content_mask.bounds = middle;
+            quad
+        };
+
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad_with(8.0, 0.0, gpui::red().into()));
+        scene.quads[0].order = 10;
+        scene.quads.push(later_quad(20));
+        scene.finish();
+
+        // `opaque_rect` insets a rounded quad by its largest radius plus one
+        // pixel, so that is the rectangle the later quad really repaints.
+        let inset = 9.0;
+        let cover: Bounds<ScaledPixels> = Bounds {
+            origin: Point {
+                x: (20.0 + inset).into(),
+                y: (20.0 + inset).into(),
+            },
+            size: Size {
+                width: (60.0 - 2.0 * inset).into(),
+                height: (60.0 - 2.0 * inset).into(),
+            },
+        };
+
+        let prepared = prepare_quads(&scene, &[]);
+        let range = prepared.ranges[0].clone();
+        let bands = &prepared.quads[range.start as usize..range.end as usize];
+        assert_eq!(bands.len(), 4, "the frame around the later quad");
+        let drawn: f32 = bands
+            .iter()
+            .map(|quad| quad_area(&quad.content_mask.bounds))
+            .sum();
+        assert!((drawn + quad_area(&cover) - 10_000.0).abs() < 0.01);
+        for band in bands {
+            assert!(!overlaps(&band.content_mask.bounds, &cover));
+            // Every band keeps the geometry the shader antialiases, so the
+            // rounded edge is drawn exactly as before.
+            assert_eq!(band.bounds, scene.quads[0].bounds);
+            assert_eq!(band.corner_radii.top_left.0, 8.0);
+        }
+        // The later quad itself keeps every pixel: nothing after it covers it.
+        let range = prepared.ranges[1].clone();
+        assert_eq!(range.end - range.start, 1);
+
+        // Drawn the other way round, the rounded quad keeps its interior.
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad_with(8.0, 0.0, gpui::red().into()));
+        scene.quads[0].order = 20;
+        scene.quads.push(later_quad(10));
+        scene.finish();
+        let prepared = prepare_quads(&scene, &[]);
+        // The later (order 10) quad sorts first, so the rounded one is second.
+        let range = prepared.ranges[1].clone();
+        assert_eq!(range.end - range.start, 1);
+        assert_eq!(
+            prepared.quads[range.start as usize].content_mask.bounds,
+            scene.quads[1].content_mask.bounds
+        );
     }
 
     /// The quads drawn before an opaque sprite lose exactly the pixels the

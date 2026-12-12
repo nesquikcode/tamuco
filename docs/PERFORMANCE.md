@@ -1228,6 +1228,53 @@ Considered and not taken: treating a sprite as a cover before its upload is
 flushed (the flag is written by `insert`, so there is no window), and assuming
 opacity from the client (the atlas fallbacks above make that a visible bug).
 
+### 7.16 Round fourteen: `fs_quad` reads no instance record
+
+After the image path (§7.14-7.15) the largest remaining per-fragment cost was
+the primitive that covers the rest of the screen: `fs_quad`. Every rounded,
+bordered or gradient quad — the settings/theme page is almost all of them —
+called `load_quad(input.quad_id)`, a 160-byte storage read (a ten-texel fetch on
+WebGL2), before it could colour a single pixel, and then ran the border/dash
+branches off that record.
+
+The fields it uses are constant over the primitive, so the vertex stage forwards
+them and `quad_id` leaves the interface (`shaders.wgsl`):
+
+- `bounds` (origin and size), `corner_radii` and `border_widths` as three flat
+  `vec4`s;
+- one `vec4` with the background tag, colour space, gradient angle/pattern
+  height and border style (the small integers convert exactly through `f32`);
+- one `vec2` with the two gradient colour stop percentages.
+
+The fragment stage rebuilds the few fields `gradient_color` needs and calls it
+unchanged, so the arithmetic that produces a colour is identical; only where its
+inputs come from changed. Ten varying locations are used in total (WebGL2
+guarantees 15) and `naga` validates both shader variants in the crate's tests.
+
+The same round extends the cover cut to rounded/bordered/gradient quads: §7.15
+let them lose their interior to an opaque sprite, and they now also lose the
+pixels a later opaque *quad* repaints. The rule is the same "larger of the two
+covers" as for flat quads (`bigger_cover`); every band keeps the original
+bounds, radii, border widths and gradient, and only the content mask changes.
+Exact: the cover rect is a later fully opaque fill, so it repaints every dropped
+pixel, including the ones on the border ring and on the antialiasing ramp.
+
+Expected: the theme/settings page draws most of its pixels through `qcr`/`qcb`/
+`qcg`, so removing a per-fragment memory read and its dependency should be the
+largest remaining shader-side win there; the 3-6 ms estimate in the roadmap
+predates this round, and `probe_gpu` is still the judge. The General-cover cut
+removes stacked rounded panels' interiors, a smaller but device-independent win.
+Tests: `an_opaque_quad_cuts_the_interior_of_a_rounded_quad` checks the band
+partition, the preserved geometry and the draw-order rule, and
+`storage_buffer_shader_is_valid_wgsl` /
+`webgl_shader_is_valid_wgsl_without_storage_buffers` validate the rewritten
+shader; the crate's suite is 55 tests.
+
+Considered and not taken: splitting the pipeline into `RoundedSolid` /
+`BorderSolid` / `Gradient` in the same round. With the record load gone, what
+remains is a few uniform branches whose cost is not separable from the fill
+itself, so the split needs a device A/B first.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1277,16 +1324,18 @@ opacity from the client (the atlas fallbacks above make that a visible bug).
   in `prepare_quads`), so the settings panel border and rounded button borders
   no longer rasterize their interiors (`vendor/gpui-pre-wgpu`, landed with the
   crate's own test-suite build fixes).
-- **Next (renderer, measured candidates):** `fs_quad` still re-reads the
-  160-byte instance per covered pixel and runs the border/dash branches. Forward
-  `bounds`/radii/border widths/style/background tag as flat varyings and split
-  the pipeline by what the fragment stage must do (`RoundedSolid`,
-  `BorderSolid`); expected 3-6 ms on the theme page, ~0 on the empty list.
+- **Next (renderer, measured candidates):** `fs_quad` used to re-read the
+  160-byte instance per covered pixel. **Done (§7.16):** `bounds`, radii, border
+  widths, background tag/colour space/angle, border style and the stop
+  percentages travel as flat varyings, so `load_quad` has left the fragment
+  stage. **Next:** split the pipeline by what the fragment stage must do
+  (`RoundedSolid`, `BorderSolid`, `Gradient`); the remaining estimate is 3-6 ms
+  on the theme page, ~0 on the empty list.
   **Instrumented:** `GPUI_FRAME_PROBE=repeat` (every 30 frames, or `repeat:N`)
   gives `probe_gpu` a distribution instead of one sample per window, and
-  `probe_scene` now splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers
-  the pixels is visible (§7.11). **Deferred: `[measure]` — needs on-device
-  `probe_gpu` A/B to justify the shader change.**
+  `probe_scene` splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers the
+  pixels is visible (§7.11). **Deferred: `[measure]` — the remaining branches
+  need on-device `probe_gpu` A/B to justify the pipeline split.**
 
 **P1.5 — sprite fill: the image path (renderer, exact; sections 7.13-7.15).**
 - **Done:** polychrome sprite parameters (`bounds`, `corner_radii`, `opacity`,
