@@ -4,8 +4,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Background, Bounds, Corners, DevicePixels, GpuSpecs, Path, Point,
-    PrimitiveBatch, Quad, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, Background, Bounds, Corners, DevicePixels, GpuSpecs, Hsla, Path, Point,
+    PrimitiveBatch, Quad, Rgba, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -156,6 +156,10 @@ struct InstanceBinding {
 
 struct InstanceBindings {
     quads: InstanceBinding,
+    /// The colour the render pass should clear to instead of drawing the
+    /// bottom-most full-target fill (see [`root_fill`]); `None` keeps the
+    /// caller's clear.
+    clear: Option<wgpu::Color>,
     /// Per quad of `scene.quads`, in the same order, so the draw loop can split
     /// the batch into runs that a cheaper pipeline can handle.
     quad_kinds: Vec<QuadKind>,
@@ -299,6 +303,10 @@ struct SceneSummary {
     /// those pixels can be skipped, because the sprite replaces them. Logged as
     /// `sq` next to `c`, which is the whole footprint of the images.
     sprite_covers: (u32, f64),
+    /// Target pixels the render pass clears instead of drawing the bottom-most
+    /// full-window fill. `qf0/-0.0M` means the frame had no such fill and the
+    /// quad was drawn as usual.
+    clear_fill: f64,
     /// The biggest quads by *visible* area, so the pixels in `quads.1` have
     /// names instead of being a sum.
     largest_quads: Vec<QuadSummary>,
@@ -315,7 +323,12 @@ struct QuadSummary {
 }
 
 impl SceneSummary {
-    fn of(scene: &Scene, target: Size<DevicePixels>, atlas: &WgpuAtlas) -> Self {
+    fn of(
+        scene: &Scene,
+        target: Size<DevicePixels>,
+        atlas: &WgpuAtlas,
+        clear_replaces_root_fill: bool,
+    ) -> Self {
         fn visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> f64 {
             let clipped = bounds.intersect(mask);
             (clipped.size.width.0 as f64).max(0.0) * (clipped.size.height.0 as f64).max(0.0)
@@ -398,6 +411,11 @@ impl SceneSummary {
             covers.len() as u32,
             covers.iter().map(|cover| on_target(&cover.rect)).sum(),
         );
+        summary.clear_fill = if clear_replaces_root_fill {
+            target_width as f64 * target_height as f64
+        } else {
+            0.0
+        };
         summary
     }
 }
@@ -410,7 +428,7 @@ impl std::fmt::Display for SceneSummary {
 
         write!(
             f,
-            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,qcr{}/{:.1}M,qcb{}/{:.1}M,qcg{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M,sq{}/{:.1}M",
+            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,qcr{}/{:.1}M,qcb{}/{:.1}M,qcg{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M,sq{}/{:.1}M,qf{}/{:.1}M",
             self.quads.0,
             mpx(self.quads.1),
             mpx(self.raster_quads),
@@ -439,6 +457,8 @@ impl std::fmt::Display for SceneSummary {
             mpx(self.polychrome_sprites.1),
             self.sprite_covers.0,
             mpx(self.sprite_covers.1),
+            u32::from(self.clear_fill > 0.0),
+            mpx(self.clear_fill),
         )
     }
 }
@@ -1737,7 +1757,13 @@ impl WgpuRenderer {
             height: DevicePixels(frame.texture.height() as i32),
         };
         if probing {
-            self.frame_stats.probe_scene = Some(SceneSummary::of(scene, size, &core.atlas));
+            let allow = core.clear_can_replace_root_fill();
+            self.frame_stats.probe_scene = Some(SceneSummary::of(
+                scene,
+                size,
+                &core.atlas,
+                root_fill(scene, size, allow).is_some(),
+            ));
         }
         let frame_view = frame
             .texture
@@ -2075,7 +2101,7 @@ impl WgpuRendererCore {
     ) -> Result<wgpu::SubmissionIndex> {
         let mut instance_offset = 0;
         let instance_bindings = self
-            .write_instances(scene, &mut instance_offset)
+            .write_instances(scene, size, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -2089,6 +2115,11 @@ impl WgpuRendererCore {
                 )
             })?;
         self.prepare_texture_bind_groups(scene);
+
+        // `write_instances` may have turned the bottom-most full-window fill
+        // into a clear, which is why the pass does not need that quad's
+        // instance at all.
+        let clear_color = instance_bindings.clear.unwrap_or(clear_color);
 
         let mut encoder =
             self.resources()
@@ -2258,16 +2289,27 @@ impl WgpuRendererCore {
         Ok(submission)
     }
 
+    /// Whether the render-pass clear may stand in for the bottom-most
+    /// full-target fill. Only the plain 8-bit unorm targets are accepted: they
+    /// store the shader's `f32` output and the clear value the same way, while
+    /// an sRGB target would run both through an extra encode. `GPUI_SKIP=quads`
+    /// keeps the clear transparent so the diagnostic frame still shows what the
+    /// other primitives would cover.
+    fn clear_can_replace_root_fill(&self) -> bool {
+        !self.rendering_params.skip.quads
+            && matches!(
+                self.target_format,
+                wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm
+            )
+    }
+
     fn write_instances(
         &mut self,
         scene: &Scene,
+        size: Size<DevicePixels>,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
-        let PreparedQuads {
-            quads,
-            kinds: quad_kinds,
-            ranges: quad_ranges,
-        } = {
+        let mut prepared = {
             // Skipping sprites also skips their covers: nothing would paint the
             // rectangles the cut removes, so the diagnostic frame would show
             // holes instead of a picture without images.
@@ -2278,12 +2320,29 @@ impl WgpuRendererCore {
             };
             prepare_quads(scene, &covers)
         };
-        let quad_masks = quads.iter().map(|quad| quad.content_mask.bounds).collect();
+        // The bottom-most full-target fill becomes the pass clear, so it is not
+        // drawn at all: the same pixels, one fill cheaper. It may have expanded
+        // into several bands (the cover cut) or none at all (a later full-window
+        // fill covers it); clearing paints the same pixels in either case.
+        let clear = root_fill(scene, size, self.clear_can_replace_root_fill()).map(|solid| {
+            drop_first_quad(&mut prepared);
+            clear_color(solid)
+        });
+        let quad_masks = prepared
+            .quads
+            .iter()
+            .map(|quad| quad.content_mask.bounds)
+            .collect();
         Ok(InstanceBindings {
-            quads: self.write_instance_binding("quads_bind_group", instance_offset, &quads)?,
-            quad_kinds,
+            clear,
+            quads: self.write_instance_binding(
+                "quads_bind_group",
+                instance_offset,
+                &prepared.quads,
+            )?,
+            quad_kinds: prepared.kinds,
             quad_masks,
-            quad_ranges,
+            quad_ranges: prepared.ranges,
             shadows: self.write_instance_binding(
                 "shadows_bind_group",
                 instance_offset,
@@ -3862,6 +3921,85 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// Whether `bounds` contains the whole render target, whose origin is zero.
+fn covers_target(bounds: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> bool {
+    bounds.origin.x.0 <= 0.0
+        && bounds.origin.y.0 <= 0.0
+        && bounds.origin.x.0 + bounds.size.width.0 >= target.width.0 as f32
+        && bounds.origin.y.0 + bounds.size.height.0 >= target.height.0 as f32
+}
+
+/// The bottom-most paint of the frame, when the render pass clear can replace
+/// it: a plain opaque quad that covers the whole target and is drawn before
+/// everything else.
+///
+/// `fs_quad_solid` writes the same `hsla_to_rgba(solid)` to every pixel of such
+/// a quad, and the pixels outside its content mask are never painted, so a
+/// pass that clears to that colour and draws the rest of the scene unchanged
+/// produces the same frame. Replacing it saves one fill of the whole window,
+/// which is the largest single fill a frame has.
+///
+/// The first batch of a scene has the smallest `(order, kind)` of the frame and
+/// batches are ranges over the matching array, so a first `Quads(0..n)` batch
+/// means `scene.quads[0]` is the first draw of the frame.
+fn root_fill(scene: &Scene, target: Size<DevicePixels>, allow: bool) -> Option<Hsla> {
+    if !allow {
+        return None;
+    }
+    match scene.batches().next() {
+        Some(PrimitiveBatch::Quads(range)) if range.start == 0 => {}
+        _ => return None,
+    }
+    let quad = scene.quads.first()?;
+    // `Plain` is the flat opaque case: solid background, alpha 1, no border and
+    // no corner radius, so every pixel of it receives the same opaque colour.
+    if quad_class(quad) != QuadClass::Plain {
+        return None;
+    }
+    if !covers_target(&quad.bounds, target) || !covers_target(&quad.content_mask.bounds, target) {
+        return None;
+    }
+    quad.background.as_solid()
+}
+
+/// The `wgpu::Color` that makes a clear leave the bytes `fs_quad_solid` writes
+/// for `hsla`.
+///
+/// The shader returns `hsla_to_rgba(solid)` (the multiply in `blend_color` is
+/// by an alpha of one, which leaves the colour unchanged) and the target stores
+/// it as an 8-bit unorm. `Rgba::from(Hsla)` is the same arithmetic in the same
+/// `f32` order, so both produce the same float; the clear value is passed as
+/// `byte / 255`, which converts back to exactly that byte, instead of a nearby
+/// float of the driver's choosing.
+fn clear_color(hsla: Hsla) -> wgpu::Color {
+    let rgba = Rgba::from(hsla);
+    let unorm = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round_ties_even() as u8;
+    let channel = |value: f32| f64::from(unorm(value)) / 255.0;
+    wgpu::Color {
+        r: channel(rgba.r),
+        g: channel(rgba.g),
+        b: channel(rgba.b),
+        a: channel(rgba.a),
+    }
+}
+
+/// Removes the instances of the first scene quad and shifts every later range
+/// down, so the remaining quads keep their order relative to each other.
+/// Returns how many instances were removed.
+fn drop_first_quad(prepared: &mut PreparedQuads) -> u32 {
+    let dropped = prepared.ranges[0].end;
+    debug_assert_eq!(prepared.ranges[0].start, 0, "the first quad is first");
+    prepared.quads.drain(..dropped as usize);
+    prepared.kinds.drain(..dropped as usize);
+    for range in &mut prepared.ranges {
+        // The dropped range shrinks to `0..0`; every later one starts at or
+        // after it.
+        range.start = range.start.saturating_sub(dropped);
+        range.end = range.end.saturating_sub(dropped);
+    }
+    dropped
+}
+
 #[cfg(not(target_family = "wasm"))]
 fn create_surface(
     instance: &wgpu::Instance,
@@ -4813,6 +4951,150 @@ mod tests {
                 .iter()
                 .all(|quad| !overlaps(&quad.bounds, &interior))
         );
+    }
+
+    /// The bottom-most paint of a normal frame is a full-window opaque fill; the
+    /// pass clear replaces it, so the conditions for doing so have to be exact.
+    #[test]
+    fn a_full_window_fill_can_become_the_clear() {
+        let target = |width, height| Size {
+            width: DevicePixels(width),
+            height: DevicePixels(height),
+        };
+        let base = || {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad_with(0.0, 0.0, gpui::red().into()));
+            let mut panel = quad_with(0.0, 0.0, gpui::blue().into());
+            panel.order = 10;
+            panel.bounds = Bounds {
+                origin: Point {
+                    x: 10.0.into(),
+                    y: 10.0.into(),
+                },
+                size: Size {
+                    width: 20.0.into(),
+                    height: 20.0.into(),
+                },
+            };
+            panel.content_mask.bounds = panel.bounds;
+            scene.quads.push(panel);
+            scene.finish();
+            scene
+        };
+        let scene = base();
+
+        assert_eq!(root_fill(&scene, target(100, 100), true), Some(gpui::red()));
+        // Anything that would make the clear paint a pixel the quad does not
+        // paint, or a different colour, must leave the draw in place.
+        assert!(root_fill(&scene, target(101, 100), true).is_none());
+        assert!(root_fill(&scene, target(100, 101), true).is_none());
+        assert!(root_fill(&scene, target(100, 100), false).is_none());
+
+        let mut rounded = base();
+        rounded.quads[0].corner_radii.top_left = 4.0.into();
+        assert!(root_fill(&rounded, target(100, 100), true).is_none());
+
+        let mut bordered = base();
+        bordered.quads[0].border_widths.left = 1.0.into();
+        assert!(root_fill(&bordered, target(100, 100), true).is_none());
+
+        let mut translucent = base();
+        translucent.quads[0].background = gpui::Hsla {
+            a: 0.5,
+            ..gpui::red()
+        }
+        .into();
+        assert!(root_fill(&translucent, target(100, 100), true).is_none());
+
+        // Outside its content mask the quad paints nothing, so a mask that
+        // misses part of the window cannot be replaced by a full clear.
+        let mut masked = base();
+        masked.quads[0].content_mask.bounds.size.width = 90.0.into();
+        assert!(root_fill(&masked, target(100, 100), true).is_none());
+
+        // A later full-window fill covers the bottom quad completely, so the cut
+        // leaves no instance of it; the clear still paints the same pixels, and
+        // the range shift must handle the empty first range.
+        let mut covered = base();
+        let mut scrim = quad_with(0.0, 0.0, gpui::white().into());
+        scrim.order = 20;
+        covered.quads.push(scrim);
+        covered.finish();
+        let mut prepared = prepare_quads(&covered, &[]);
+        assert_eq!(prepared.ranges[0], 0..0);
+        assert_eq!(drop_first_quad(&mut prepared), 0);
+
+        // A shadow of the same order is drawn before the quads of that order.
+        let mut shadowed = base();
+        let bounds = shadowed.quads[0].bounds;
+        shadowed.shadows.push(Shadow {
+            order: 0,
+            blur_radius: 4.0.into(),
+            bounds,
+            corner_radii: Corners::default(),
+            content_mask: ContentMask { bounds },
+            color: gpui::red(),
+            element_bounds: bounds,
+            element_corner_radii: Corners::default(),
+            inset: 0,
+            pad: 0,
+        });
+        shadowed.finish();
+        assert!(root_fill(&shadowed, target(100, 100), true).is_none());
+    }
+
+    /// The clear must leave the bytes `fs_quad_solid` writes, including the
+    /// rounding to the 8-bit target.
+    #[test]
+    fn the_clear_colour_is_the_solid_pipeline_output() {
+        // `hsla_to_rgba` for an opaque primary hue.
+        assert_eq!(
+            clear_color(gpui::red()),
+            wgpu::Color {
+                r: 1.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            }
+        );
+
+        // h = 0.25, s = 0.5, l = 0.4: c = 0.4, x = 0.2, m = 0.2, so the sector
+        // `h * 6 = 1.5` gives (x + m, c + m, m) = (0.4, 0.6, 0.2).
+        let clear = clear_color(Hsla {
+            h: 0.25,
+            s: 0.5,
+            l: 0.4,
+            a: 1.0,
+        });
+        assert_eq!(clear.r, 102.0 / 255.0);
+        assert_eq!(clear.g, 153.0 / 255.0);
+        assert_eq!(clear.b, 51.0 / 255.0);
+        assert_eq!(clear.a, 1.0);
+
+        // A mid grey lands exactly on 127.5, which rounds to the even byte.
+        let clear = clear_color(Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.5,
+            a: 1.0,
+        });
+        assert_eq!(clear.r, 128.0 / 255.0);
+    }
+
+    /// Removing the first quad must not shift what the other batches draw.
+    #[test]
+    fn dropping_the_root_fill_keeps_the_other_ranges_in_order() {
+        let quad = quad_with(0.0, 0.0, gpui::red().into());
+        let mut prepared = PreparedQuads {
+            quads: vec![quad; 5],
+            kinds: vec![QuadKind::Solid; 5],
+            ranges: vec![0..1, 1..2, 2..5],
+        };
+
+        assert_eq!(drop_first_quad(&mut prepared), 1);
+        assert_eq!(prepared.ranges, vec![0..0, 0..1, 1..4]);
+        assert_eq!(prepared.quads.len(), 4);
+        assert_eq!(prepared.kinds.len(), 4);
     }
 
     /// Distance from `(x, y)` to a rounded rectangle, negative inside.

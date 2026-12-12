@@ -55,6 +55,13 @@ Items marked **[measure]** need a device trace before we change behaviour.
    cache eviction now frees the atlas tile and decoded image, and an image tile
    whose pixels are all opaque cuts the fills under it out of the frame, so the
    photo is no longer painted twice.
+9. **The bottom fill is now the pass clear** (section 7.17). Every screen's
+   largest primitive is the full-window root background: 1080x2292 = 2.47M
+   device px, about 70% of the `qx` fill of a photo chat. It is a plain opaque
+   quad drawn first over a transparent clear, so the render pass now clears to
+   its colour and the quad is not drawn at all — the same bytes, one full-window
+   fill cheaper. The colour is derived from the same `f32` arithmetic the shader
+   uses and passed as `byte / 255`, so the unorm conversion cannot differ.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -170,6 +177,11 @@ transparent root (`themes/Tamuco_Dark.json:4`). Consequences: every frame blends
 the full window over nothing, and uncovered pixels are undefined on some
 drivers. Fix: clear to the theme background colour and force the root background
 opaque on Android; keep the transparent path for desktop blur only.
+**Partly done (§7.17):** when the first draw of the frame is a plain opaque quad
+covering the window — which is what the client paints — the pass clears to that
+colour and the quad is not drawn, so the full-window fill is gone. The theme's
+`alpha 0` root still needs the client-side fix above to get there on screens
+where the root is translucent.
 
 **P4. Resize is a blocking, destructive operation.**
 `WgpuRenderer::update_drawable_size` calls `device.poll(Wait)` and destroys and
@@ -1275,6 +1287,64 @@ Considered and not taken: splitting the pipeline into `RoundedSolid` /
 remains is a few uniform branches whose cost is not separable from the fill
 itself, so the split needs a device A/B first.
 
+### 7.17 Round fifteen: the bottom fill is the pass clear
+
+The device logs after §7.16 put the frame's remaining cost where the fill is, not
+in the shader: `render` is ~1 ms of CPU submit, `probe_gpu` is 4-7 ms for a photo
+chat, and the largest quad of *every* screen is the root background —
+`1080x2292@0,0 alpha=1.00`, 2.47M device px. In the photo chat it is the whole
+`qo2/2.7M` bucket and ~70% of `qx5.4M`. It is drawn first, it is a plain opaque
+fill (`fs_quad_solid`, blending disabled), and everything above it repaints most
+of it, so the fill is pure cost.
+
+The render pass already has a `LoadOp::Clear`, so the frame now clears to that
+quad's colour instead of drawing it:
+
+- `root_fill(scene, target)` accepts the first batch only when it is
+  `Quads(0..)`. Batches sort by `(order, kind)` with shadows before quads, so
+  that is the proof that no shadow, path or sprite is drawn first. The quad
+  itself must be `QuadClass::Plain` (solid tag, alpha 1, no border, no radius)
+  and both its bounds and its content mask must contain the whole target.
+- `write_instances` then drops every instance of `scene.quads[0]` and hands the
+  pass the colour. Note the root quad was already being cut into bands by the
+  flat cover rule (§7.4) around the largest later cover, so it was drawn as a
+  clipped piece (e.g. 1080x2092); the clear removes all of it and the covers
+  still repaint their pixels afterwards.
+
+Exact by construction: `fs_quad_solid` writes `hsla_to_rgba(solid)` to every
+pixel of such a quad (`blend_color` multiplies by alpha 1), and outside its
+content mask it writes nothing. So `Clear(colour)` + the rest of the scene paints
+the same bytes as `Clear(transparent)` + the quad + the rest. The colour itself
+is computed with `Rgba::from(Hsla)`, the same `f32` operations in the same order
+as the WGSL `hsla_to_rgba` (the only difference is `m + c` vs `c + m`, and IEEE
+addition is commutative), and then passed as `byte / 255` where the byte is that
+float rounded to unorm with ties to even. The driver's conversion of `byte / 255`
+back to unorm is exact, so it cannot pick a neighbouring byte; the pass value is
+bit-identical to the fragment's.
+
+Gates: only `Rgba8Unorm`/`Bgra8Unorm` targets (an sRGB target would run the
+clear value through a second encode) and not `GPUI_SKIP=quads` (the diagnostic
+frame keeps the transparent clear so the other primitives still show). The
+headless renderer goes through `record_frame` too and gets the same replacement,
+which is equally exact there.
+
+Instrumentation: `probe_scene` appends `qf<0|1>/<Mpx>M`, the target area the
+clear replaces. It is still counted in `qx`, so compare `qx - qf` with the
+previous build to see the removed fill; the device verdict is `probe_gpu` before
+and after on the same screen. Expected: up to 2.47M shaded px removed from every
+frame, i.e. the full-window fill, which at the measured 1.29 ms/Mpx is ~3 ms.
+
+Tests: `a_full_window_fill_can_become_the_clear` (covers, mask, rounding, border,
+translucency, and a shadow drawn before it all keep the draw),
+`the_clear_colour_is_the_solid_pipeline_output` (the shader's formula and the
+unorm rounding), and `dropping_the_root_fill_keeps_the_other_ranges_in_order`
+(the range shift for the remaining batches). Crate suite: 58 tests.
+
+Considered and not taken: also dropping later fully transparent quads. The
+`alpha=0.00` quads in the same logs are bordered quads whose content mask is
+already empty (the bottom bar of the chat list, clipped by the pane), so they
+produce no instance and no pixels; nothing to save.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1336,6 +1406,12 @@ itself, so the split needs a device A/B first.
   `probe_scene` splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers the
   pixels is visible (§7.11). **Deferred: `[measure]` — the remaining branches
   need on-device `probe_gpu` A/B to justify the pipeline split.**
+- **Done (§7.17):** the bottom-most full-window opaque fill *is* the pass clear
+  now. The client's root background used to be the largest quad of every screen
+  (1080x2292 = 2.47M device px, ~70% of a photo chat's `qx`) and is now not
+  drawn: `root_fill` proves it is first, plain and covering, and `clear_color`
+  reproduces the shader's bytes exactly. `qf` in `probe_scene` reports the
+  replaced area; compare `qx - qf` against the previous build.
 
 **P1.5 — sprite fill: the image path (renderer, exact; sections 7.13-7.15).**
 - **Done:** polychrome sprite parameters (`bounds`, `corner_radii`, `opacity`,

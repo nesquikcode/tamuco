@@ -85,8 +85,10 @@ probing every frame.
 `probe_scene` describes the same probed frame as `kind<count>/<M>M` pairs
 (`q` quads, `s` shadows grown by `3 × blur_radius`, `p` paths plus their vertex
 count, `m`/`u`/`c` monochrome/subpixel/polychrome sprites, `sq` the area of
-opaque image sprites), where `M` is million device pixels and a 1080x2292 screen
-is 2.5M. Areas are primitive areas clipped to the `content_mask`, so a
+opaque image sprites, `qf` the target area the pass clear replaces instead of
+drawing the bottom-most full-window fill), where `M` is million device pixels and
+a 1080x2292 screen is 2.5M. Areas are primitive areas clipped to the
+`content_mask`, so a
 scrolled-out row adds nothing; the opaque-cover and sprite-cover cuts are not
 subtracted, so `q` is an upper bound on the shaded pixels rather than the final
 instance area. Quads are split into `qo` (plain opaque), `qb`
@@ -536,6 +538,36 @@ WebGL2 — before any colour math, then branched on fields from that record.
   the later draw. Test:
   `an_opaque_quad_cuts_the_interior_of_a_rounded_quad` (band partition, area,
   preserved geometry, draw-order rule). Crate tests are 55.
+
+## The bottom fill is the render-pass clear
+
+Every screen's first draw is the full-window root background: a plain opaque
+quad, 2.47M device px at 1080x2292, drawn over a transparent clear and then
+mostly repainted by everything above it. The pass now clears to its colour and
+does not draw it.
+
+### `src/wgpu_renderer.rs`
+
+- `root_fill(scene, target, allow)` accepts a frame only when the first batch is
+  `Quads(0..)` (batches sort by `(order, kind)` with shadows before quads, so
+  nothing is drawn before it), `scene.quads[0]` is `QuadClass::Plain`, and both
+  its bounds and its content mask contain the whole target. `allow` is
+  `clear_can_replace_root_fill()`: not `GPUI_SKIP=quads`, and a plain
+  `Rgba8Unorm`/`Bgra8Unorm` target so no sRGB encode separates the two paths.
+- `clear_color(hsla)` converts with `Rgba::from(Hsla)` — the same `f32`
+  operations in the same order as the WGSL `hsla_to_rgba` — and passes
+  `byte / 255` with the byte rounded by ties-to-even, so the driver's unorm
+  conversion lands on exactly the byte `fs_quad_solid`'s fragment would write.
+- `write_instances` drops every instance of `scene.quads[0]`
+  (`drop_first_quad`, which shifts the later ranges so every batch keeps its
+  instances) and returns the colour as `InstanceBindings::clear`; `record_frame`
+  uses it as the pass's `LoadOp::Clear`. The headless renderer goes through the
+  same path and is equally exact.
+- `probe_scene` appends `qf<0|1>/<Mpx>M`, the target area replaced by the clear
+  (still included in `qx`).
+- Tests: `a_full_window_fill_can_become_the_clear`,
+  `the_clear_colour_is_the_solid_pipeline_output`,
+  `dropping_the_root_fill_keeps_the_other_ranges_in_order`. Crate tests are 58.
 
 ## Probe: splitting `qc` and repeatable GPU samples
 
