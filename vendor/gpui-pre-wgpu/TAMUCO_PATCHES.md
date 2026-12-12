@@ -595,6 +595,30 @@ bordered quad, so neither the body fill nor the scrim was cut around it.
   a 90%-alpha panel does not), and `opaque_rects_are_conservative` now asserts
   the bordered interior and the background-alpha rule. Crate tests are 59.
 
+## Sprite batches are scissored to their content mask
+
+Quad batches got a real scissor from the content mask early on; sprite batches
+did not. `draw_sprites` set the pipeline and three bind groups and issued one
+draw over the whole range, so an image clipped by a scroll viewport or by another
+pane was sampled over its full bounds and discarded per fragment. Image
+fragments are the most expensive in the frame, and a chat always has photos
+half-scrolled out of its viewport.
+
+### `src/wgpu_renderer.rs`
+
+- `InstanceBindings` carries the content mask of every mono, subpixel and
+  polychrome sprite in instance order (`sprite_masks`).
+- `scissor_runs(masks, range, target)` groups contiguous instances that share a
+  `scissor_for(mask)` into runs; a mask that misses the target is an empty run
+  and is skipped.
+- `draw_sprites` takes the masks and the target, sets one scissor per run and
+  restores the full-target rectangle afterwards. Sprites of one batch normally
+  share their viewport mask, so this is still one draw.
+- Exact by the same argument as the quads: `scissor_for` expands outwards to
+  whole pixels and clamps to the target, and the shader's mask test is unchanged,
+  so the scissor only stops fragments the shader would discard.
+- Test: `sprite_runs_split_on_the_shared_scissor`. Crate tests are 60.
+
 ## Probe: splitting `qc` and repeatable GPU samples
 
 ### `src/wgpu_renderer.rs`

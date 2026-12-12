@@ -70,6 +70,13 @@ Items marked **[measure]** need a device trace before we change behaviour.
     there and the scrim is not blended there at all. The border used to make the
     cover test reject the quad, which is exactly the settings/theme screen — the
     only screen still short of 120 fps.
+11. **Sprite batches are scissored to their content mask** (section 7.19).
+    Quads have had a real scissor since 7.5, but image draws did not: a photo
+    scrolled half out of a chat viewport, or under another pane, was still
+    sampled over its whole bounds and then discarded per fragment. Each sprite
+    run now sets the scissor of its mask, so only the visible part is sampled.
+    Same argument as the quads: the fragment stage keeps exactly the mask
+    rectangle, so clipping the rasterizer to it cannot change a pixel.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -1395,6 +1402,41 @@ covering, and a 90%-alpha panel not covering), and
 `opaque_rects_are_conservative` now asserts the bordered interior and that the
 background alpha is what decides. Crate suite: 59 tests.
 
+### 7.19 Round seventeen: sprite batches obey their content mask
+
+Section 7.5 gave every quad batch a real scissor: the content mask is a pixel
+rectangle, the fragment stage keeps exactly the pixels inside it, so the
+rasterizer can be stopped on that rectangle without changing a single pixel. The
+sprite batches were left out. `draw_sprites` set the pipeline and the three bind
+groups and then issued one `draw` over the whole instance range, so an image
+whose `content_mask` clips it to a scroll viewport — every photo in a chat, every
+avatar in the list — was sampled over its full bounds and then discarded by
+`any(input.clip_distances < 0.0)` in the fragment stage.
+
+Image pixels are the most expensive fragments in the frame (a texture fetch plus
+the alignment/gamma/grayscale work), so on a scrolled chat a half-visible photo
+was paying for the invisible half. Now:
+
+- `InstanceBindings` carries the content mask of every mono, subpixel and
+  polychrome sprite, in instance order (`sprite_masks`);
+- `scissor_runs(masks, range, target)` groups contiguous instances with the same
+  `scissor_for(mask)` into runs; a mask that misses the target becomes an empty
+  run and is skipped;
+- `draw_sprites` sets one scissor per run, so a batch whose sprites share a
+  viewport mask — the normal case — is still a single draw, and resets the
+  rectangle to the full target afterwards because `Surfaces` and any later batch
+  expect it.
+
+Exact by the same argument as §7.5: `scissor_for` expands the mask outwards to
+whole pixels (a partially covered pixel still runs its fragment) and clamps it to
+the target, so the scissor is a superset of what the shader keeps, and the
+shader's own mask test is unchanged. Nothing about the geometry, the rounded
+corner SDF or the sampling changes.
+
+Test: `sprite_runs_split_on_the_shared_scissor` (shared masks merge into one run,
+a different mask splits it, a fully clipped sprite becomes an empty run, and a
+subrange only covers its own instances). Crate suite: 60 tests.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1440,6 +1482,8 @@ background alpha is what decides. Crate suite: 59 tests.
   opaque-cover culling are in (§7.4); the content mask is now a real scissor
   (§7.5), so a complex quad in a scroll view no longer rasterizes its full
   bounds.
+  **Done (§7.19):** the sprite batches use their content mask as a scissor too,
+  so a photo clipped by its viewport is only sampled where it is visible.
   **Done:** border-only quads are cut to their ring (`border_hole` + band loop
   in `prepare_quads`), so the settings panel border and rounded button borders
   no longer rasterize their interiors (`vendor/gpui-pre-wgpu`, landed with the

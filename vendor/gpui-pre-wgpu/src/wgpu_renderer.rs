@@ -175,6 +175,14 @@ struct InstanceBindings {
     monochrome_sprites: InstanceBinding,
     subpixel_sprites: InstanceBinding,
     polychrome_sprites: InstanceBinding,
+    /// Per sprite of the matching scene array, in the same order: its content
+    /// mask as a rectangle, which becomes the scissor of the run it belongs to.
+    /// A sprite paint is clipped by its scroll view or its pane, but the sprite
+    /// batches used to rasterize their full bounds and discard the rest in the
+    /// fragment stage, so every scrolled-out photo was sampled and thrown away.
+    monochrome_masks: Vec<Bounds<ScaledPixels>>,
+    subpixel_masks: Vec<Bounds<ScaledPixels>>,
+    polychrome_masks: Vec<Bounds<ScaledPixels>>,
 }
 
 struct WgpuBindGroupLayouts {
@@ -2240,9 +2248,11 @@ impl WgpuRendererCore {
                         }
                         self.draw_sprites(
                             &instance_bindings.monochrome_sprites,
+                            &instance_bindings.monochrome_masks,
                             texture_id,
                             &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
+                            size,
+                            range,
                             &mut pass,
                         )?;
                     }
@@ -2253,13 +2263,15 @@ impl WgpuRendererCore {
                         let resources = self.resources();
                         self.draw_sprites(
                             &instance_bindings.subpixel_sprites,
+                            &instance_bindings.subpixel_masks,
                             texture_id,
                             resources
                                 .pipelines
                                 .subpixel_sprites
                                 .as_ref()
                                 .unwrap_or(&resources.pipelines.mono_sprites),
-                            instance_range(range),
+                            size,
+                            range,
                             &mut pass,
                         )?;
                     }
@@ -2269,9 +2281,11 @@ impl WgpuRendererCore {
                         }
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
+                            &instance_bindings.polychrome_masks,
                             texture_id,
                             &self.resources().pipelines.poly_sprites,
-                            instance_range(range),
+                            size,
+                            range,
                             &mut pass,
                         )?;
                     }
@@ -2368,6 +2382,15 @@ impl WgpuRendererCore {
                 instance_offset,
                 &scene.polychrome_sprites,
             )?,
+            monochrome_masks: sprite_masks(&scene.monochrome_sprites, |sprite| {
+                sprite.content_mask.bounds
+            }),
+            subpixel_masks: sprite_masks(&scene.subpixel_sprites, |sprite| {
+                sprite.content_mask.bounds
+            }),
+            polychrome_masks: sprite_masks(&scene.polychrome_sprites, |sprite| {
+                sprite.content_mask.bounds
+            }),
         })
     }
 
@@ -2522,9 +2545,11 @@ impl WgpuRendererCore {
     fn draw_sprites(
         &self,
         sprite_instances: &InstanceBinding,
+        sprite_masks: &[Bounds<ScaledPixels>],
         texture_id: AtlasTextureId,
         pipeline: &wgpu::RenderPipeline,
-        range: Range<u32>,
+        target: Size<DevicePixels>,
+        range: Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> Result<()> {
         if range.is_empty() {
@@ -2540,11 +2565,24 @@ impl WgpuRendererCore {
         pass.set_bind_group(0, &resources.globals_bind_group, &[]);
         pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
         pass.set_bind_group(2, &texture.bind_group, &[]);
-        pass.draw(
-            0..4,
-            sprite_instances.first_instance + range.start
-                ..sprite_instances.first_instance + range.end,
-        );
+        // The fragment stage discards every pixel outside the instance's content
+        // mask, so clipping the rasterizer to the same rectangle cannot change a
+        // pixel (`scissor_for`); it only stops a photo that is scrolled out of
+        // its viewport, or under another pane, from being sampled at all. Sprites
+        // of one batch usually share the mask, so this is normally one draw.
+        for (scissor, run) in scissor_runs(sprite_masks, range, target) {
+            let Some([x, y, width, height]) = scissor else {
+                continue;
+            };
+            pass.set_scissor_rect(x, y, width, height);
+            pass.draw(
+                0..4,
+                sprite_instances.first_instance + run.start as u32
+                    ..sprite_instances.first_instance + run.end as u32,
+            );
+        }
+        // The batches after the sprite pass assume the whole target.
+        pass.set_scissor_rect(0, 0, target.width.0 as u32, target.height.0 as u32);
         Ok(())
     }
 
@@ -3925,6 +3963,34 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
     range.start as u32..range.end as u32
 }
 
+/// The content mask of every sprite of one kind, in instance order, so the draw
+/// loop can scissor each sprite to the rectangle its fragment stage keeps.
+fn sprite_masks<T>(
+    sprites: &[T],
+    mask: impl Fn(&T) -> Bounds<ScaledPixels>,
+) -> Vec<Bounds<ScaledPixels>> {
+    sprites.iter().map(|sprite| mask(sprite)).collect()
+}
+
+/// The contiguous runs of instances that share one scissor rectangle, with the
+/// range of instance indices each run covers. `None` means the mask misses the
+/// target, so the whole run has nothing to draw.
+fn scissor_runs(
+    masks: &[Bounds<ScaledPixels>],
+    range: Range<usize>,
+    target: Size<DevicePixels>,
+) -> Vec<(Option<[u32; 4]>, Range<usize>)> {
+    let mut runs: Vec<(Option<[u32; 4]>, Range<usize>)> = Vec::new();
+    for index in range.clone() {
+        let scissor = masks.get(index).and_then(|mask| scissor_for(mask, target));
+        match runs.last_mut() {
+            Some((run_scissor, run)) if *run_scissor == scissor => run.end = index + 1,
+            _ => runs.push((scissor, index..index + 1)),
+        }
+    }
+    runs
+}
+
 /// Whether `bounds` contains the whole render target, whose origin is zero.
 fn covers_target(bounds: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> bool {
     bounds.origin.x.0 <= 0.0
@@ -4591,6 +4657,49 @@ mod tests {
         assert_eq!(scissor_for(&mask(100.0, 0.0, 10.0, 10.0), target), None);
         assert_eq!(scissor_for(&mask(-10.0, 0.0, 10.0, 10.0), target), None);
         assert_eq!(scissor_for(&mask(0.0, 0.0, 0.0, 10.0), target), None);
+    }
+
+    /// A sprite batch is one draw per scissor, so the runs have to cover the
+    /// instances exactly once and keep their order.
+    #[test]
+    fn sprite_runs_split_on_the_shared_scissor() {
+        let target = Size {
+            width: DevicePixels(100),
+            height: DevicePixels(100),
+        };
+        let mask = |y: f32, height: f32| Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: 100.0.into(),
+                height: height.into(),
+            },
+        };
+        // Photos of one scroll view share a mask; a photo in a different pane
+        // does not, and a fully clipped one draws nothing.
+        let masks = [
+            mask(0.0, 50.0),
+            mask(0.0, 50.0),
+            mask(10.0, 50.0),
+            mask(0.0, 0.0),
+            mask(20.0, 80.0),
+        ];
+        assert_eq!(
+            scissor_runs(&masks, 0..5, target),
+            vec![
+                (Some([0, 0, 100, 50]), 0..2),
+                (Some([0, 10, 100, 50]), 2..3),
+                (None, 3..4),
+                (Some([0, 20, 100, 80]), 4..5),
+            ]
+        );
+        // A subrange only covers its own instances.
+        assert_eq!(
+            scissor_runs(&masks, 2..4, target),
+            vec![(Some([0, 10, 100, 50]), 2..3), (None, 3..4)]
+        );
     }
 
     /// Cutting a quad around a later opaque fill must keep exactly the area the
