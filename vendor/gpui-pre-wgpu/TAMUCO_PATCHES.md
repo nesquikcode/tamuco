@@ -465,7 +465,48 @@ pass' cost; the `qcr`/`qcb` split says which branch would shrink if `fs_quad`
 forwarded its shape as varyings or split into `RoundedSolid`/`BorderSolid`
 pipelines.
 
-## Test-suite build fixes (not a behaviour change)
+## Sprite fill: polychrome sprites stop re-reading the instance
+
+`fs_poly_sprite` used to call `load_poly_sprite(input.sprite_id)` for every
+covered pixel and then run the corner SDF on that record. The instance index came
+from the vertex stage, but the load is an aliasing storage-buffer read, so Mali
+reloads the 96-byte `PolychromeSprite` per fragment instead of treating it as
+uniform. Images are the client's largest blends (a chat tile is up to 0.77M
+device pixels on a high-density screen), which made this the most expensive
+per-fragment read in the scene.
+
+Changes in `src/shaders.wgsl` (no renderer or `Scene` change):
+
+- `PolySpriteVarying` forwards `bounds` (`origin.xy, size.xy`), `corner_radii`
+  (`top_left, top_right, bottom_right, bottom_left`), `opacity` and `grayscale`
+  as flat varyings. `fs_poly_sprite` no longer calls `load_poly_sprite`; the
+  instance record is read once per vertex.
+- New `quad_sdf_flat` / `pick_corner_radius_flat` take those packed varyings;
+  the shadow path keeps the struct-typed `quad_sdf`.
+- The fragment stage tests `clip_distances` before sampling and uses
+  `textureSampleLevel(..., 0.0)`. The atlas has exactly one mip level
+  (`wgpu_atlas.rs`), so an explicit level 0 is what implicit derivatives selected
+  anyway, and a partially scrolled sprite no longer samples texture for the
+  fragments its content mask discards.
+- Pixels more than `max_corner_radius + 1` inside every edge have a signed
+  distance of at most -1, so `saturate(0.5 - distance)` is exactly 1 and the
+  whole SDF is skipped. Large image tiles take this path for almost every
+  fragment.
+
+Why this is exact: all forwarded values are per-instance constants that the
+fragment stage previously read from the same record, and the skipped SDF branch
+provably returns the alpha factor 1 (`blend_color(color, opacity)`), which is the
+expression the full path evaluates for interior pixels. No pixel moves; a
+screenshot diff of an unchanged list must be empty.
+
+No pipeline split was added for unrounded sprites: after the interior fast path
+the remaining per-fragment work is the one-pixel AA band, and the chat tiles are
+all rounded. `probe_scene`'s `c<count>/<M>M` is the sprite area (already clipped
+to the content mask), so `GPUI_FRAME_PROBE=repeat` before/after the patch on the
+same list is the measurement, with `GPUI_SKIP=sprites` only bracketing sprites as
+a whole (it removes text too).
+
+
 
 `cargo test` for this crate was broken by `cargo package` normalizing
 `Cargo.toml`: the upstream dev-dependencies (needed by the shader validation

@@ -77,6 +77,9 @@ impl Render for MainView {
         self.sync_plugins(window, cx);
         // OS notifications for messages that arrived since the last frame.
         self.sync_notifications(window, cx);
+        // Free the atlas tiles and decoded buffers of thumbnails that the
+        // bounded chat cache evicted on a decode worker.
+        thumbnail::release_evicted_chat_images(window, cx);
 
         self.adopt_server_metadata(cx);
         let config = cx.global::<ClientConfig>().clone();

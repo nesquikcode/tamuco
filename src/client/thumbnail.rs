@@ -18,7 +18,7 @@ mod video;
 
 pub use chat_image::{
     chat_decode_active, chat_image, chat_image_pending, chat_image_revision, clear_chat_image,
-    has_chat_image, video_chat_image,
+    has_chat_image, release_evicted_chat_images, video_chat_image,
 };
 pub use preview::{
     MediaPreview, extension_label, is_audio, is_video, jpeg_preview, photo_preview, raw_preview,

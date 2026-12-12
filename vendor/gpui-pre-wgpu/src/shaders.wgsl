@@ -369,6 +369,36 @@ fn quad_sdf(point: vec2<f32>, bounds: Bounds, corner_radii: Corners) -> f32 {
     return quad_sdf_impl(corner_center_to_point, corner_radius);
 }
 
+// `quad_sdf` for a sprite whose record arrives as flat varyings: `bounds` packs
+// `origin.xy, size.xy` and `corner_radii` packs `top_left, top_right,
+// bottom_right, bottom_left`. Kept separate from `quad_sdf` so the shadow path
+// keeps its struct-typed record.
+fn quad_sdf_flat(point: vec2<f32>, bounds: vec4<f32>, corner_radii: vec4<f32>) -> f32 {
+    let half_size = bounds.zw / 2.0;
+    let center = bounds.xy + half_size;
+    let center_to_point = point - center;
+    let corner_radius = pick_corner_radius_flat(center_to_point, corner_radii);
+    let corner_to_point = abs(center_to_point) - half_size;
+    let corner_center_to_point = corner_to_point + corner_radius;
+    return quad_sdf_impl(corner_center_to_point, corner_radius);
+}
+
+fn pick_corner_radius_flat(center_to_point: vec2<f32>, radii: vec4<f32>) -> f32 {
+    if (center_to_point.x < 0.0) {
+        if (center_to_point.y < 0.0) {
+            return radii.x;
+        } else {
+            return radii.w;
+        }
+    } else {
+        if (center_to_point.y < 0.0) {
+            return radii.y;
+        } else {
+            return radii.z;
+        }
+    }
+}
+
 fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
     if (corner_radius == 0.0) {
         // Fast path for unrounded corners.
@@ -1302,8 +1332,18 @@ struct PolychromeSprite {
 struct PolySpriteVarying {
     @builtin(position) position: vec4<f32>,
     @location(0) tile_position: vec2<f32>,
-    @location(1) @interpolate(flat) sprite_id: u32,
+    // Tamuco: the per-quad fields of the instance record travel as flat
+    // varyings instead of being reloaded in the fragment stage. Upstream called
+    // `load_poly_sprite` once per covered pixel and then ran the corner SDF off
+    // that 96-byte record. Images are the largest sprites the client draws, so
+    // this was the most expensive per-pixel storage read in the scene.
+    // The vec4 packs `bounds.origin.xy` and `bounds.size.xy`.
+    @location(1) @interpolate(flat) bounds: vec4<f32>,
+    // Packs `top_left, top_right, bottom_right, bottom_left`.
+    @location(2) @interpolate(flat) corner_radii: vec4<f32>,
     @location(3) clip_distances: vec4<f32>,
+    @location(4) @interpolate(flat) opacity: f32,
+    @location(5) @interpolate(flat) grayscale: u32,
 }
 
 @vertex
@@ -1314,28 +1354,54 @@ fn vs_poly_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
     var out = PolySpriteVarying();
     out.position = to_device_position(unit_vertex, sprite.bounds);
     out.tile_position = to_tile_position(unit_vertex, sprite.tile);
-    out.sprite_id = instance_id;
+    out.bounds = vec4<f32>(sprite.bounds.origin, sprite.bounds.size);
+    out.corner_radii = vec4<f32>(
+        sprite.corner_radii.top_left,
+        sprite.corner_radii.top_right,
+        sprite.corner_radii.bottom_right,
+        sprite.corner_radii.bottom_left,
+    );
     out.clip_distances = distance_from_clip_rect(unit_vertex, sprite.bounds, sprite.content_mask);
+    out.opacity = sprite.opacity;
+    out.grayscale = sprite.grayscale;
     return out;
 }
 
 @fragment
 fn fs_poly_sprite(input: PolySpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position);
-    // Alpha clip after using the derivatives.
+    // Tamuco: clip before sampling. Content masks are rectangular, so a sprite
+    // that is partly scrolled out of its list was sampling a whole texture even
+    // for the fragments that the clip test then discarded. The atlas has a
+    // single mip level (`wgpu_atlas.rs`), so an explicit level 0 is exactly what
+    // implicit-derivative sampling selected anyway and the early return is safe.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
-
-    let sprite = load_poly_sprite(input.sprite_id);
-    let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    let sample = textureSampleLevel(t_sprite, s_sprite, input.tile_position, 0.0);
 
     var color = sample;
-    if (sprite.grayscale != 0u) {
+    if (input.grayscale != 0u) {
         let grayscale = dot(color.rgb, GRAYSCALE_FACTORS);
         color = vec4<f32>(vec3<f32>(grayscale), sample.a);
     }
-    return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+
+    // Tamuco: every pixel far enough from the border is fully covered, so the
+    // corner SDF cannot lower `saturate(0.5 - distance)` below 1. A point that
+    // is at least `max_corner_radius + 1` inside every edge has a signed
+    // distance of at most -1, which makes the alpha factor exactly `opacity`.
+    // Large image tiles spend almost all their fragments here.
+    let max_corner = max(
+        max(input.corner_radii.x, input.corner_radii.y),
+        max(input.corner_radii.z, input.corner_radii.w),
+    );
+    let inner_margin = vec2<f32>(max_corner + 1.0);
+    let inset = input.position.xy - input.bounds.xy;
+    if (all(inset >= inner_margin) && all(inset <= input.bounds.zw - inner_margin)) {
+        return blend_color(color, input.opacity);
+    }
+
+    let distance = quad_sdf_flat(input.position.xy, input.bounds, input.corner_radii);
+    return blend_color(color, input.opacity * saturate(0.5 - distance));
 }
 
 // --- surfaces --- //

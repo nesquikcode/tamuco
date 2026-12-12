@@ -297,11 +297,15 @@ fn chat_image_is_not_decoded_twice_while_in_flight() {
 
 #[test]
 fn chat_image_cache_evicts_the_oldest_entry() {
-    let image = tiny_png_image();
+    // Distinct bytes per entry so the ids, the atlas keys and the asset keys
+    // match the real cache, where every digest is a different thumbnail.
+    let images: Vec<Arc<Image>> = (0..=CHAT_IMAGE_CACHE_LIMIT)
+        .map(|index| Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![index as u8, 0])))
+        .collect();
 
     let mut cache = ChatImages::default();
-    for index in 0..=CHAT_IMAGE_CACHE_LIMIT {
-        cache.insert(&index.to_string(), Arc::clone(&image));
+    for (index, image) in images.iter().enumerate() {
+        cache.insert(&index.to_string(), Arc::clone(image));
     }
     assert_eq!(cache.images.len(), CHAT_IMAGE_CACHE_LIMIT);
     assert!(!cache.images.contains_key("0"));
@@ -309,6 +313,36 @@ fn chat_image_cache_evicts_the_oldest_entry() {
         cache
             .images
             .contains_key(CHAT_IMAGE_CACHE_LIMIT.to_string().as_str())
+    );
+    let evicted = cache.take_evicted();
+    assert_eq!(
+        evicted.len(),
+        1,
+        "the evicted image is handed to the UI thread"
+    );
+    assert!(
+        Arc::ptr_eq(&evicted[0], &images[0]),
+        "the evicted entry is the one that left the cache"
+    );
+    assert!(cache.take_evicted().is_empty(), "the queue is drained once");
+}
+
+#[test]
+fn evicted_image_is_kept_when_the_same_bytes_are_still_cached() {
+    // The asset cache and the atlas are keyed by the image id (the hash of the
+    // bytes), not by the digest, so a duplicate thumbnail must not be released.
+    let bytes = Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![7, 0]));
+    let mut cache = ChatImages::default();
+    for index in 0..CHAT_IMAGE_CACHE_LIMIT {
+        cache.insert(&index.to_string(), Arc::clone(&bytes));
+    }
+    cache.insert(
+        "newest",
+        Arc::new(Image::from_bytes(ImageFormat::Jpeg, vec![9, 0])),
+    );
+    assert!(
+        cache.take_evicted().is_empty(),
+        "the evicted duplicate is still reachable through another digest"
     );
 }
 

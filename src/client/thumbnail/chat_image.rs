@@ -14,7 +14,7 @@ use std::{
     },
 };
 
-use gpui::{Image, ImageFormat};
+use gpui::{App, Image, ImageFormat, Window};
 
 use super::video::first_video_frame;
 
@@ -96,6 +96,10 @@ pub(super) struct ChatImages {
     failed_order: VecDeque<Arc<str>>,
     /// Digests currently being decoded by a worker thread.
     pub(super) in_flight: HashSet<Arc<str>>,
+    /// Images dropped by the capacity limit, waiting for the UI thread to
+    /// release their atlas tiles and decoded buffers. Eviction runs on a decode
+    /// worker, which cannot touch the window or the app asset cache.
+    evicted: Vec<Arc<Image>>,
 }
 
 impl ChatImages {
@@ -126,10 +130,27 @@ impl ChatImages {
             self.order.push_back(key);
         }
         while self.order.len() > CHAT_IMAGE_CACHE_LIMIT {
-            if let Some(oldest) = self.order.pop_front() {
-                self.images.remove(&oldest);
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(image) = self.images.remove(&oldest) {
+                self.evicted.push(image);
             }
         }
+    }
+
+    /// Hands the evicted images to the UI thread, which is the only place that
+    /// can release their sprite-atlas tiles and asset-cache entries.
+    ///
+    /// An image whose id is still cached under another digest is skipped: GPUI
+    /// keys both the asset cache and the atlas by the hash of the bytes, so
+    /// releasing it would drop the tile the live entry is drawing. Identical
+    /// thumbnails can only collide when two files downscale to the same JPEG.
+    pub(super) fn take_evicted(&mut self) -> Vec<Arc<Image>> {
+        std::mem::take(&mut self.evicted)
+            .into_iter()
+            .filter(|image| !self.images.values().any(|cached| cached.id() == image.id()))
+            .collect()
     }
 
     fn fail(&mut self, sha256: &str) {
@@ -266,6 +287,29 @@ pub fn chat_image_pending(sha256: &str) -> bool {
 pub fn clear_chat_image(sha256: &str) {
     if let Ok(mut cache) = chat_images().lock() {
         cache.forget(sha256);
+    }
+}
+
+/// Releases the GPU and asset-cache state of thumbnails the LRU evicted.
+///
+/// The cache only owns the encoded JPEG bytes. GPUI keeps the decoded
+/// `RenderImage` and its sprite-atlas tile alive until `drop_image` and
+/// `remove_asset` run, and both need the UI thread, so eviction records the
+/// images here and the frame drains them. Without this, the atlas keeps a tile
+/// per photo ever shown (and roughly one 1 MB decoded image), even though the
+/// LRU is bounded. A re-render after eviction simply schedules a new decode.
+pub fn release_evicted_chat_images(window: &mut Window, cx: &mut App) {
+    let evicted = chat_images()
+        .lock()
+        .map(|mut cache| cache.take_evicted())
+        .unwrap_or_default();
+    for image in evicted {
+        if let Some(render) = Arc::clone(&image).get_render_image(window, cx) {
+            // Atlas tiles are keyed by image id, so this frees them even after
+            // the scene that painted them is gone.
+            let _ = window.drop_image(render);
+        }
+        image.remove_asset(cx);
     }
 }
 
