@@ -3477,16 +3477,20 @@ struct PreparedQuads {
 /// the corners. Insetting by `radius + 1` therefore leaves both the rounded
 /// corners and the ramp untouched, which is conservative: the rest of the quad
 /// is still drawn as before, only its interior may be treated as a cover.
+///
+/// A border does not weaken the cover. The shader paints the background first
+/// and then the border ring over it (`fs_quad` returns `blend_color(background,
+/// 1.0)` everywhere inside the inner edge), so an opaque background makes the
+/// whole quad opaque — the ring is opaque even where a dashed border lets the
+/// background show through. The border only grows inwards from the same
+/// antialiased outer edge, which the inset already excludes, so `radius + 1`
+/// is enough with or without one. This matters on device: a settings panel or a
+/// dialog (`bg(panel).rounded().border_1()`) is exactly such a quad, and while
+/// it was rejected as a cover the body and the scrim underneath it were painted
+/// and then overwritten.
 fn opaque_rect(quad: &Quad) -> Option<Bounds<ScaledPixels>> {
     let color = quad.background.as_solid()?;
     if color.a < 1.0 {
-        return None;
-    }
-    let borderless = quad.border_widths.top.0 == 0.0
-        && quad.border_widths.right.0 == 0.0
-        && quad.border_widths.bottom.0 == 0.0
-        && quad.border_widths.left.0 == 0.0;
-    if !borderless {
         return None;
     }
     let radius = quad
@@ -4686,9 +4690,8 @@ mod tests {
         let rect = opaque_rect(&rounded).expect("a rounded opaque quad has an interior");
         assert_eq!(quad_area(&rect), 78.0 * 78.0);
 
-        // A bordered quad is left alone: its outer ring is drawn by the border
-        // and reasoning about which part of that ring is full opaque is not
-        // worth it.
+        // A border does not change the outer edge: the border grows inwards and
+        // the background is painted under it, so the interior stays the same.
         let mut bordered = rounded;
         bordered.border_widths = Edges {
             top: 2.0.into(),
@@ -4696,7 +4699,16 @@ mod tests {
             bottom: 2.0.into(),
             left: 2.0.into(),
         };
-        assert!(opaque_rect(&bordered).is_none());
+        assert_eq!(quad_area(&opaque_rect(&bordered).unwrap()), 78.0 * 78.0);
+
+        // Only the background decides whether the interior is opaque.
+        let mut translucent = bordered;
+        translucent.background = gpui::Hsla {
+            a: 0.5,
+            ..gpui::red()
+        }
+        .into();
+        assert!(opaque_rect(&translucent).is_none());
     }
 
     /// The rectangle a sprite is credited with must lie entirely inside the part
@@ -5095,6 +5107,110 @@ mod tests {
         assert_eq!(prepared.ranges, vec![0..0, 0..1, 1..4]);
         assert_eq!(prepared.quads.len(), 4);
         assert_eq!(prepared.kinds.len(), 4);
+    }
+
+    /// Every settings page and dialog is `bg(panel).rounded().border_1()` drawn
+    /// over the body and over a full-window scrim. The shader paints the
+    /// background under the border, so the interior is opaque and both fills
+    /// below it are dead; the border used to make `opaque_rect` reject it.
+    #[test]
+    fn a_bordered_panel_hides_the_fills_under_it() {
+        let rect = |x: f32, y: f32, width: f32, height: f32| Bounds {
+            origin: Point {
+                x: x.into(),
+                y: y.into(),
+            },
+            size: Size {
+                width: width.into(),
+                height: height.into(),
+            },
+        };
+        let at = |mut quad: Quad, bounds: Bounds<ScaledPixels>, order: u32| {
+            quad.bounds = bounds;
+            quad.content_mask.bounds = bounds;
+            quad.order = order;
+            quad
+        };
+        let window = rect(0.0, 0.0, 1000.0, 1000.0);
+        let body = at(quad_with(0.0, 0.0, gpui::white().into()), window, 0);
+        let scrim = at(
+            quad_with(
+                0.0,
+                0.0,
+                gpui::Hsla {
+                    a: 0.5,
+                    ..gpui::black()
+                }
+                .into(),
+            ),
+            window,
+            10,
+        );
+        let panel_bounds = rect(200.0, 150.0, 600.0, 700.0);
+        let panel = at(quad_with(16.0, 1.0, gpui::red().into()), panel_bounds, 20);
+
+        let scene_of = |panel: Quad| {
+            let mut scene = Scene::default();
+            for quad in [body, scrim, panel] {
+                scene.insert_primitive(quad);
+            }
+            scene.finish();
+            scene
+        };
+        // `radius + 1` inset leaves the corners and the antialiasing ramp alone.
+        let inset = 17.0_f32;
+        let interior = (600.0 - 2.0 * inset) * (700.0 - 2.0 * inset);
+        let both_fills_cut = || {
+            let prepared = prepare_quads(&scene_of(panel), &[]);
+            assert_eq!(
+                prepared.ranges,
+                vec![0..4, 4..8, 8..9],
+                "both fills are cut into four bands, the panel stays whole"
+            );
+            for range in [0..4u32, 4..8] {
+                let pieces = &prepared.quads[range.start as usize..range.end as usize];
+                // A flat quad is cut through its bounds and keeps its mask.
+                let drawn: f32 = pieces.iter().map(|quad| quad_area(&quad.bounds)).sum();
+                assert!((drawn - (1_000_000.0 - interior)).abs() < 0.01);
+            }
+            assert_eq!(prepared.quads[8].bounds, panel_bounds);
+        };
+        both_fills_cut();
+
+        // The border colour does not matter: the background paints the whole
+        // interior first, so even a fully transparent border leaves it opaque.
+        let mut transparent_border = panel;
+        transparent_border.border_color = gpui::Hsla {
+            a: 0.0,
+            ..gpui::red()
+        };
+        let prepared = prepare_quads(&scene_of(transparent_border), &[]);
+        assert_eq!(prepared.ranges, vec![0..4, 4..8, 8..9]);
+
+        // A dashed ring lets the background show through instead of the border
+        // colour, which is still opaque.
+        let mut dashed = panel;
+        dashed.border_style = BorderStyle::Dashed;
+        let prepared = prepare_quads(&scene_of(dashed), &[]);
+        assert_eq!(prepared.ranges, vec![0..4, 4..8, 8..9]);
+
+        // A panel that is still fading in is translucent, so nothing below it
+        // can be dropped: its own alpha has to stay in the frame.
+        let faded = at(
+            quad_with(
+                16.0,
+                1.0,
+                gpui::Hsla {
+                    a: 0.9,
+                    ..gpui::red()
+                }
+                .into(),
+            ),
+            panel_bounds,
+            20,
+        );
+        let prepared = prepare_quads(&scene_of(faded), &[]);
+        assert_eq!(prepared.ranges, vec![0..1, 1..2, 2..3]);
     }
 
     /// Distance from `(x, y)` to a rounded rectangle, negative inside.

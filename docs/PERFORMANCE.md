@@ -62,6 +62,14 @@ Items marked **[measure]** need a device trace before we change behaviour.
    its colour and the quad is not drawn at all — the same bytes, one full-window
    fill cheaper. The colour is derived from the same `f32` arithmetic the shader
    uses and passed as `byte / 255`, so the unorm conversion cannot differ.
+10. **A bordered panel now hides the fills under it** (section 7.18). Every
+    settings page and dialog is `bg(panel).rounded().border_1()` over a
+    still-mounted body and a full-window 50% scrim. `fs_quad` paints the
+    background under the border, so the whole interior is opaque, and the
+    renderer now treats that interior as a cover: the body fill is cut away
+    there and the scrim is not blended there at all. The border used to make the
+    cover test reject the quad, which is exactly the settings/theme screen — the
+    only screen still short of 120 fps.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -1345,6 +1353,48 @@ Considered and not taken: also dropping later fully transparent quads. The
 already empty (the bottom bar of the chat list, clipped by the pane), so they
 produce no instance and no pixels; nothing to save.
 
+### 7.18 Round sixteen: a bordered panel covers what is under it
+
+The one screen still short of 120 fps is the settings/theme page, and its scene
+is the reason: a still-mounted body, a full-window 50% scrim (`a = 0.5 *
+appear`) and the settings panel, which on a phone is almost the whole window.
+The panels are `bg(chat_list).rounded(corner_radius).border_1()`
+(`settings/page.rs:65-76` and the five dialogs), i.e. `QuadClass::Bordered`.
+
+`opaque_rect` — the function that turns a quad into "cover" evidence for the cut
+in `prepare_quads` — refused every bordered quad, because "reasoning about which
+part of that ring is fully opaque is not worth it". That reasoning was too
+cautious. `fs_quad` paints the background first and the ring over it, and its
+interior fast path is literally `return blend_color(background_color, 1.0)`
+(`shaders.wgsl:787-789`). So an opaque solid background makes the *whole* quad
+opaque, border or no border, dashed or not: a dash gap shows the background, an
+alpha-bordered ring blends over the background, and the border only grows
+inwards from the same antialiased outer edge that the existing `radius + 1`
+inset already excludes.
+
+The check is therefore gone, and the effect on the settings screen is the two
+largest remaining fills:
+
+- the body under the panel (a plain opaque fill, culled entirely inside the
+  panel);
+- the scrim inside the panel (a flat translucent quad, so its four bands around
+  the panel interior are drawn and the interior is not blended at all).
+
+The panel itself is unchanged: it is still drawn whole, and its border and
+rounded corners are painted exactly as before. On 1080x2292 with a
+near-full-window panel this is ~2.4M device px of fill and ~2.4M of blend
+removed, ~6 ms at the measured rate — more than the gap between 100 and 120 fps.
+On a partially-appeared panel nothing changes: the panel's alpha is animated
+through its background, so `opaque_rect` still sees `a < 1` and the body and
+scrim keep their pixels.
+
+Tests: `a_bordered_panel_hides_the_fills_under_it` (the real scene shape: body,
+scrim, rounded bordered panel; four bands for both fills with the exact
+remaining area, the panel whole, a transparent border and a dashed border still
+covering, and a 90%-alpha panel not covering), and
+`opaque_rects_are_conservative` now asserts the bordered interior and that the
+background alpha is what decides. Crate suite: 59 tests.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1524,6 +1574,12 @@ produce no instance and no pixels; nothing to save.
   Layout now paints one `size_full()` scrim child under the opaque panel in all
   six files; the overdraw is one quad per open modal and it is correct. The
   `eefcfe9` micro-optimisation is the regression this replaced.
+  **Done without touching layout (§7.18):** the renderer now cuts the body and
+  the scrim around an opaque *bordered* panel, so the client keeps the correct
+  full-window scrim and the overlap is no longer painted. The renderer computes
+  the cut from the panel quad it is about to draw, so an animated or
+  content-sized panel cannot be measured wrong, which is what broke the strip
+  version.
 - Next: both mobile panes during the 200 ms slide — a flat placeholder instead
   of the list once the chat pane covers it.
   **Next (exact):** unmount the covered chat list once the chat pane's offset

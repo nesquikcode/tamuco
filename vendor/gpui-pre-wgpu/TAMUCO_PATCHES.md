@@ -569,6 +569,32 @@ does not draw it.
   `the_clear_colour_is_the_solid_pipeline_output`,
   `dropping_the_root_fill_keeps_the_other_ranges_in_order`. Crate tests are 58.
 
+## A bordered panel covers what is under it
+
+The settings/theme screen is the last one below 120 fps. Its scene is a
+still-mounted body, a full-window 50% scrim and the settings panel, which on a
+phone covers almost the whole window. The panel is
+`bg(panel).rounded().border_1()`, and `opaque_rect` used to refuse every
+bordered quad, so neither the body fill nor the scrim was cut around it.
+
+### `src/wgpu_renderer.rs`
+
+- `opaque_rect` no longer requires a borderless quad. `fs_quad` paints the
+  background first and the ring over it, and its interior fast path is
+  `blend_color(background_color, 1.0)`, so an opaque solid background makes the
+  whole quad opaque: a dash gap shows the background, an alpha-bordered ring
+  blends over it, and a border only grows inwards from the same antialiased
+  outer edge the `radius + 1` inset already excludes. A translucent background
+  still disqualifies the quad, which is why nothing changes while a panel is
+  animating in.
+- Effect: the body under the panel is culled there and the scrim is not blended
+  there (its four bands are drawn, the interior is skipped). The panel is still
+  drawn whole, edges included.
+- Tests: `a_bordered_panel_hides_the_fills_under_it` (body + scrim + rounded
+  bordered panel, exact band areas, transparent and dashed borders still cover,
+  a 90%-alpha panel does not), and `opaque_rects_are_conservative` now asserts
+  the bordered interior and the background-alpha rule. Crate tests are 59.
+
 ## Probe: splitting `qc` and repeatable GPU samples
 
 ### `src/wgpu_renderer.rs`
