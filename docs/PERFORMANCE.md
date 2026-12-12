@@ -45,6 +45,13 @@ Items marked **[measure]** need a device trace before we change behaviour.
    `window.refreshing`). **Fixed:** it now refreshes only when a
    `NetState.revision` counter moved (section 5.6), so an unchanged client
    draws nothing.
+8. Chat photos looked like a client problem but are a **sprite-fill** problem
+   (section 7.13). A decoded thumbnail is a hash-map hit and a one-time upload;
+   the per-frame cost is the tile itself — up to 0.77M device px per photo on a
+   high-density screen, i.e. ~1 ms of blended fill at the measured rate — and
+   `fs_poly_sprite` reloads the 96-byte instance and runs the corner SDF for
+   every one of those pixels. That is the one primitive the `fs_quad_solid`
+   treatment never reached.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -1004,6 +1011,116 @@ tiles and the atlas texture count grow monotonically for the session even when
 the 64-entry `ChatImages` LRU evicts; and the first paint of a new thumbnail still
 pays one `queue.write_texture` (plus an atlas allocation) on the next frame.
 
+### 7.13 Round eleven: what a still image costs per frame (static analysis)
+
+Round ten removed the *client-side* work around a thumbnail: one decode, one
+upload, one hash-map hit, one deferred preview lookup, one path-cache hit. A
+repaint of an unchanged photo therefore does no I/O and no decoding, and
+re-touching any of that cannot move `probe_gpu`. What is left is the draw itself,
+and it is paid by every frame that paints the tile — scrolling, typing, an
+animation, the 100 ms decode poll. This is why "the image is already decoded" and
+"the frame still drops" are both true.
+
+The cost has five parts, ordered by size on a MediaTek/Mali device: shaded
+pixels, per-fragment shader work on those pixels, per-batch driver state, and
+the memory that outlives the frame.
+
+**a) An image tile is the largest single blended fill in the chat.**
+`media_tile` caps a photo at `MEDIA_THUMBNAIL_SIZE = 320` logical px on its
+longest side (`frames/chat/attachments.rs:28,597-606`), and the single-tile and
+album layouts never exceed that
+(`attachments.rs:193-215`), so one tile is at most `320 * 320 = 0.102` logical
+Mpx. Device pixels scale that by `ui_scale^2`, so the same tile is 0.19 Mpx at
+1.35x and 0.77 Mpx at 2.75x. At the fill rate measured in §7.2 (`1.29 ms` per
+shaded Mpx) one photo is 0.24 ms or 1.0 ms respectively, and a viewport with
+four to eight photos is 1-8 ms on top of the 5.0M-px baseline. Nothing else in
+the chat draws that much per primitive: text is `m≈400/0.3M` for a whole screen.
+This is the number to read first, not to guess at: `probe_scene`'s
+`c<count>/<Mpx>M` is exactly the polychrome sprite count and covered area, so
+`GPUI_FRAME_PROBE=repeat` on the same chat with and without the images brackets
+the cost in one run each.
+
+**b) `fs_poly_sprite` re-reads the whole instance record for every covered
+pixel** (`vendor/gpui-pre-wgpu/src/shaders.wgsl:1322-1339`):
+
+```wgsl
+let sample = textureSample(t_sprite, s_sprite, input.tile_position);
+if (any(input.clip_distances < vec4<f32>(0.0))) { return vec4<f32>(0.0); }
+let sprite = load_poly_sprite(input.sprite_id);          // 96-byte storage read
+let distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+...
+return blend_color(color, sprite.opacity * saturate(0.5 - distance));
+```
+
+The instance is 96 bytes (`PolychromeSprite`: `order`+`pad`+32-byte `AtlasTile`+
+`grayscale`+`opacity`+`bounds`+`content_mask`+`corner_radii`,
+`gpui-pre/src/scene.rs:749-758`), and all but the tile are constant across the
+quad. `sprite_id` is a flat varying, so a compiler *may* hoist the load, but it
+is an aliasing storage-buffer read and Mali does not treat it as uniform. This is
+the exact defect §7.4 already fixed for plain quads with `fs_quad_solid`
+(`shaders.wgsl:564-590`: forward the colour as a flat varying, `blend: None`).
+Images are the one primitive where the per-pixel version is most expensive,
+because they cover the most pixels. The fix is the same shape and is exact:
+forward `bounds`, `corner_radii` and `opacity` from the vertex stage as flat
+varyings and drop `load_poly_sprite` from the fragment stage; `grayscale` is
+fixed per batch, so it becomes a pipeline constant (two pipelines) instead of a
+per-fragment branch.
+
+**c) The corner SDF and the mask test run on every fragment even when they
+cannot change the result.** `quad_sdf` is only needed when a corner radius is
+non-zero, and `clip_distances` only when `bounds` is not fully inside
+`content_mask` (masks are rectangular, `gpui-pre/src/window.rs:2453-2461`). A
+`poly_sprites_plain` variant that skips both covers the fullscreen viewer photo
+and any unrounded preview; it is selected per sub-range on the CPU, so it needs
+no `Scene` change. It cannot be selected in `BatchIterator`
+(`gpui-pre/src/scene.rs:430-446` splits polychrome batches by `texture_id` only),
+so the split belongs in `record_frame` where the batch is already iterated.
+
+**d) Per-batch driver state, and the atlas pages behind it.** `draw_sprites`
+(`vendor/gpui-pre-wgpu/src/wgpu_renderer.rs:2442-2469`) sets the pipeline and
+three bind groups for every batch, and a batch exists per `(order, texture page)`
+(`scene.rs:151-163,430-446`). Non-overlapping tiles share an `order`
+(`bounds_tree.rs:116-135` only raises the order above *intersecting* bounds), so
+photos in one cluster usually collapse into one batch per atlas page rather than
+one per photo; the count is the number of distinct pages, plus one for each
+overlay drawn on top of a tile. Caching the last pipeline/texture bind group in
+the pass loop is still free correctness-wise (invalidated by the scissor reset
+after a quad batch and by the path-pass pass break). Separately,
+`write_instance_binding` creates seven `wgpu::BindGroup`s per frame
+(`wgpu_renderer.rs:2636-2707`) on top of rewriting every instance array; a
+dynamic-offset instance binding would collapse that, but it is **[measure]** —
+descriptor creation is cheap on some Mali drivers and not on others.
+
+**e) The atlas and the asset cache never shrink.** `ChatImages` evicts at 64
+entries (`thumbnail/chat_image.rs:123-133`) but eviction only drops the
+`Arc<Image>` from the hash map; nothing calls `Image::remove_asset` or
+`Window::drop_image`. So `App::loading_assets` keeps one `Arc<RenderImage>`
+(512x512x4 = up to 1 MB) per image ever shown, `WgpuAtlas::tiles_by_key` keeps
+its tile, and a new 1024x1024 page (4 MB) is created for every four 512x512
+thumbnails. That is not a per-frame CPU cost, but it is ~2 MB of resident memory
+per photo on a 4 GB device, which is exactly the kind of growth that ends in a
+low-memory kill or a slow `write_texture` on a fragmented heap. It is also the
+only item here that is unbounded in a session.
+
+What is *not* a cause, and should not be re-opened: the JPEG decode and its
+worker pool, the one-time `queue.write_texture`, the `AtlasKey::Image` hash-map
+lookup (one hit per paint, `window.rs:5327-5338`), the deferred preview lookup,
+`cached_file`/`path_cache`, and the `ChatImages` LRU scan (64 short-string
+compares per visible image). All are O(1)-ish and already landed in §7.12.
+
+Measurement recipe for the next device round, in this order:
+
+1. The same photo-heavy chat, `GPUI_FRAME_PROBE=repeat`, read
+   `c<count>/<Mpx>M` and the `probe_gpu` distribution; confirm the `c` Mpx times
+   1.29 ms predicts the delta over a text-only chat.
+2. `GPUI_SKIP=sprites` on that frame: removes images *and* text, so it brackets
+   the sprite total, not the image share; the `c` counter from run 1 is the
+   attribution.
+3. Only then A/B the shader:texture variant. `probe_gpu` is the judge; `qcr`/
+   `qcb`/`qcg` do not apply to sprites, so there is no per-branch split for
+   them yet — splitting `c` into rounded/plain counters with the patch would
+   make the win visible in a single frame summary.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1063,6 +1180,29 @@ pays one `queue.write_texture` (plus an atlas allocation) on the next frame.
   `probe_scene` now splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers
   the pixels is visible (§7.11). **Deferred: `[measure]` — needs on-device
   `probe_gpu` A/B to justify the shader change.**
+
+**P1.5 — sprite fill: the image path (renderer, exact; section 7.13).**
+- Forward the polychrome sprite parameters (`bounds`, `corner_radii`,
+  `opacity`, and a grayscale pipeline constant) as flat varyings and delete
+  `load_poly_sprite` from `fs_poly_sprite` (`shaders.wgsl:1322-1339`). Same
+  shape as the landed `fs_quad_solid` fix; exact by construction, no client
+  change, and the biggest per-pixel win for the primitive that covers the most
+  pixels. Do the mono/subpixel fragments the same way afterwards if the
+  variant pays off (glyphs are small, so the ordering stays image-first).
+- Add a `poly_sprites_plain` pipeline (no corner SDF, no mask varying) and
+  sub-split the batch range in `record_frame` on
+  `corner_radii == 0 && bounds ⊆ content_mask`. Covers the fullscreen viewer
+  photo; no scene change required.
+- Cache the last pipeline and texture bind group across batches in the pass
+  loop, invalidating on the quad scissor reset and the path-pass break
+  (`wgpu_renderer.rs:2105-2240`).
+- Bound the session growth: return evicted digests from `ChatImages` and drain
+  them at the frame boundary in `MainView` (`get_render_image` -> `drop_image`
+  -> `remove_asset`). This is the only unbounded item; it frees the atlas tile
+  and the 1 MB `RenderImage` together. Needs `&mut Window`/`&mut App`, which the
+  paint-time `chat_image()` call does not have — hence the queue.
+- **[measure]** dynamic-offset instance binding to replace the seven
+  `create_bind_group` calls per frame (`wgpu_renderer.rs:2636-2707`).
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**
 - **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded
