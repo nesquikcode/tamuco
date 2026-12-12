@@ -4,8 +4,8 @@ use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use collections::FxHashMap;
 use gpui::{
-    AtlasTextureId, Background, Bounds, DevicePixels, GpuSpecs, Path, Point, PrimitiveBatch, Quad,
-    ScaledPixels, Scene, Size, get_gamma_correction_ratios,
+    AtlasTextureId, Background, Bounds, Corners, DevicePixels, GpuSpecs, Path, Point,
+    PrimitiveBatch, Quad, ScaledPixels, Scene, Size, get_gamma_correction_ratios,
 };
 use log::warn;
 #[cfg(not(target_family = "wasm"))]
@@ -295,6 +295,10 @@ struct SceneSummary {
     mono_sprites: (u32, f64),
     subpixel_sprites: (u32, f64),
     polychrome_sprites: (u32, f64),
+    /// Opaque image sprites and the area of their interiors: the fill under
+    /// those pixels can be skipped, because the sprite replaces them. Logged as
+    /// `sq` next to `c`, which is the whole footprint of the images.
+    sprite_covers: (u32, f64),
     /// The biggest quads by *visible* area, so the pixels in `quads.1` have
     /// names instead of being a sum.
     largest_quads: Vec<QuadSummary>,
@@ -311,7 +315,7 @@ struct QuadSummary {
 }
 
 impl SceneSummary {
-    fn of(scene: &Scene, target: Size<DevicePixels>) -> Self {
+    fn of(scene: &Scene, target: Size<DevicePixels>, atlas: &WgpuAtlas) -> Self {
         fn visible(bounds: &Bounds<ScaledPixels>, mask: &Bounds<ScaledPixels>) -> f64 {
             let clipped = bounds.intersect(mask);
             (clipped.size.width.0 as f64).max(0.0) * (clipped.size.height.0 as f64).max(0.0)
@@ -389,6 +393,11 @@ impl SceneSummary {
                 summary.polychrome_sprites.1 + visible(&sprite.bounds, &sprite.content_mask.bounds),
             );
         }
+        let covers = sprite_covers(scene, atlas);
+        summary.sprite_covers = (
+            covers.len() as u32,
+            covers.iter().map(|cover| on_target(&cover.rect)).sum(),
+        );
         summary
     }
 }
@@ -401,7 +410,7 @@ impl std::fmt::Display for SceneSummary {
 
         write!(
             f,
-            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,qcr{}/{:.1}M,qcb{}/{:.1}M,qcg{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M",
+            "q{}/{:.1}M,qx{:.1}M,qo{}/{:.1}M,qb{}/{:.1}M,qc{}/{:.1}M,qcr{}/{:.1}M,qcb{}/{:.1}M,qcg{}/{:.1}M,s{}/{:.1}M,p{}/{:.1}M/{}v,m{}/{:.1}M,u{}/{:.1}M,c{}/{:.1}M,sq{}/{:.1}M",
             self.quads.0,
             mpx(self.quads.1),
             mpx(self.raster_quads),
@@ -428,6 +437,8 @@ impl std::fmt::Display for SceneSummary {
             mpx(self.subpixel_sprites.1),
             self.polychrome_sprites.0,
             mpx(self.polychrome_sprites.1),
+            self.sprite_covers.0,
+            mpx(self.sprite_covers.1),
         )
     }
 }
@@ -1726,7 +1737,7 @@ impl WgpuRenderer {
             height: DevicePixels(frame.texture.height() as i32),
         };
         if probing {
-            self.frame_stats.probe_scene = Some(SceneSummary::of(scene, size));
+            self.frame_stats.probe_scene = Some(SceneSummary::of(scene, size, &core.atlas));
         }
         let frame_view = frame
             .texture
@@ -2256,7 +2267,17 @@ impl WgpuRendererCore {
             quads,
             kinds: quad_kinds,
             ranges: quad_ranges,
-        } = prepare_quads(scene);
+        } = {
+            // Skipping sprites also skips their covers: nothing would paint the
+            // rectangles the cut removes, so the diagnostic frame would show
+            // holes instead of a picture without images.
+            let covers = if self.rendering_params.skip.sprites {
+                Vec::new()
+            } else {
+                sprite_covers(scene, &self.atlas)
+            };
+            prepare_quads(scene, &covers)
+        };
         let quad_masks = quads.iter().map(|quad| quad.content_mask.bounds).collect();
         Ok(InstanceBindings {
             quads: self.write_instance_binding("quads_bind_group", instance_offset, &quads)?,
@@ -3381,8 +3402,8 @@ fn scissor_for(mask: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> Optio
 
 /// The quads of one frame after classification, clipping and splitting, plus
 /// the instance range each *scene* quad was expanded into. A flat quad can
-/// become up to four instances when a later opaque quad covers part of it, and
-/// none at all when nothing of it can reach the target.
+/// become up to four instances when a later opaque quad or sprite covers part
+/// of it, and none at all when nothing of it can reach the target.
 struct PreparedQuads {
     quads: Vec<Quad>,
     kinds: Vec<QuadKind>,
@@ -3443,6 +3464,91 @@ fn opaque_rect(quad: &Quad) -> Option<Bounds<ScaledPixels>> {
 
 fn quad_area(bounds: &Bounds<ScaledPixels>) -> f32 {
     bounds.size.width.0.max(0.0) * bounds.size.height.0.max(0.0)
+}
+
+/// A rectangle a sprite paints with a fully opaque colour in every pixel, in
+/// the draw order of the sprite that owns it.
+struct SpriteCover {
+    /// Quads and sprites compare by the same draw order, and a quad sorts before
+    /// a sprite of the same order, so `order >= quad.order` means "drawn later".
+    order: u32,
+    rect: Bounds<ScaledPixels>,
+}
+
+/// The rectangle a sprite paints with one fully opaque colour, if it has one.
+///
+/// `fs_poly_sprite` multiplies the sampled colour by
+/// `opacity * saturate(0.5 - distance)`, so a fragment is fully opaque only
+/// where the signed distance is at most -0.5: one pixel inside the straight
+/// edges and `radius + 1` inside a rounded corner. Insetting by that much
+/// therefore leaves both the antialiasing ramp and the rounded corners to the
+/// blended draw, and everything inside the rectangle replaces the destination.
+///
+/// `opacity < 1` never reaches a factor of one, and a tile with a translucent
+/// texel blends whatever lies underneath back in, so neither can cover a fill.
+fn sprite_interior(
+    bounds: &Bounds<ScaledPixels>,
+    corner_radii: &Corners<ScaledPixels>,
+    opacity: f32,
+    content_mask: &Bounds<ScaledPixels>,
+) -> Option<Bounds<ScaledPixels>> {
+    if opacity < 1.0 {
+        return None;
+    }
+    let radius = corner_radii
+        .top_left
+        .0
+        .max(corner_radii.top_right.0)
+        .max(corner_radii.bottom_left.0)
+        .max(corner_radii.bottom_right.0)
+        .max(0.0);
+    let inset = radius + 1.0;
+    let width = bounds.size.width.0 - 2.0 * inset;
+    let height = bounds.size.height.0 - 2.0 * inset;
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    // Outside its content mask the sprite paints nothing, so the masked-away
+    // part of its interior covers nothing either.
+    let rect = Bounds {
+        origin: Point {
+            x: (bounds.origin.x.0 + inset).into(),
+            y: (bounds.origin.y.0 + inset).into(),
+        },
+        size: Size {
+            width: width.into(),
+            height: height.into(),
+        },
+    }
+    .intersect(content_mask);
+    if rect.size.width.0 <= 0.0 || rect.size.height.0 <= 0.0 {
+        return None;
+    }
+    Some(rect)
+}
+
+/// The covers of every sprite of the scene whose atlas tile is fully opaque,
+/// sorted by draw order.
+fn sprite_covers(scene: &Scene, atlas: &WgpuAtlas) -> Vec<SpriteCover> {
+    let mut covers = Vec::new();
+    for sprite in &scene.polychrome_sprites {
+        if !atlas.tile_is_opaque(sprite.tile) {
+            continue;
+        }
+        let Some(rect) = sprite_interior(
+            &sprite.bounds,
+            &sprite.corner_radii,
+            sprite.opacity,
+            &sprite.content_mask.bounds,
+        ) else {
+            continue;
+        };
+        covers.push(SpriteCover {
+            order: sprite.order,
+            rect,
+        });
+    }
+    covers
 }
 
 /// Whether the two rectangles share any area.
@@ -3566,11 +3672,11 @@ fn border_hole(quad: &Quad) -> Option<Bounds<ScaledPixels>> {
 }
 
 /// Classifies every quad of `scene`, clips the plain ones to their content
-/// mask, cuts them around the later opaque quads that cover part of them and
-/// drops the parts that cannot change a pixel. Returns the instance data to
-/// upload plus the instance range of every scene quad, so the draw loop can map
-/// a batch of scene quads onto its instances.
-fn prepare_quads(scene: &Scene) -> PreparedQuads {
+/// mask, cuts them around the later opaque quads and opaque sprites that cover
+/// part of them and drops the parts that cannot change a pixel. Returns the
+/// instance data to upload plus the instance range of every scene quad, so the
+/// draw loop can map a batch of scene quads onto its instances.
+fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads {
     let mut quads = Vec::with_capacity(scene.quads.len());
     let mut kinds = Vec::with_capacity(scene.quads.len());
     for quad in &scene.quads {
@@ -3610,13 +3716,35 @@ fn prepare_quads(scene: &Scene) -> PreparedQuads {
     // background. Cutting around a smaller cover as well would save more but
     // nothing here can change correctness: a quad is only ever cut around a
     // rect that is fully opaque later in the same frame.
-    let mut largest_after: Vec<Option<Bounds<ScaledPixels>>> = vec![None; quads.len()];
-    let mut largest: Option<Bounds<ScaledPixels>> = None;
+    //
+    // Sprites contribute a second kind of cover. An image tile whose pixels are
+    // all opaque replaces every pixel of its interior (`sprite_interior`), so
+    // the fills underneath it are dead: on a photo bubble that is the bubble
+    // colour and, for the largest photo, the chat background, one full tile
+    // each per frame. The cut is invisible because it lies inside the sprite's
+    // own opaque interior, which is painted after the quad.
+    let mut quad_covers_after: Vec<Option<Bounds<ScaledPixels>>> = vec![None; quads.len()];
+    let mut sprite_cover_after: Vec<Option<Bounds<ScaledPixels>>> = vec![None; quads.len()];
+    let mut largest_quad: Option<Bounds<ScaledPixels>> = None;
+    let mut largest_sprite: Option<Bounds<ScaledPixels>> = None;
+    // `quads` and `scene.polychrome_sprites` are both sorted by draw order, so
+    // one backwards sweep over the quads finds every sprite drawn after each of
+    // them without a per-quad search.
+    let mut cover_index = sprite_covers.len();
     for index in (0..quads.len()).rev() {
-        largest_after[index] = largest;
+        let order = quads[index].order;
+        while cover_index > 0 && sprite_covers[cover_index - 1].order >= order {
+            cover_index -= 1;
+            let rect = sprite_covers[cover_index].rect;
+            if largest_sprite.map_or(true, |best| quad_area(&rect) > quad_area(&best)) {
+                largest_sprite = Some(rect);
+            }
+        }
+        quad_covers_after[index] = largest_quad;
+        sprite_cover_after[index] = largest_sprite;
         if let Some(rect) = cover_rects[index] {
-            if largest.map_or(true, |best| quad_area(&rect) > quad_area(&best)) {
-                largest = Some(rect);
+            if largest_quad.map_or(true, |best| quad_area(&rect) > quad_area(&best)) {
+                largest_quad = Some(rect);
             }
         }
     }
@@ -3635,41 +3763,60 @@ fn prepare_quads(scene: &Scene) -> PreparedQuads {
         }
         let mut instance = quads[index];
         let bounds = instance.bounds;
+        let sprite_cover = sprite_cover_after[index].filter(|cover| overlaps(&bounds, cover));
 
-        // Tamuco: a border-only quad paints only the ring around its edge, so
-        // its interior can be dropped exactly. Every band keeps the original
-        // bounds, radii and border widths, so the shader computes the same
-        // signed distances; only its content mask changes, which the existing
-        // mask→scissor path uses to stop the rasterizer on the band.
+        // Tamuco: a rounded, bordered or gradient quad is left whole by the
+        // flat cut below, because a seam through its antialiased edge would
+        // show. It can still lose its interior to an opaque sprite: the cut
+        // rectangle is a subset of pixels the sprite paints in full.
         if kind == QuadKind::General {
-            if let Some(hole) = border_hole(&instance) {
-                for band in subtract(&bounds, &hole) {
-                    let mut banded = instance;
-                    banded.content_mask.bounds = band.intersect(&instance.content_mask.bounds);
-                    if banded.content_mask.bounds.size.width.0 <= 0.0
-                        || banded.content_mask.bounds.size.height.0 <= 0.0
-                    {
+            // A border-only quad paints only the ring around its edge, so its
+            // interior is dead on its own: every band keeps the original
+            // bounds, radii and border widths, so the shader computes the same
+            // signed distances; only the content mask changes, which the
+            // existing mask→scissor path uses to stop the rasterizer on the
+            // band.
+            let hole = border_hole(&instance);
+            let pieces = match hole {
+                Some(hole) => subtract(&bounds, &hole),
+                None => vec![bounds],
+            };
+            for piece in pieces {
+                let visible = piece.intersect(&instance.content_mask.bounds);
+                let bands = match sprite_cover {
+                    Some(cover) => subtract(&visible, &cover),
+                    None => vec![visible],
+                };
+                for band in bands {
+                    if band.size.width.0 <= 0.0 || band.size.height.0 <= 0.0 {
                         continue;
                     }
+                    let mut banded = instance;
+                    banded.content_mask.bounds = band;
                     prepared.quads.push(banded);
                     prepared.kinds.push(kind);
                 }
-                prepared.ranges.push(start..prepared.quads.len() as u32);
-                continue;
             }
+            prepared.ranges.push(start..prepared.quads.len() as u32);
+            continue;
         }
 
         // A flat quad is hard-edged and a single colour, so cutting it into
-        // rectangles cannot show a seam. A rounded or bordered one cannot be
-        // cut: its edge is part of what it draws. A quad the cover contains
+        // rectangles cannot show a seam. The bigger of the two kinds of cover
+        // is subtracted: one hole is enough to bound the piece count, and the
+        // other cover is simply not cut around. A quad the cover contains
         // entirely produces no piece at all, which is the same as dropping it:
         // the later opaque fill replaces every pixel of it.
-        let pieces = match (kind, largest_after[index]) {
-            (QuadKind::Solid | QuadKind::SolidBlended, Some(cover))
-                if overlaps(&bounds, &cover) =>
-            {
-                subtract(&bounds, &cover)
-            }
+        let cover = match (quad_covers_after[index], sprite_cover) {
+            (Some(quad), Some(sprite)) => Some(if quad_area(&sprite) > quad_area(&quad) {
+                sprite
+            } else {
+                quad
+            }),
+            (quad, sprite) => quad.or(sprite),
+        };
+        let pieces = match cover {
+            Some(cover) if overlaps(&bounds, &cover) => subtract(&bounds, &cover),
             _ => vec![bounds],
         };
 
@@ -4395,6 +4542,181 @@ mod tests {
         assert!(opaque_rect(&bordered).is_none());
     }
 
+    /// The rectangle a sprite is credited with must lie entirely inside the part
+    /// of the sprite its fragment stage paints at full opacity, so a quad cut
+    /// around it cannot lose a pixel the sprite then blends into.
+    #[test]
+    fn sprite_interior_stays_inside_the_opaque_part_of_the_sprite() {
+        let bounds = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 100.0.into(),
+                height: 100.0.into(),
+            },
+        };
+        let mask = bounds;
+
+        for radius in [0.0, 1.0, 8.0, 24.0] {
+            let corners = Corners {
+                top_left: radius.into(),
+                top_right: radius.into(),
+                bottom_left: radius.into(),
+                bottom_right: radius.into(),
+            };
+            let rect = sprite_interior(&bounds, &corners, 1.0, &mask)
+                .expect("a tile this size has an opaque interior");
+            // `fs_poly_sprite` returns exactly `opacity` where the signed
+            // distance is at most -0.5, so every pixel centre of the cover must
+            // be that far inside the shape. Sample the edges and the corners at
+            // quarter-pixel steps, like the border test does.
+            let x0 = rect.origin.x.0;
+            let y0 = rect.origin.y.0;
+            let x1 = x0 + rect.size.width.0;
+            let y1 = y0 + rect.size.height.0;
+            let mut points = Vec::new();
+            let mut x = x0;
+            while x <= x1 {
+                points.push((x, y0));
+                points.push((x, y1));
+                x += 0.25;
+            }
+            let mut y = y0;
+            while y <= y1 {
+                points.push((x0, y));
+                points.push((x1, y));
+                y += 0.25;
+            }
+            for (x, y) in points {
+                assert!(
+                    rounded_rect_sdf(&bounds, radius, x, y) <= -0.5,
+                    "radius {radius}: ({x}, {y}) is not fully covered"
+                );
+            }
+        }
+
+        let corners = |radius: f32| Corners {
+            top_left: radius.into(),
+            top_right: radius.into(),
+            bottom_left: radius.into(),
+            bottom_right: radius.into(),
+        };
+        // One pixel of antialiasing ramp on the straight edges.
+        let rect = sprite_interior(&bounds, &Corners::default(), 1.0, &mask)
+            .expect("an unrounded tile covers its bounds inside the ramp");
+        assert_eq!(orthogonal_inset(&rect), 1.0);
+        // A rounded corner moves the cut in by the radius as well.
+        let rect = sprite_interior(&bounds, &corners(10.0), 1.0, &mask).unwrap();
+        assert_eq!(orthogonal_inset(&rect), 11.0);
+        // A faded sprite blends into the fill under it, so it covers nothing.
+        assert!(sprite_interior(&bounds, &corners(10.0), 0.5, &mask).is_none());
+        // A radius that consumes the tile leaves no interior at all.
+        assert!(sprite_interior(&bounds, &corners(50.0), 1.0, &mask).is_none());
+        // The content mask clips the concrete part of the sprite as well.
+        let half = Bounds {
+            origin: Point {
+                x: 0.0.into(),
+                y: 0.0.into(),
+            },
+            size: Size {
+                width: 50.0.into(),
+                height: 100.0.into(),
+            },
+        };
+        let rect = sprite_interior(&bounds, &Corners::default(), 1.0, &half).unwrap();
+        assert_eq!(rect.size.width.0, 49.0);
+        assert_eq!(rect.size.height.0, 98.0);
+    }
+
+    fn orthogonal_inset(rect: &Bounds<ScaledPixels>) -> f32 {
+        assert_eq!(rect.origin.x.0, rect.origin.y.0);
+        rect.origin.x.0
+    }
+
+    /// The quads drawn before an opaque sprite lose exactly the pixels the
+    /// sprite replaces, and only when the sprite really is drawn later.
+    #[test]
+    fn an_opaque_sprite_cuts_the_fills_under_it() {
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad_with(8.0, 0.0, gpui::red().into()));
+        // An explicit order makes the "drawn later" rule visible without
+        // depending on the bounds tree's first ordering value.
+        scene.quads[0].order = 10;
+        scene.finish();
+        let quad = scene.quads[0];
+
+        let interior = Bounds {
+            origin: Point {
+                x: 20.0.into(),
+                y: 20.0.into(),
+            },
+            size: Size {
+                width: 60.0.into(),
+                height: 60.0.into(),
+            },
+        };
+        // A sprite of the same order is drawn after every quad of that order.
+        let cover = SpriteCover {
+            order: 10,
+            rect: interior,
+        };
+        let prepared = prepare_quads(&scene, &[cover]);
+        assert_eq!(prepared.quads.len(), 4, "the frame around the photo");
+        let drawn: f32 = prepared
+            .quads
+            .iter()
+            .map(|quad| quad_area(&quad.content_mask.bounds))
+            .sum();
+        assert!((drawn - (10_000.0 - 3_600.0)).abs() < 0.01);
+        for quad in &prepared.quads {
+            assert!(!overlaps(&quad.content_mask.bounds, &interior));
+            // Every band keeps the geometry the shader antialiases, so the
+            // rounded edge of the bubble is drawn exactly as before.
+            assert_eq!(quad.bounds, scene.quads[0].bounds);
+            assert_eq!(quad.corner_radii.top_left.0, 8.0);
+        }
+
+        // A sprite drawn before the quad cannot make its pixels dead.
+        let earlier = SpriteCover {
+            order: 9,
+            rect: interior,
+        };
+        let prepared = prepare_quads(&scene, &[earlier]);
+        assert_eq!(prepared.quads.len(), 1);
+        assert_eq!(
+            prepared.quads[0].content_mask.bounds,
+            quad.content_mask.bounds
+        );
+
+        // A flat fill is cut through its bounds, like the quad cover path.
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad_with(0.0, 0.0, gpui::red().into()));
+        scene.quads[0].order = 10;
+        scene.finish();
+        let prepared = prepare_quads(
+            &scene,
+            &[SpriteCover {
+                order: 10,
+                rect: interior,
+            }],
+        );
+        assert_eq!(prepared.quads.len(), 4);
+        let drawn: f32 = prepared
+            .quads
+            .iter()
+            .map(|quad| quad_area(&quad.bounds))
+            .sum();
+        assert!((drawn - (10_000.0 - 3_600.0)).abs() < 0.01);
+        assert!(
+            prepared
+                .quads
+                .iter()
+                .all(|quad| !overlaps(&quad.bounds, &interior))
+        );
+    }
+
     /// Distance from `(x, y)` to a rounded rectangle, negative inside.
     fn rounded_rect_sdf(bounds: &Bounds<ScaledPixels>, radius: f32, x: f32, y: f32) -> f32 {
         let half_width = bounds.size.width.0 / 2.0;
@@ -4452,7 +4774,10 @@ mod tests {
 
         // Vector from the straight border's inner corner to the point, which
         // the shader defines before the inner-SDF branches.
-        let straight = (corner_to_point.0 + reduced_border.0, corner_to_point.1 + reduced_border.1);
+        let straight = (
+            corner_to_point.0 + reduced_border.0,
+            corner_to_point.1 + reduced_border.1,
+        );
 
         let inner_sdf;
         if corner_center_to_point.0 <= 0.0 || corner_center_to_point.1 <= 0.0 {
@@ -4627,8 +4952,14 @@ mod tests {
             assert!(!overlaps(band, &hole));
             assert!(band.origin.x.0 >= bounds.origin.x.0 - 0.01);
             assert!(band.origin.y.0 >= bounds.origin.y.0 - 0.01);
-            assert!(band.origin.x.0 + band.size.width.0 <= bounds.origin.x.0 + bounds.size.width.0 + 0.01);
-            assert!(band.origin.y.0 + band.size.height.0 <= bounds.origin.y.0 + bounds.size.height.0 + 0.01);
+            assert!(
+                band.origin.x.0 + band.size.width.0
+                    <= bounds.origin.x.0 + bounds.size.width.0 + 0.01
+            );
+            assert!(
+                band.origin.y.0 + band.size.height.0
+                    <= bounds.origin.y.0 + bounds.size.height.0 + 0.01
+            );
             for other in &bands[index + 1..] {
                 assert!(!overlaps(band, other));
             }
@@ -4756,15 +5087,9 @@ mod tests {
             quad_class(&quad_with(0.0, 0.0, translucent)),
             QuadClass::Translucent
         );
-        assert_eq!(
-            quad_class(&quad_with(8.0, 0.0, solid)),
-            QuadClass::Rounded
-        );
+        assert_eq!(quad_class(&quad_with(8.0, 0.0, solid)), QuadClass::Rounded);
         // A border decides the branch even when the quad is also rounded.
-        assert_eq!(
-            quad_class(&quad_with(8.0, 1.0, solid)),
-            QuadClass::Bordered
-        );
+        assert_eq!(quad_class(&quad_with(8.0, 1.0, solid)), QuadClass::Bordered);
         assert_eq!(
             quad_class(&quad_with(0.0, 0.0, gradient)),
             QuadClass::Gradient

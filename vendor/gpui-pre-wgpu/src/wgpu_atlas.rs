@@ -1,5 +1,6 @@
 // Modified for gpui-pre (snapshot of zed@d2a4fb6): adapt device queues and sRGB detection to wgpu 30.0.1.
 use anyhow::{Context as _, Result};
+use collections::HashSet;
 use etagere::{BucketedAtlasAllocator, size2};
 use gpui::{
     AtlasBackend, AtlasKey, AtlasState, AtlasTextureId, AtlasTextureKind, AtlasTextureList,
@@ -37,6 +38,16 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
+    /// Polychrome tiles whose pixels are all fully opaque, keyed by texture
+    /// index and tile id.
+    ///
+    /// Those are the tiles the renderer may treat as a replacement of the
+    /// pixels they cover: a sprite drawn over a fully opaque tile changes every
+    /// covered pixel to the sampled colour, which makes any fill under it dead
+    /// and cuts the per-frame overdraw of an image (see the sprite cover in
+    /// `wgpu_renderer.rs`). The scan runs once per upload, next to the existing
+    /// per-pixel swizzle, and the hint is dropped with the tile.
+    opaque_tiles: HashSet<(u32, u32)>,
 }
 
 pub struct WgpuTextureInfo {
@@ -60,6 +71,7 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
+            opaque_tiles: HashSet::default(),
         })))
     }
 
@@ -89,12 +101,19 @@ impl WgpuAtlas {
         })
     }
 
+    /// Whether every pixel of `tile` is fully opaque, which makes a sprite of it
+    /// a replacement for the pixels it covers rather than a blend into them.
+    pub fn tile_is_opaque(&self, tile: AtlasTile) -> bool {
+        self.0.lock().backend.opaque_tiles.contains(&tile_key(tile))
+    }
+
     /// Clears all cached textures and tiles, forcing them to be recreated.
     /// Use this for incremental recovery when the device is still valid.
     pub fn clear(&self) {
         self.0.lock().clear(|textures| {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.opaque_tiles.clear();
         });
     }
 
@@ -107,6 +126,7 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.opaque_tiles.clear();
         });
     }
 }
@@ -133,11 +153,21 @@ impl AtlasBackend for WgpuAtlasTextures {
         bytes: &[u8],
     ) -> Result<AtlasTile> {
         let tile = self.allocate(size, kind).context("failed to allocate")?;
+        // Only images live in the polychrome atlas at a size where this matters,
+        // and the upload already walks every pixel to swizzle it.
+        if kind == AtlasTextureKind::Polychrome && image_is_opaque(bytes) {
+            self.opaque_tiles.insert(tile_key(tile));
+        }
         self.upload_texture(tile.texture_id, tile.bounds, bytes);
         Ok(tile)
     }
 
     fn remove(&mut self, tile: AtlasTile) {
+        // The set only tracks polychrome tiles; a mono/subpixel tile may share
+        // the slot index and tile id with one of them.
+        if tile.texture_id.kind == AtlasTextureKind::Polychrome {
+            self.opaque_tiles.remove(&tile_key(tile));
+        }
         let id = tile.texture_id;
         let Some(texture_slot) = self.storage[id.kind].textures.get_mut(id.index as usize) else {
             return;
@@ -379,6 +409,23 @@ impl WgpuAtlasTexture {
     }
 }
 
+/// Identity of a tile within the atlas. The key is the texture slot plus the
+/// tile id, because etagere ids are only unique inside one texture.
+fn tile_key(tile: AtlasTile) -> (u32, u32) {
+    (tile.texture_id.index, tile.tile_id.0)
+}
+
+/// Whether an upload of BGRA/RGBA pixels is fully opaque.
+///
+/// Pixel data is tightly packed, so the alpha byte is the fourth of every
+/// pixel. The check is conservative: one translucent texel disqualifies the
+/// tile, and the renderer then keeps drawing every fill under the sprite.
+fn image_is_opaque(bytes: &[u8]) -> bool {
+    !bytes.is_empty()
+        && bytes.len() % 4 == 0
+        && bytes.chunks_exact(4).all(|pixel| pixel[3] == u8::MAX)
+}
+
 fn swizzle_upload_data(bytes: &[u8], format: wgpu::TextureFormat) -> Vec<u8> {
     match format {
         wgpu::TextureFormat::Rgba8Unorm => {
@@ -549,6 +596,45 @@ mod tests {
     }
 
     #[test]
+    fn opaque_flag_follows_the_tile_lifetime() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let size = Size {
+            width: DevicePixels(64),
+            height: DevicePixels(64),
+        };
+        let make_key = |image_id| {
+            AtlasKey::Image(RenderImageParams {
+                image_id: ImageId(image_id),
+                frame_index: 0,
+            })
+        };
+        let insert = |image_id, alpha: u8| {
+            atlas
+                .get_or_insert_with(make_key(image_id), &mut || {
+                    let mut bytes = vec![0u8; size.width.0 as usize * size.height.0 as usize * 4];
+                    for pixel in bytes.chunks_exact_mut(4) {
+                        pixel[3] = alpha;
+                    }
+                    Ok(Some((size, Cow::Owned(bytes))))
+                })
+                .expect("allocation should succeed")
+                .expect("callback returns Some")
+        };
+
+        let key = make_key(1);
+        let tile = insert(1, u8::MAX);
+        assert!(atlas.tile_is_opaque(tile), "an opaque upload is a cover");
+        // Removing the tile drops the hint with it, so a recycled slot cannot
+        // make the next upload look opaque.
+        atlas.remove(&key);
+        assert!(!atlas.tile_is_opaque(tile));
+        let tile = insert(2, 0x80);
+        assert!(!atlas.tile_is_opaque(tile), "a translucent upload is not");
+        Ok(())
+    }
+
+    #[test]
     fn swizzle_upload_data_preserves_bgra_uploads() {
         let input = vec![0x10, 0x20, 0x30, 0x40];
         assert_eq!(
@@ -564,5 +650,23 @@ mod tests {
             swizzle_upload_data(&input, wgpu::TextureFormat::Rgba8Unorm),
             vec![0x30, 0x20, 0x10, 0x40, 0xCC, 0xBB, 0xAA, 0xDD]
         );
+    }
+
+    #[test]
+    fn opacity_scan_reads_the_alpha_byte_of_every_pixel() {
+        // One opaque photo: every pixel paints its own colour.
+        assert!(image_is_opaque(&[
+            0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFF
+        ]));
+        // A single translucent texel disqualifies the whole tile, so the fills
+        // underneath it are still painted.
+        assert!(!image_is_opaque(&[
+            0x10, 0x20, 0x30, 0xFF, 0x40, 0x50, 0x60, 0xFE
+        ]));
+        // The colour channels do not matter, only the fourth byte.
+        assert!(image_is_opaque(&[0x00, 0x00, 0x00, 0xFF]));
+        // An empty or truncated upload cannot be a cover.
+        assert!(!image_is_opaque(&[]));
+        assert!(!image_is_opaque(&[0x10, 0x20, 0x30]));
     }
 }

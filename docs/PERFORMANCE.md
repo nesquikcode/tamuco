@@ -46,13 +46,15 @@ Items marked **[measure]** need a device trace before we change behaviour.
    `NetState.revision` counter moved (section 5.6), so an unchanged client
    draws nothing.
 8. Chat photos looked like a client problem but are a **sprite-fill** problem
-   (sections 7.13-7.14). A decoded thumbnail is a hash-map hit and a one-time
+   (sections 7.13-7.15). A decoded thumbnail is a hash-map hit and a one-time
    upload; the per-frame cost is the tile itself — up to 0.77M device px per photo
    on a high-density screen, i.e. ~1 ms of blended fill at the measured rate — and
    `fs_poly_sprite` used to reload the 96-byte instance and run the corner SDF for
    every one of those pixels. **Fixed:** the sprite fields are flat varyings, the
-   mask test precedes the texture fetch, interior fragments skip the SDF, and the
-   cache eviction now frees the atlas tile and decoded image.
+   mask test precedes the texture fetch, interior fragments skip the SDF, the
+   cache eviction now frees the atlas tile and decoded image, and an image tile
+   whose pixels are all opaque cuts the fills under it out of the frame, so the
+   photo is no longer painted twice.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -1166,6 +1168,66 @@ Considered and not taken:
   (§7.2); `write_instance_binding`'s seven descriptors per frame need a device
   A/B before complicating the layouts.
 
+### 7.15 Round thirteen: an opaque image cuts the fills under it
+
+The per-fragment work was no longer the whole image cost. A photo is drawn over
+its own bubble background, and the bubble is drawn over the chat background: at
+320 logical px and 2.75x that is 0.77M device pixels painted three times, even
+though the last paint is an opaque image. The two earlier fills are dead
+overdraw, and at the measured rate (§7.2) each is up to ~1 ms per photo.
+
+The cut is the same machinery as the quad cover (§7.4), extended to sprites:
+
+- **Opacity is known exactly, not assumed** (`vendor/gpui-pre-wgpu/src/
+  wgpu_atlas.rs`). `WgpuAtlasTextures::insert` already walks every uploaded
+  pixel to swizzle it, so it also scans the alpha byte and records the tile in
+  an `opaque_tiles: HashSet<(u32, u32)>` keyed by texture index and tile id when
+  every texel is `0xFF`. `WgpuAtlas::tile_is_opaque(tile)` answers the renderer.
+  The entry is dropped with the tile in `remove` and with the storage in
+  `clear`/`handle_device_lost`, so a reused etagere slot cannot inherit a stale
+  hint. Scanning instead of trusting the source matters: chat thumbnails are our
+  own opaque encode, but the `preview.resolve()` fallback and uploaded PNG/WebP
+  previews can carry alpha, and one translucent texel must keep the fill below.
+- **The covered rectangle is the sprite's full-opacity interior**
+  (`sprite_interior` in `wgpu_renderer.rs`): bounds inset by the largest corner
+  radius plus one pixel, intersected with the sprite's content mask, only when
+  `opacity == 1`. That is exactly the region where `fs_poly_sprite` returns
+  `blend_color(color, 1)` with an opaque sample: the shader's interior fast path
+  starts at `max_corner_radius + 1` inside every edge, and the one-pixel inset
+  leaves the AA ramp and the rounded corners to the blended draw. A faded sprite
+  (`opacity < 1`) or a translucent tile never reaches alpha 1, so it covers
+  nothing.
+- **The cut is per quad, against the largest later sprite cover.** The reverse
+  pass that already computes the largest opaque quad after each quad now also
+  sweeps the sprite covers by draw order (`order >= quad.order`; a quad sorts
+  before a sprite of the same order). Flat (hard-edged) quads pick the bigger of
+  the two covers, as before. `General` (rounded/bordered/gradient) quads, which
+  the flat cut intentionally leaves whole, now lose only the sprite rectangle:
+  each band keeps the original bounds, radii, border widths and gradient and
+  changes its content mask, which the mask→scissor path turns into one scissor
+  per band. The dropped rectangle is a subset of pixels a later sprite paints
+  with alpha exactly 1, so the seam is painted over and nothing else can change.
+- `GPUI_SKIP=sprites` skips the covers as well: with sprites gone, the cut
+  rectangles would have no painter.
+
+Instrumentation: `probe_scene` appends `sq<count>/<Mpx>M`, the area opaque image
+sprites claim (clipped to the target). `c` stays the whole sprite footprint, so
+`sq` is the share that can no longer double as dead fill; the actual saving is
+confirmed by `probe_gpu` before/after on the same photo chat.
+
+Expected: on a photo bubble the rounded bubble fill is cut from its interior to
+four bands, removing up to ~0.7M shaded pixels per photo (the chat background
+under the bubble was already cut by the opaque-bubble cover in §7.4). No visual
+change by construction. Unit tests: `sprite_interior_stays_inside_the_opaque_
+part_of_the_sprite` samples the cover edges at quarter-pixel steps and checks the
+shader's full-opacity condition, `an_opaque_sprite_cuts_the_fills_under_it`
+checks the band partition and the draw-order rule for rounded and flat quads,
+and `opacity_scan_reads_the_alpha_byte_of_every_pixel` covers the upload scan.
+
+Considered and not taken: treating a sprite as a cover before its upload is
+flushed (the flag is written by `insert`, so there is no window), and assuming
+opacity from the client (the atlas fallbacks above make that a visible bug).
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1226,7 +1288,7 @@ Considered and not taken:
   the pixels is visible (§7.11). **Deferred: `[measure]` — needs on-device
   `probe_gpu` A/B to justify the shader change.**
 
-**P1.5 — sprite fill: the image path (renderer, exact; sections 7.13-7.14).**
+**P1.5 — sprite fill: the image path (renderer, exact; sections 7.13-7.15).**
 - **Done:** polychrome sprite parameters (`bounds`, `corner_radii`, `opacity`,
   `grayscale`) are flat varyings and `load_poly_sprite` is gone from
   `fs_poly_sprite`; the mask test now precedes the sample and interior fragments
@@ -1234,6 +1296,12 @@ Considered and not taken:
   biggest per-pixel win for the primitive that covers the most pixels. The
   mono/subpixel fragments already forward their per-instance data; no follow-up
   needed.
+- **Done:** an image tile whose uploaded pixels are all opaque is a cover for
+  the quads under it (§7.15): `WgpuAtlas` records the flag during the upload
+  swizzle, `sprite_interior` returns the rectangle the sprite paints with alpha
+  exactly 1, and `prepare_quads` cuts flat quads and the interior of
+  rounded/bordered ones around the biggest later sprite cover. `probe_scene`'s
+  new `sq` shows the sprite area that no longer double-paints.
 - **Done:** `ChatImages` records the images it evicts and `MainView::render`
   drains them through `get_render_image` → `drop_image` → `remove_asset`, so the
   atlas tile and the decoded `RenderImage` are freed with the cache entry. This

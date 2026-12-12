@@ -84,10 +84,12 @@ probing every frame.
 
 `probe_scene` describes the same probed frame as `kind<count>/<M>M` pairs
 (`q` quads, `s` shadows grown by `3 × blur_radius`, `p` paths plus their vertex
-count, `m`/`u`/`c` monochrome/subpixel/polychrome sprites), where `M` is million
-device pixels and a 1080x2292 screen is 2.5M. Areas are what the GPU actually
-rasters: quad and sprite bounds are clipped to their `content_mask` first, so a
-scrolled-out row adds nothing. Quads are split into `qo` (plain opaque), `qb`
+count, `m`/`u`/`c` monochrome/subpixel/polychrome sprites, `sq` the area of
+opaque image sprites), where `M` is million device pixels and a 1080x2292 screen
+is 2.5M. Areas are primitive areas clipped to the `content_mask`, so a
+scrolled-out row adds nothing; the opaque-cover and sprite-cover cuts are not
+subtracted, so `q` is an upper bound on the shaded pixels rather than the final
+instance area. Quads are split into `qo` (plain opaque), `qb`
 (plain translucent) and `qc` (general shader), and `qc` is itself split into
 `qcr` (rounded solid), `qcb` (bordered) and `qcg` (gradient or pattern), so the
 deferred `fs_quad` specialization can be judged by the branch that actually
@@ -430,6 +432,75 @@ unit tests prove the partition and that the hole drops nothing that paints.
 
 Cost: two `subtract` calls per border-only quad (a few bounds ops), far below
 the pixels saved.
+
+## Opaque image tiles cut the fills under them
+
+A chat photo is drawn over its bubble background (and that over the chat
+background), so a tile is blended three times even though the last paint is an
+opaque image. The first two paints are dead overdraw: at 320 logical px and 2.75x
+that is up to 0.77M device pixels per photo, or ~1 ms at the fill rate measured
+in `docs/PERFORMANCE.md` §7.2. `prepare_quads` already cut quads around later
+opaque quads; this extends the same cover to polychrome sprites.
+
+### `src/wgpu_atlas.rs`
+
+- `WgpuAtlasTextures::insert` already walks every pixel to swizzle the upload,
+  so for `AtlasTextureKind::Polychrome` it also scans the alpha byte
+  (`image_is_opaque`: non-empty, a multiple of four bytes, every fourth byte
+  `0xFF`) and records the tile in `opaque_tiles: HashSet<(u32, u32)>`, keyed by
+  texture index and tile id (`tile_key`). Etagere ids are only unique inside one
+  texture, hence both parts.
+- `remove` drops the entry with the tile; `clear` and `handle_device_lost` clear
+  the whole set with the storage, so a reused slot cannot inherit a stale hint.
+- `WgpuAtlas::tile_is_opaque(tile)` is the renderer's query. A tile with one
+  translucent texel is not a cover: the `preview.resolve()` fallback and
+  uploaded PNG/WebP previews can carry alpha, so the renderer cannot assume
+  opacity from the client.
+- Test: `opacity_scan_reads_the_alpha_byte_of_every_pixel` (opaque, one
+  translucent texel, colour channels ignored, empty and truncated data).
+
+### `src/wgpu_renderer.rs`
+
+- `SpriteCover { order, rect }` and `sprite_interior(bounds, corner_radii,
+  opacity, content_mask)`: bounds inset by the largest corner radius plus one
+  pixel, intersected with the sprite's content mask, only when `opacity == 1`.
+  That is exactly the part of the sprite `fs_poly_sprite` paints with the alpha
+  factor 1 (its interior fast path starts at `max_corner_radius + 1`; the inset
+  leaves the one-pixel AA ramp and the arcs outside), so a later rectangle of it
+  replaces every pixel it covers. `opacity < 1` or a translucent tile covers
+  nothing.
+- `sprite_covers(scene, atlas)` collects those rectangles in draw order. Quads
+  sort before sprites of the same order, so `order >= quad.order` means "drawn
+  later".
+- `prepare_quads(scene, sprite_covers)` keeps the existing reverse pass but now
+  tracks the largest opaque quad and the largest sprite cover after each quad
+  separately. Flat quads choose the bigger cover, exactly as before. `General`
+  quads (which the flat cut leaves whole because their edge is part of what they
+  draw) are cut only around the sprite cover: each band keeps the original
+  bounds, radii, border widths, border colour and gradient, and sets its content
+  mask to `band`, which the existing mask→scissor path turns into a scissor per
+  run. The dropped rectangle lies inside a later sprite's full-opacity interior,
+  so the seam is painted over; the border ring and the AA ramp keep their
+  pixels.
+- `write_instances` passes no covers when `GPUI_SKIP=sprites` is set: with the
+  sprites gone, the cut rectangles would have no painter.
+- `SceneSummary` gained `sprite_covers` and prints it as `sq<count>/<Mpx>M`,
+  the target area opaque image sprites claim. `c` remains the whole sprite
+  footprint; `sq` is the share that can no longer double as dead fill.
+- Tests: `sprite_interior_stays_inside_the_opaque_part_of_the_sprite` samples
+  the cover edges at quarter-pixel steps and checks the shader's full-opacity
+  condition for radii 0-24, the opacity/radius/mask rejections, and the exact
+  insets; `an_opaque_sprite_cuts_the_fills_under_it` checks the four-band
+  partition (area and non-overlap) for rounded and flat quads, that every band
+  keeps the original geometry, and that a sprite of an earlier order changes
+  nothing; `opaque_flag_follows_the_tile_lifetime` checks insert/remove through
+  the real atlas. Crate tests are 54.
+
+Expected: on a photo bubble the rounded fill drops from its interior to four
+bands, up to ~0.7M fewer shaded pixels per photo (the chat background under the
+bubble was already cut by the bubble's own opaque-quad cover). No visual change
+by construction; `probe_gpu` before/after on the same photo chat is the
+measurement.
 
 ## Probe: splitting `qc` and repeatable GPU samples
 
