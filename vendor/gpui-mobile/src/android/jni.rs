@@ -1013,8 +1013,16 @@ pub fn run_event_loop(app: &AndroidApp) {
                     super::frame_source::schedule_frame();
                 }
                 if super::frame_source::take_frame() {
+                    let tick_started = std::time::Instant::now();
                     if let Some(win) = platform.primary_window() {
                         win.request_frame();
+                    }
+                    // Tamuco: the renderer's `other` mixes the pacer's wait
+                    // with layout and prepaint, which it cannot see. Report
+                    // the tick and the gap between ticks so a device log can
+                    // split them (see `gpui-mobile`'s `frame_report`).
+                    if let Some(report) = crate::frame_report::record(tick_started.elapsed()) {
+                        log::info!("{report}");
                     }
 
                     // Drain lifecycle events that arrived during rendering
