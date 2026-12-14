@@ -38,13 +38,23 @@ use std::{
 /// Posts one vsync callback that will call [`FramePacer::on_vsync`].
 pub(crate) type PostVsync = Box<dyn Fn()>;
 
+/// The fastest refresh interval a pacer accepts. 240 Hz panels are 4.17 ms
+/// apart, so anything shorter than this is a stall or a clock glitch, not a
+/// display rate.
+pub(crate) const MIN_INTERVAL: Duration = Duration::from_millis(4);
+
+/// The slowest refresh interval a pacer accepts. A callback that arrives later
+/// than this after the previous one measured the app idling, not the panel.
+pub(crate) const MAX_INTERVAL: Duration = Duration::from_millis(50);
+
 pub(crate) struct FramePacer {
     /// `None` paces by wall clock at `interval`.
     post_vsync: Option<PostVsync>,
     /// The display's refresh interval: the spacing of the fallback clock, and
     /// the unit of the watchdog that presumes a posted callback lost after
-    /// two of them.
-    interval: Duration,
+    /// two of them. Starts at the host's guess and follows
+    /// [`set_interval`](Self::set_interval).
+    interval: Cell<Duration>,
     /// A vsync callback is posted and has not fired yet.
     posted: Cell<bool>,
     /// When `posted` was set, for the lost-callback watchdog.
@@ -60,12 +70,13 @@ pub(crate) struct FramePacer {
 
 impl FramePacer {
     /// A pacer driven by a vsync source: `post_vsync` posts one callback that
-    /// must end in [`on_vsync`](Self::on_vsync). `interval` is the display's
-    /// refresh interval.
+    /// must end in [`on_vsync`](Self::on_vsync). `interval` is the host's best
+    /// guess at the display's refresh interval; the observed rate replaces it
+    /// through [`set_interval`](Self::set_interval).
     pub(crate) fn with_vsync(post_vsync: PostVsync, interval: Duration) -> Self {
         Self {
             post_vsync: Some(post_vsync),
-            interval,
+            interval: Cell::new(interval),
             posted: Cell::new(false),
             posted_at: Cell::new(None),
             due: Cell::new(false),
@@ -78,7 +89,7 @@ impl FramePacer {
     pub(crate) fn with_clock(interval: Duration) -> Self {
         Self {
             post_vsync: None,
-            interval,
+            interval: Cell::new(interval),
             posted: Cell::new(false),
             posted_at: Cell::new(None),
             due: Cell::new(false),
@@ -107,7 +118,7 @@ impl FramePacer {
                 let earliest = self
                     .last_frame_at
                     .get()
-                    .map_or(now, |last| last + self.interval);
+                    .map_or(now, |last| last + self.interval.get());
                 self.fallback_due_at.set(Some(earliest.max(now)));
             }
         }
@@ -155,6 +166,32 @@ impl FramePacer {
         self.schedule(now);
     }
 
+    /// The display's refresh interval as the pacer currently believes it.
+    pub(crate) fn interval(&self) -> Duration {
+        self.interval.get()
+    }
+
+    /// Adopts the display's refresh interval. Returns whether it changed.
+    ///
+    /// The interval is the unit of two timers: the clock fallback's spacing and
+    /// the watchdog that presumes a posted callback lost after two of them. A
+    /// guessed 60 Hz is fine for both while it lasts, but on a 120 Hz panel the
+    /// watchdog then waits four vsyncs before recovering a dropped callback,
+    /// and the fallback would cap the loop at 60. Samples outside
+    /// [`MIN_INTERVAL`]..=[`MAX_INTERVAL`] are ignored: a longer gap between
+    /// callbacks is the app idling or a rate the fallback clock cannot follow,
+    /// not a display rate.
+    pub(crate) fn set_interval(&self, interval: Duration) -> bool {
+        if !(MIN_INTERVAL..=MAX_INTERVAL).contains(&interval) {
+            return false;
+        }
+        if self.interval.get() == interval {
+            return false;
+        }
+        self.interval.set(interval);
+        true
+    }
+
     /// How long the loop may block before it has something to do: zero while
     /// a frame is due, two display intervals while a vsync callback is posted
     /// (the callback normally wakes the loop sooner; the timeout is the
@@ -169,7 +206,7 @@ impl FramePacer {
             return Some(Duration::ZERO);
         }
         if self.posted.get() {
-            return Some(self.interval * 2);
+            return Some(self.interval.get() * 2);
         }
         self.fallback_due_at
             .get()
@@ -187,7 +224,7 @@ impl FramePacer {
         let Some(posted_at) = self.posted_at.get() else {
             return false;
         };
-        if now.duration_since(posted_at) < self.interval * 2 {
+        if now.duration_since(posted_at) < self.interval.get() * 2 {
             return false;
         }
         self.posted.set(false);
@@ -392,5 +429,70 @@ mod tests {
         pacer.schedule(t0 + Duration::from_millis(5));
         assert!(pacer.take_frame(t0 + Duration::from_millis(5)));
         assert!(!pacer.take_frame(t0 + Duration::from_millis(5)));
+    }
+
+    #[test]
+    fn a_faster_panel_tightens_the_backstop_and_the_watchdog() {
+        let now = Instant::now();
+        let (pacer, posts) = vsync_pacer_after_frame(now);
+        let posted = now + Duration::from_millis(1);
+
+        pacer.schedule(posted);
+        assert_eq!(posts.get(), 1);
+        assert_eq!(pacer.interval(), INTERVAL);
+
+        // The host observed a 120 Hz panel.
+        assert!(pacer.set_interval(Duration::from_micros(8_333)));
+        assert_eq!(pacer.interval(), Duration::from_micros(8_333));
+        assert_eq!(
+            pacer.poll_timeout(posted),
+            Some(Duration::from_micros(16_666)),
+            "the loop's backstop follows the new interval"
+        );
+
+        // Two 120 Hz intervals are 16.7 ms, not the 32 ms the 60 Hz guess
+        // would have waited before recovering a dropped callback.
+        assert!(!pacer.repost_lost_callback(posted + Duration::from_millis(10)));
+        assert!(pacer.repost_lost_callback(posted + Duration::from_micros(16_700)));
+        assert_eq!(posts.get(), 2);
+    }
+
+    #[test]
+    fn an_implausible_interval_is_ignored() {
+        let now = Instant::now();
+        let (pacer, _posts) = vsync_pacer_after_frame(now);
+
+        assert!(
+            !pacer.set_interval(Duration::from_millis(1)),
+            "faster than 240 Hz is a stall, not a display"
+        );
+        assert!(
+            !pacer.set_interval(Duration::from_millis(80)),
+            "slower than 20 Hz is an idle gap, not a display"
+        );
+        assert!(!pacer.set_interval(Duration::ZERO));
+        assert_eq!(pacer.interval(), INTERVAL);
+
+        assert!(
+            !pacer.set_interval(INTERVAL),
+            "the same interval is not a change"
+        );
+    }
+
+    #[test]
+    fn the_clock_fallback_uses_the_adopted_interval() {
+        let pacer = FramePacer::with_clock(INTERVAL);
+        let t0 = Instant::now();
+
+        pacer.schedule(t0);
+        assert!(pacer.take_frame(t0));
+        assert!(pacer.set_interval(Duration::from_micros(8_333)));
+
+        pacer.schedule(t0 + Duration::from_millis(1));
+        assert_eq!(
+            pacer.poll_timeout(t0 + Duration::from_millis(1)),
+            Some(Duration::from_micros(7_333)),
+            "the fallback now waits 8.3 ms, not 16 ms, after the last frame"
+        );
     }
 }

@@ -77,6 +77,18 @@ Items marked **[measure]** need a device trace before we change behaviour.
     run now sets the scissor of its mask, so only the visible part is sampled.
     Same argument as the quads: the fragment stage keeps exactly the mask
     rectangle, so clipping the rasterizer to it cannot change a pixel.
+12. **The event loop now reports the half of the frame the renderer cannot
+    see** (section 7.20). `other` — the interval minus acquire/render/present —
+    is the largest term on every 120 Hz screen and mixes GPUI's layout and
+    prepaint with the pacer's idle wait. `gpui-mobile` measures the tick inside
+    `request_frame()` and the gap between ticks and logs both every two seconds,
+    so the same device log says whether the budget went to the client, to the
+    loop or to waiting.
+13. **The pacer now uses the panel's real rate** (section 7.21). The 16.667 ms
+    constant was also the unit of the watchdog and of the loop's backstop: on
+    this 120 Hz panel a dropped callback took four vsyncs to recover and the
+    clock fallback would have capped the loop at 60. The choreographer's frame
+    times are averaged into the actual interval and adopted by the pacer.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -1439,19 +1451,93 @@ subrange only covers its own instances). Crate suite: 60 tests.
 
 ---
 
+### 7.20 Round eighteen: the loop reports what the renderer cannot see
+
+The renderer's two-second summary accounts for every millisecond of a frame
+except one block: `other = interval - (acquire + render + present)`. On the
+120 Hz panel that block is 7.3-14.4 ms per frame — larger than everything the
+renderer measures — and it mixes three different owners:
+
+- GPUI's layout, prepaint and paint: the client's real per-frame work;
+- the loop's own work between frames (`poll_events`, main-thread tasks, input);
+- the pacer waiting for the next vsync, which is idle time and not a cost until
+  it pushes the frame past the interval.
+
+From inside `WgpuRenderer::draw` those cannot be told apart, because the frame
+starts before `draw` is called: `Window::draw` lays out and paints first, then
+hands the finished scene to the renderer.
+
+`gpui-mobile` now measures the other side of that boundary. `frame_report.rs`
+records, for every frame the loop draws:
+
+- `tick`, the wall time inside `request_frame()` — layout, prepaint, paint,
+  acquire, encode, present and the callbacks the draw raises;
+- `gap`, the time from the end of the previous tick to the start of this one —
+  the vsync wait plus the loop's own work;
+
+and logs a two-second summary (`frames= tick= tick_max= gap= gap_max=`), the
+same window the renderer's summary uses, so the two lines describe the same
+stretch of time:
+
+```text
+layout + prepaint + paint = tick - (acquire + render + present)
+```
+
+A screen that misses its vsync now says which side it lost the frame on: a
+`tick` over the interval is the client, a `gap` one interval too long is the
+wait, and a `tick` whose measured parts do not add up is the renderer.
+
+Tests: `frame_report`'s five tests pin the arithmetic — the first frame has no
+gap, a long tick shortens the gap instead of making it negative, the window
+closes at two seconds, the totals reset, and the printed line. They run without
+a device: `rustc --edition 2024 --test src/frame_report.rs`.
+
+---
+
+### 7.21 Round nineteen: the pacer learns the panel's rate
+
+`REFRESH_INTERVAL` was a hardcoded 16.667 ms, and it was never only the clock
+fallback's spacing: it is the unit of the lost-callback watchdog (`two
+intervals`) and of the loop's backstop sleep (`two intervals`). On a 120 Hz
+panel that made the watchdog wait four vsyncs before recovering a dropped
+callback, and it would have capped the clock fallback at 60.
+
+The choreographer already knows the rate: `AChoreographer` hands each callback
+its frame time, and consecutive callbacks are one refresh interval apart.
+`frame_source` now averages those deltas (EMA, weight 1/8, ~66 ms to settle at
+120 Hz) and the pacer adopts the result the next time a frame is due
+(`FramePacer::set_interval`). A gap outside 4-50 ms is the app idling between
+animations or the display switching rate, not a rate: the average restarts and
+the pacer ignores out-of-range samples. A rate change is logged once, so a
+device log says what the pacer believes:
+
+```text
+frame_source: display refresh 8.35 ms (119.7 Hz)
+```
+
+Exact by construction — the interval feeds two timers and both want the
+display's real rate. Tests: `a_faster_panel_tightens_the_backstop_and_the_watchdog`
+(an 8.3 ms interval makes the backstop and the watchdog 16.7 ms instead of
+32 ms), `an_implausible_interval_is_ignored`, and
+`the_clock_fallback_uses_the_adopted_interval`. `gpui-mobile` keeps them
+runnable without a device: `rustc --edition 2024 --test src/frame_pacer.rs`
+(13 tests).
+
+---
+
 ## 8. Prioritized roadmap
 
 **P0 — instrumentation (small, safe).** Section 7.
 - **Done:** in-app frame summary (`acquire`/`render`/`present`/`other`,
   `interval`, drained `probe_drain`/`probe_gpu`), Perfetto capture config and
   recipe, first release trace read end to end (section 7.1).
-- **Next:** log the event loop's own numbers per iteration — the timeout handed
-  to `ALooper_pollOnce`, whether `take_frame()` fired, and the time spent
-  between `present` and the next `acquire`. The trace can see the sleep but not
-  which of the three wait sources (vsync callback, delayed task, swapchain)
-  ended it. This needs the `gpui-mobile` platform crate under our control;
-  vendor the single crate (`vendor/gpui-mobile` + `[patch]`) rather than
-  guessing from the outside.
+- **Done (§7.20):** the event loop's own numbers. `gpui-mobile`'s
+  `frame_report.rs` measures the tick (`request_frame()`: layout, prepaint,
+  paint, acquire, encode, present) and the gap between ticks (vsync wait,
+  `poll_events`, tasks, input) and logs both every two seconds, so `other` is
+  now split into what the client did and what the loop did. The timeout handed
+  to `ALooper_pollOnce` turned out to be the wrong number to want: it is the
+  *upper bound* on the wait, while the measured gap is the wait itself.
 - **Done:** `probe_scene` in the frame summary — per-kind instance counts and
   covered device pixels (quads, shadows with their blur margin, paths with
   vertex count, mono/subpixel/polychrome sprites) for the same frame that
@@ -1567,12 +1653,15 @@ subrange only covers its own instances). Crate suite: 60 tests.
   threshold would misfire below a 35 ms draw) and a `!had_pending` gate, plus
   pacer tests. **Deferred: needs on-device verification of the tail, so it was
   not landed without a device.**
-- Still open: pass the real refresh rate to the pacer instead of the 60 Hz
-  fallback constant. Platform agent: derive an EMA from the choreographer's
-  `frame_time_nanos`, clamp to [4 ms, 50 ms], feed a `set_interval` on the loop
-  thread; `AndroidDisplay::refresh_interval()` returns `Some`; drop the 120 Hz
-  hint constant. Matters for 90/120 Hz panels and for the C1 watchdog threshold.
-  **Deferred to a device-capable round.**
+- **Done (§7.21):** the real refresh rate. The choreographer's frame times are
+  averaged (EMA, 1/8) and adopted by the pacer through `set_interval`, so the
+  watchdog and the clock fallback count in the panel's interval (8.3 ms here,
+  not 16.7). Out-of-range gaps restart the average instead of dragging it.
+  `AndroidDisplay::refresh_interval()` still returns `None`: the pacer reads
+  the observed rate directly, so a second source would only be able to
+  disagree with it. `HIGH_FRAME_RATE` stays in `window.rs`: it is the *request*
+  to the platform (`ANativeWindow_setFrameRate`), which is a different job from
+  measuring what the panel actually delivers.
 - Still open: split `draw` into acquire/render/present so frame N+1's acquire
   starts right after N's present — the actual owner of the 20 ms `acquire`
   (renderer lane, dead end to touch from the platform side).
@@ -1818,7 +1907,8 @@ subrange only covers its own instances). Crate suite: 60 tests.
 | `android/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java` | IME inset measurement, input proxy |
 | `themes/Tamuco_Dark.json` | alpha-0 window background |
 | gpui-mobile `src/android/frame_source.rs` | demand + vsync pacing |
-| gpui-mobile `src/frame_pacer.rs` | one-frame-per-vsync policy |
+| gpui-mobile `src/frame_pacer.rs` | one-frame-per-vsync policy, adopted refresh interval |
+| gpui-mobile `src/frame_report.rs` | per-frame tick/gap summary the renderer cannot see |
 | gpui-mobile `src/android/window.rs` | surface creation, Mailbox, draw |
 | gpui-pre-wgpu `src/wgpu_renderer.rs` | MSAA, path pass, bind groups, present |
 | `vendor/gpui-pre-wgpu/src/wgpu_renderer.rs` | vendored renderer with configurable direct paths |

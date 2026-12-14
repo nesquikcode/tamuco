@@ -264,14 +264,81 @@ Replace the whole `// ── clipboard ──` block (`CLIPBOARD_LABEL` through
 Java-side helper is needed: unlike `packages/clipboard`, this path calls the
 framework classes directly.
 
+## Why: `other` was 7-14 ms and nobody knew whose
+
+The renderer's summary subtracts what it measures (`acquire`, `render`,
+`present`) from the interval and reports the rest as `other`. On the 120 Hz
+panel of the test device `other` is 7.3-14.4 ms per frame — bigger than all
+three measured terms — and it contains three different owners: GPUI laying out,
+prepainting and painting; the loop's own work between frames; and the pacer
+waiting for the next vsync. The renderer cannot split it, because the frame
+starts before `WgpuRenderer::draw` is handed a scene.
+
+Separately, the pacer's idea of the refresh interval was the 60 Hz constant
+`REFRESH_INTERVAL`. That constant is also the unit of the lost-callback
+watchdog (two intervals) and of the loop's backstop sleep, so on a 120 Hz panel
+both were four vsyncs long, and the clock fallback would have capped the loop
+at 60.
+
+## Changes: the loop's own numbers and the real refresh rate
+
+### `src/frame_report.rs` (new)
+
+- `FrameReport` keeps `tick` (the wall time inside `request_frame()`), `gap`
+  (from the end of the previous tick to the start of this one), their maxima
+  and the frame count, and closes a two-second window like the renderer's
+  summary does. `Display` prints one line:
+  `gpui-mobile frame loop frames=... tick=... tick_max=... gap=... gap_max=...`.
+- The gap is measured to the tick's *start* (`now - tick`), so the time a draw
+  takes never lands in a gap: a slow frame shows up in `tick`, a frame that
+  missed its vsync shows up as a `gap` one interval too long.
+- Five tests: the first frame has no gap, a long tick shortens the gap instead
+  of making it negative, the window closes at two seconds, the totals reset,
+  and the printed line. `rustc --edition 2024 --test src/frame_report.rs`.
+
+### `src/android/jni.rs`
+
+- The render branch wraps `win.request_frame()` in `Instant::now()` and feeds
+  the elapsed time to `frame_report::record`, logging the summary when the
+  window closes. No behaviour change, one line every two seconds.
+
+### `src/frame_pacer.rs`
+
+- `interval` is a `Cell<Duration>` with `set_interval` (clamped to
+  4-50 ms through `MIN_INTERVAL`/`MAX_INTERVAL`) and an `interval()` getter.
+  The fallback spacing, the backstop (`poll_timeout`) and the watchdog
+  (`repost_lost_callback`) read the current value instead of a constant.
+- Tests: `a_faster_panel_tightens_the_backstop_and_the_watchdog` (an 8.3 ms
+  interval makes both timers 16.7 ms instead of 32),
+  `an_implausible_interval_is_ignored` and
+  `the_clock_fallback_uses_the_adopted_interval`. 13 tests in the file.
+
+### `src/android/frame_source.rs`
+
+- `REFRESH_INTERVAL` → `DEFAULT_REFRESH_INTERVAL`: the value the pacer starts
+  with, not the value it keeps.
+- `on_vsync` now reads the choreographer's frame time. `record_vsync` averages
+  the deltas between consecutive callbacks (`VSYNC_INTERVAL_NANOS`, weight
+  1/8, about eight vsyncs to settle) and restarts the average when a gap falls
+  outside 4-50 ms: an idle stretch between animations or a rate switch, not a
+  rate.
+- `with_pacer` adopts the average with `pacer.set_interval` when a frame is
+  due, and logs a change of a tenth or more, so the device log says which rate
+  the pacer believes in:
+  `frame_source: display refresh 8.35 ms (119.7 Hz)`.
+
 ## What is not verifiable here
 
 No device, emulator, adb or GUI is used. The pacing numbers above come from
 the existing on-device telemetry; the patch's effect (28 fps -> 60 fps and the
 `acquire` wait disappearing) still has to be measured on the realme 8i. Unit
-tests cover the pacer state machine, the Back/IME decision function and the
-pinch tracker (`rustc --test src/pinch.rs` keeps those six tests runnable
-without an Android toolchain); the IME visibility signal itself
+tests cover the pacer state machine, the frame report, the Back/IME decision
+function and the pinch tracker (`rustc --edition 2024 --test
+src/frame_pacer.rs`, `src/frame_report.rs` and `src/pinch.rs` keep those tests
+runnable without an Android toolchain); the refresh-rate line and the tick/gap
+summary need one device run each to prove that the choreographer's timestamps
+and `request_frame()` really bracket what the comments claim. The IME
+visibility signal itself
 (`WindowInsets.Type.ime()`, and the API 26-29 visible-frame fallback), the
 synthesized pinch on a real pair of fingers (including that a pure twist does
 not also zoom) and the hit-testing of the synthesized event against the photo

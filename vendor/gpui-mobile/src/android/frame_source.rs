@@ -37,28 +37,45 @@
 //! [`FramePacer`]; this module is the thread-local instance plus the vsync
 //! thread and `ALooper` glue around it. Without a choreographer (no looper
 //! available to the vsync thread) the pacer spaces frames by a 60 Hz clock.
+//! With one, the callback timestamps also measure the panel's real rate, so a
+//! 90 or 120 Hz display is paced (and its watchdog counted) in its own
+//! interval instead of the 60 Hz guess.
 
 use std::{
     cell::RefCell,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicPtr, Ordering},
-        mpsc, OnceLock,
+        OnceLock,
+        atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
 
-use crate::frame_pacer::FramePacer;
+use crate::frame_pacer::{FramePacer, MAX_INTERVAL, MIN_INTERVAL};
 
 /// Longest the loop blocks with nothing due; a missed wakeup costs at most
 /// this much latency instead of a frozen app.
 const IDLE_POLL_CAP: Duration = Duration::from_secs(1);
 
-/// The refresh interval the pacer assumes: the clock fallback spaces frames by
-/// it, a posted callback that has not fired after two of them is treated as
-/// lost, and the loop sleeps at most two of them while one is posted. 60 Hz is
-/// the common case; a faster display only makes the watchdog a little late.
-const REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
+/// The refresh interval the pacer starts with, before the choreographer has
+/// reported the panel's real rate: 60 Hz, the common case. The clock fallback
+/// spaces frames by it and the watchdog counts in it, so a faster panel only
+/// makes both a little cautious until the first samples arrive.
+const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
+
+/// Spacing between vsync callbacks, as an exponentially weighted average in
+/// nanoseconds, or `0` before the first sample. Written by the vsync thread,
+/// read by the loop thread, adopted by the pacer when a frame is due.
+static VSYNC_INTERVAL_NANOS: AtomicI64 = AtomicI64::new(0);
+
+/// The previous callback's frame time in nanoseconds, or `-1`. The difference
+/// to the next one is the sample above.
+static LAST_VSYNC_NANOS: AtomicI64 = AtomicI64::new(-1);
+
+/// Weight of one sample in [`VSYNC_INTERVAL_NANOS`]: 1/8, so the average
+/// settles in about eight vsyncs (66 ms at 120 Hz, 133 ms at 60 Hz).
+const VSYNC_SAMPLE_WEIGHT: i64 = 8;
 
 thread_local! {
     /// The loop thread's pacer, installed by [`install`].
@@ -111,11 +128,11 @@ pub(crate) fn install() {
                     POST_REQUESTED.store(true, Ordering::Release);
                     wake_looper(&VSYNC_LOOPER);
                 }),
-                REFRESH_INTERVAL,
+                DEFAULT_REFRESH_INTERVAL,
             )
         } else {
             log::warn!("frame_source: no AChoreographer available; pacing by clock");
-            FramePacer::with_clock(REFRESH_INTERVAL)
+            FramePacer::with_clock(DEFAULT_REFRESH_INTERVAL)
         };
         *slot.borrow_mut() = Some(pacer);
     });
@@ -176,11 +193,66 @@ fn vsync_thread(ready: mpsc::Sender<bool>) {
 }
 
 unsafe extern "C" fn on_vsync(
-    _frame_time_nanos: std::os::raw::c_long,
+    frame_time_nanos: std::os::raw::c_long,
     _data: *mut std::ffi::c_void,
 ) {
+    record_vsync(frame_time_nanos as i64);
     FRAME_DUE.store(true, Ordering::Release);
     wake_looper(&MAIN_LOOPER);
+}
+
+/// Feeds one choreographer timestamp into the refresh-interval average.
+///
+/// A gap outside [`MIN_INTERVAL`]..=[`MAX_INTERVAL`] is not a slower panel: it
+/// is the app idling between animations, or the display switching rate. The
+/// average then restarts, so the next pair of consecutive callbacks seeds the
+/// new rate instead of being smoothed against the old one.
+fn record_vsync(nanos: i64) {
+    if nanos <= 0 {
+        return;
+    }
+    let last = LAST_VSYNC_NANOS.swap(nanos, Ordering::AcqRel);
+    if last <= 0 {
+        return;
+    }
+    let delta = nanos - last;
+    if !(MIN_INTERVAL.as_nanos() as i64..=MAX_INTERVAL.as_nanos() as i64).contains(&delta) {
+        VSYNC_INTERVAL_NANOS.store(0, Ordering::Release);
+        return;
+    }
+    let previous = VSYNC_INTERVAL_NANOS.load(Ordering::Acquire);
+    let next = if previous <= 0 {
+        delta
+    } else {
+        previous + (delta - previous) / VSYNC_SAMPLE_WEIGHT
+    };
+    VSYNC_INTERVAL_NANOS.store(next, Ordering::Release);
+}
+
+/// Moves the pacer onto the panel's observed rate once a callback has fired.
+///
+/// The average keeps moving by a few microseconds after it has settled, so a
+/// rate change is logged (once, and only when it moves by a tenth) and the
+/// drift is not.
+fn adopt_vsync_interval(pacer: &FramePacer) {
+    let nanos = VSYNC_INTERVAL_NANOS.load(Ordering::Acquire);
+    if nanos <= 0 {
+        return;
+    }
+    let interval = Duration::from_nanos(nanos as u64);
+    let previous = pacer.interval();
+    if !pacer.set_interval(interval) {
+        return;
+    }
+    const REPORTED_SHIFT: f64 = 0.1;
+    let shift = (interval.as_secs_f64() - previous.as_secs_f64()).abs() / previous.as_secs_f64();
+    if shift >= REPORTED_SHIFT {
+        log::info!(
+            "frame_source: display refresh {:.2} ms ({:.1} Hz)",
+            interval.as_secs_f64() * 1000.0,
+            1.0 / interval.as_secs_f64(),
+        );
+    }
 }
 
 fn wake_looper(looper: &AtomicPtr<ndk_sys::ALooper>) {
@@ -201,13 +273,14 @@ fn wake_looper(looper: &AtomicPtr<ndk_sys::ALooper>) {
 }
 
 /// Runs `f` on the loop thread's pacer after handing it any vsync the vsync
-/// thread reported since the last call.
+/// thread reported since the last call, and the refresh rate that came with it.
 fn with_pacer<R>(f: impl FnOnce(&FramePacer) -> R) -> Option<R> {
     PACER.with(|slot| {
         let slot = slot.borrow();
         let pacer = slot.as_ref()?;
         if FRAME_DUE.swap(false, Ordering::AcqRel) {
             pacer.on_vsync();
+            adopt_vsync_interval(pacer);
         }
         Some(f(pacer))
     })
