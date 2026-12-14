@@ -289,28 +289,36 @@ second): see the `frame_source` section below.
 ### `src/frame_report.rs` (new)
 
 - `FrameReport` keeps `tick` (the wall time inside `request_frame()`), `gap`
-  (from the end of the previous tick to the start of this one), their maxima,
-  the frame count and a cadence split, and closes a two-second window like the
-  renderer's summary does. `Display` prints one line:
-  `gpui-mobile frame loop frames=... tick=... tick_max=... gap=... gap_max=... cadence=on/late/idle`.
+  (from the end of the previous tick to the start of this one), the `wait`/`work`
+  split of that gap, their maxima, the frame count and a cadence split, and
+  closes a two-second window like the renderer's summary does. `Display` prints
+  one line:
+  `gpui-mobile frame loop frames=... tick=... tick_max=... gap=... gap_max=... wait=... wait_max=... work=... work_max=... cadence=on/late/idle`.
 - Cadence classifies each frame's `tick + gap` against the pacer's interval:
   one interval is on time, up to 2.5 is one skipped vsync, more is a frame the
   app did not request. Without it a mean gap of 5 ms cannot be told apart from
   "every third frame late", and an idle window reads as a missed deadline.
+- `record_wait` accumulates the time the loop blocks in `poll_events` between
+  frames; the next frame's gap splits into that wait and the loop's own work
+  (`work = gap - wait`, the wait clamped at the gap). A wait before the first
+  frame has no gap to belong to and is dropped.
 - The gap is measured to the tick's *start* (`now - tick`), so the time a draw
   takes never lands in a gap: a slow frame shows up in `tick`, a frame that
   missed its vsync shows up as a `gap` one interval too long.
-- Six tests: the first frame has no gap, a long tick shortens the gap instead
-  of making it negative, a 1.6-interval frame is `late`, a 2.5-interval frame
-  is `idle`, the window closes at two seconds, the totals reset, and the
-  printed line. `rustc --edition 2024 --test src/frame_report.rs`.
+- Eight tests: the first frame has no gap, a long tick shortens the gap instead
+  of making it negative, the wait is split out and clamped at the gap, a wait
+  before the first frame is dropped, a 1.6-interval frame is `late`, a
+  2.5-interval frame is `idle`, the window closes at two seconds, the totals
+  reset, and the printed line. `rustc --edition 2024 --test src/frame_report.rs`.
 
 ### `src/android/jni.rs`
 
 - The render branch wraps `win.request_frame()` in `Instant::now()` and feeds
   the elapsed time and the pacer's interval to `frame_report::record`,
-  logging the summary when the window closes. No behaviour change, one line
-  every two seconds.
+  logging the summary when the window closes. The blocking `poll_events` at the
+  top of each loop iteration is timed and fed to `frame_report::record_wait`, so
+  the gap can be split into the vsync wait and the loop's own work. No behaviour
+  change, one line every two seconds.
 
 ### `src/frame_pacer.rs`
 

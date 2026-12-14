@@ -15,6 +15,9 @@
 //!   renderer's acquire/encode/present, and the callbacks the draw raises;
 //! - the **gap** is the time from the end of one tick to the start of the next
 //!   — the vsync wait, `poll_events`, main-thread tasks and input handling;
+//! - the **wait** is the part of the gap the loop spent blocked in
+//!   `poll_events`; whatever is left of the gap (**work**) is the loop's own
+//!   bookkeeping and input handling between two ticks;
 //! - the **cadence** classifies each frame's `tick + gap` against the display
 //!   interval: on time (one vsync), late (one skipped), or idle (the app was
 //!   not drawing every frame, so the window's `frames` understates its rate).
@@ -48,6 +51,8 @@ const WINDOW: Duration = Duration::from_secs(2);
 pub(crate) struct FrameReport {
     window_start: Option<Instant>,
     last_end: Option<Instant>,
+    /// Time the loop spent blocked in `poll_events` since the last frame.
+    waiting: Duration,
     frames: u32,
     gaps: u32,
     on_time: u32,
@@ -57,6 +62,10 @@ pub(crate) struct FrameReport {
     tick_max: Duration,
     gap: Duration,
     gap_max: Duration,
+    wait: Duration,
+    wait_max: Duration,
+    work: Duration,
+    work_max: Duration,
 }
 
 /// One closed window, ready to log. Averaged over the frames it covers.
@@ -70,6 +79,10 @@ pub(crate) struct Report {
     tick_max: Duration,
     gap: Duration,
     gap_max: Duration,
+    wait: Duration,
+    wait_max: Duration,
+    work: Duration,
+    work_max: Duration,
 }
 
 impl FrameReport {
@@ -78,6 +91,15 @@ impl FrameReport {
     /// has closed.
     pub(crate) fn record(&mut self, tick: Duration, interval: Duration) -> Option<Report> {
         self.record_at(Instant::now(), tick, interval)
+    }
+
+    /// Records one blocking wait of the event loop, from `poll_events`.
+    ///
+    /// The loop iterates several times per frame, so the waits accumulate and
+    /// are charged to the gap of the next frame that is drawn. A wait before
+    /// the first frame has no gap to belong to and is dropped there.
+    pub(crate) fn record_wait(&mut self, wait: Duration) {
+        self.waiting += wait;
     }
 
     fn record_at(&mut self, now: Instant, tick: Duration, interval: Duration) -> Option<Report> {
@@ -91,6 +113,15 @@ impl FrameReport {
             self.gap += gap;
             self.gap_max = self.gap_max.max(gap);
             self.gaps += 1;
+            // `poll_events` is inside the gap, so the wait is a part of it;
+            // whatever gap is left is the loop's own work (tasks, input,
+            // deferred lifecycle checks).
+            let wait = self.waiting.min(gap);
+            let work = gap - wait;
+            self.wait += wait;
+            self.wait_max = self.wait_max.max(wait);
+            self.work += work;
+            self.work_max = self.work_max.max(work);
             // One display interval per frame is the cadence; a whole extra
             // interval means this frame was served one vsync late, and more
             // than that is a frame the app did not ask for (or asked for much
@@ -105,6 +136,7 @@ impl FrameReport {
                 self.idle += 1;
             }
         }
+        self.waiting = Duration::ZERO;
         self.frames += 1;
         self.tick += tick;
         self.tick_max = self.tick_max.max(tick);
@@ -124,6 +156,10 @@ impl FrameReport {
             tick_max: self.tick_max,
             gap: self.gap,
             gap_max: self.gap_max,
+            wait: self.wait,
+            wait_max: self.wait_max,
+            work: self.work,
+            work_max: self.work_max,
         };
         // Keep `last_end`: the next window's first gap is measured from this
         // frame, so the first gap after a window is not the whole window.
@@ -137,6 +173,10 @@ impl FrameReport {
         self.tick_max = Duration::ZERO;
         self.gap = Duration::ZERO;
         self.gap_max = Duration::ZERO;
+        self.wait = Duration::ZERO;
+        self.wait_max = Duration::ZERO;
+        self.work = Duration::ZERO;
+        self.work_max = Duration::ZERO;
         Some(report)
     }
 }
@@ -147,12 +187,16 @@ impl fmt::Display for Report {
         let gaps = self.gaps.max(1) as f64;
         write!(
             f,
-            "gpui-mobile frame loop frames={} tick={:.2}ms tick_max={:.2}ms gap={:.2}ms gap_max={:.2}ms cadence={}/{}/{}",
+            "gpui-mobile frame loop frames={} tick={:.2}ms tick_max={:.2}ms gap={:.2}ms gap_max={:.2}ms wait={:.2}ms wait_max={:.2}ms work={:.2}ms work_max={:.2}ms cadence={}/{}/{}",
             self.frames,
             self.tick.as_secs_f64() * 1000.0 / frames,
             self.tick_max.as_secs_f64() * 1000.0,
             self.gap.as_secs_f64() * 1000.0 / gaps,
             self.gap_max.as_secs_f64() * 1000.0,
+            self.wait.as_secs_f64() * 1000.0 / gaps,
+            self.wait_max.as_secs_f64() * 1000.0,
+            self.work.as_secs_f64() * 1000.0 / gaps,
+            self.work_max.as_secs_f64() * 1000.0,
             self.on_time,
             self.late,
             self.idle,
@@ -175,6 +219,17 @@ pub(crate) fn record(tick: Duration, interval: Duration) -> Option<Report> {
         report.set(current);
         closed
     })
+}
+
+/// Records one blocking wait of the loop. The loop iterates several times per
+/// frame, so `poll_events` runs more often than a frame is drawn; the waits
+/// accumulate on the current thread and are charged to the next frame's gap.
+pub(crate) fn record_wait(wait: Duration) {
+    LOOP_REPORT.with(|report| {
+        let mut current = report.take();
+        current.record_wait(wait);
+        report.set(current);
+    });
 }
 
 #[cfg(test)]
@@ -296,7 +351,48 @@ mod tests {
 
         assert_eq!(
             summary.to_string(),
-            "gpui-mobile frame loop frames=3 tick=335.33ms tick_max=1000.00ms gap=498.00ms gap_max=988.00ms cadence=1/0/1"
+            "gpui-mobile frame loop frames=3 tick=335.33ms tick_max=1000.00ms gap=498.00ms gap_max=988.00ms wait=0.00ms wait_max=0.00ms work=498.00ms work_max=988.00ms cadence=1/0/1"
         );
+    }
+
+    #[test]
+    fn the_wait_is_split_out_of_the_gap() {
+        let base = Instant::now();
+        let mut report = FrameReport::default();
+
+        assert!(report.record_at(base, ms(2), vsync()).is_none());
+        // The loop blocked in `poll_events` for 5 ms of the 8 ms gap; the
+        // remaining 3 ms is its own work between the two ticks.
+        report.record_wait(ms(5));
+        assert!(report.record_at(base + ms(10), ms(2), vsync()).is_none());
+        // A wait longer than the gap cannot swallow the next tick's work: the
+        // split clamps the wait at the gap and leaves work at zero.
+        report.record_wait(ms(5_000));
+        let summary = report
+            .record_at(base + ms(2_000), ms(2), vsync())
+            .expect("the window closes");
+
+        assert_eq!(summary.gap, ms(1_996));
+        assert_eq!(summary.wait, ms(1_993));
+        assert_eq!(summary.work, ms(3));
+        assert_eq!(summary.wait_max, ms(1_988));
+        assert_eq!(summary.work_max, ms(3));
+    }
+
+    #[test]
+    fn a_wait_before_the_first_frame_has_no_gap_to_belong_to() {
+        let base = Instant::now();
+        let mut report = FrameReport::default();
+
+        // `poll_events` runs before there is a previous frame to charge; that
+        // wait is dropped instead of being credited to the first gap.
+        report.record_wait(ms(5));
+        assert!(report.record_at(base, ms(2), vsync()).is_none());
+        let summary = report
+            .record_at(base + ms(2_000), ms(2), vsync())
+            .expect("the window closes");
+
+        assert_eq!(summary.wait, Duration::ZERO);
+        assert_eq!(summary.work, summary.gap);
     }
 }

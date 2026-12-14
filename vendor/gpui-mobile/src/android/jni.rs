@@ -796,6 +796,7 @@ pub fn run_event_loop(app: &AndroidApp) {
                 .and_then(|platform| platform.next_delayed_due()),
             INIT_WINDOW_DONE.load(Ordering::Relaxed) && app_is_active,
         );
+        let wait_started = std::time::Instant::now();
         app.poll_events(Some(timeout), |event| match event {
             PollEvent::Main(main_event) => {
                 handle_main_event(app, main_event);
@@ -804,6 +805,9 @@ pub fn run_event_loop(app: &AndroidApp) {
             PollEvent::Timeout => {}
             _ => {}
         });
+        // Tamuco: charge the block in `poll_events` to the next frame's gap so
+        // the report can tell the vsync wait from the loop's own work.
+        crate::frame_report::record_wait(wait_started.elapsed());
 
         // ── Main-thread tasks ──
         //

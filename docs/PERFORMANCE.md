@@ -1475,10 +1475,13 @@ records, for every frame the loop draws:
   acquire, encode, present and the callbacks the draw raises;
 - `gap`, the time from the end of the previous tick to the start of this one —
   the vsync wait plus the loop's own work;
+- `wait`, the part of the gap spent blocked in `poll_events`;
+- `work`, the rest of the gap — the loop's bookkeeping and input handling
+  between two ticks;
 
-and logs a two-second summary (`frames= tick= tick_max= gap= gap_max=
-cadence=`), the same window the renderer's summary uses, so the two lines
-describe the same stretch of time:
+and logs a two-second summary (`frames= tick= tick_max= gap= gap_max= wait=
+wait_max= work= work_max= cadence=`), the same window the renderer's summary
+uses, so the two lines describe the same stretch of time:
 
 ```text
 layout + prepaint + paint = tick - (acquire + render + present)
@@ -1514,11 +1517,18 @@ which the app wanted no frame, which is exactly the case the cadence split
 exists for. At 84 fps mean that window was not missing 30% of its deadlines —
 that number has to be read next to `cadence`.
 
-Tests: `frame_report`'s six tests pin the arithmetic and the classification —
+The gap itself was still two things in one number: the vsync block inside
+`poll_events` and the loop's own work around it. `wait=` and `work=` now split
+it (`work = gap - wait`, with the wait clamped at the gap), so a gap wider than
+the interval can be read as a late wake-up or as loop overhead without a
+profiler.
+
+Tests: `frame_report`'s eight tests pin the arithmetic and the classification —
 the first frame has no gap, a long tick shortens the gap instead of making it
-negative, a 1.6-interval frame is `late`, a 2.5-interval one is `idle`, the
-window closes at two seconds, the totals reset, and the printed line. They run
-without a device: `rustc --edition 2024 --test src/frame_report.rs`.
+negative, the wait is split out and clamped at the gap, a wait before the first
+frame is dropped, a 1.6-interval frame is `late`, a 2.5-interval one is `idle`,
+the window closes at two seconds, the totals reset, and the printed line. They
+run without a device: `rustc --edition 2024 --test src/frame_report.rs`.
 
 ---
 
