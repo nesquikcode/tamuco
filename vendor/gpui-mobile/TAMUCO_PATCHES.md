@@ -280,27 +280,37 @@ watchdog (two intervals) and of the loop's backstop sleep, so on a 120 Hz panel
 both were four vsyncs long, and the clock fallback would have capped the loop
 at 60.
 
+The first device log of the new instrumentation also showed that an averaged
+estimate of the panel's interval cannot work (30, 40, 60 and 120 Hz inside a
+second): see the `frame_source` section below.
+
 ## Changes: the loop's own numbers and the real refresh rate
 
 ### `src/frame_report.rs` (new)
 
 - `FrameReport` keeps `tick` (the wall time inside `request_frame()`), `gap`
-  (from the end of the previous tick to the start of this one), their maxima
-  and the frame count, and closes a two-second window like the renderer's
-  summary does. `Display` prints one line:
-  `gpui-mobile frame loop frames=... tick=... tick_max=... gap=... gap_max=...`.
+  (from the end of the previous tick to the start of this one), their maxima,
+  the frame count and a cadence split, and closes a two-second window like the
+  renderer's summary does. `Display` prints one line:
+  `gpui-mobile frame loop frames=... tick=... tick_max=... gap=... gap_max=... cadence=on/late/idle`.
+- Cadence classifies each frame's `tick + gap` against the pacer's interval:
+  one interval is on time, up to 2.5 is one skipped vsync, more is a frame the
+  app did not request. Without it a mean gap of 5 ms cannot be told apart from
+  "every third frame late", and an idle window reads as a missed deadline.
 - The gap is measured to the tick's *start* (`now - tick`), so the time a draw
   takes never lands in a gap: a slow frame shows up in `tick`, a frame that
   missed its vsync shows up as a `gap` one interval too long.
-- Five tests: the first frame has no gap, a long tick shortens the gap instead
-  of making it negative, the window closes at two seconds, the totals reset,
-  and the printed line. `rustc --edition 2024 --test src/frame_report.rs`.
+- Six tests: the first frame has no gap, a long tick shortens the gap instead
+  of making it negative, a 1.6-interval frame is `late`, a 2.5-interval frame
+  is `idle`, the window closes at two seconds, the totals reset, and the
+  printed line. `rustc --edition 2024 --test src/frame_report.rs`.
 
 ### `src/android/jni.rs`
 
 - The render branch wraps `win.request_frame()` in `Instant::now()` and feeds
-  the elapsed time to `frame_report::record`, logging the summary when the
-  window closes. No behaviour change, one line every two seconds.
+  the elapsed time and the pacer's interval to `frame_report::record`,
+  logging the summary when the window closes. No behaviour change, one line
+  every two seconds.
 
 ### `src/frame_pacer.rs`
 
@@ -311,21 +321,25 @@ at 60.
 - Tests: `a_faster_panel_tightens_the_backstop_and_the_watchdog` (an 8.3 ms
   interval makes both timers 16.7 ms instead of 32),
   `an_implausible_interval_is_ignored` and
-  `the_clock_fallback_uses_the_adopted_interval`. 13 tests in the file.
+  `the_clock_fallback_uses_the_adopted_interval`. 17 tests in the file.
 
 ### `src/android/frame_source.rs`
 
 - `REFRESH_INTERVAL` → `DEFAULT_REFRESH_INTERVAL`: the value the pacer starts
   with, not the value it keeps.
-- `on_vsync` now reads the choreographer's frame time. `record_vsync` averages
-  the deltas between consecutive callbacks (`VSYNC_INTERVAL_NANOS`, weight
-  1/8, about eight vsyncs to settle) and restarts the average when a gap falls
-  outside 4-50 ms: an idle stretch between animations or a rate switch, not a
-  rate.
-- `with_pacer` adopts the average with `pacer.set_interval` when a frame is
+- `on_vsync` now reads the choreographer's frame time and feeds it to a
+  `Mutex<RefreshSamples>` (`frame_pacer.rs`): the last eight plausible deltas,
+  estimate = the smallest. Averaging them was the first version and the first
+  device log refuted it — 30.2, 39.9, 60.0 and 119.6 Hz within two seconds —
+  because our posts land on frame boundaries, so a skipped vsync shows up as a
+  second-interval delta. The minimum is the only one that is one vsync.
+- `with_pacer` adopts the estimate with `pacer.set_interval` when a frame is
   due, and logs a change of a tenth or more, so the device log says which rate
   the pacer believes in:
-  `frame_source: display refresh 8.35 ms (119.7 Hz)`.
+  `frame_source: display refresh 8.36 ms (119.6 Hz)`.
+- `interval()` exposes the pacer's current interval without consuming
+  `FRAME_DUE` (`with_pacer` would mark a frame due outside `take_frame`) for
+  the loop's cadence report.
 
 ## What is not verifiable here
 
@@ -335,9 +349,11 @@ the existing on-device telemetry; the patch's effect (28 fps -> 60 fps and the
 tests cover the pacer state machine, the frame report, the Back/IME decision
 function and the pinch tracker (`rustc --edition 2024 --test
 src/frame_pacer.rs`, `src/frame_report.rs` and `src/pinch.rs` keep those tests
-runnable without an Android toolchain); the refresh-rate line and the tick/gap
-summary need one device run each to prove that the choreographer's timestamps
-and `request_frame()` really bracket what the comments claim. The IME
+runnable without an Android toolchain); the refresh-rate line has been read on
+the device — it is what showed that the first, averaged estimate was measuring
+how fast the app drew rather than the panel — while the tick/gap/cadence split
+still needs a read on the two hot screens to prove that `request_frame()`
+really brackets what the comments claim. The IME
 visibility signal itself
 (`WindowInsets.Type.ime()`, and the API 26-29 visible-frame fallback), the
 synthesized pinch on a real pair of fingers (including that a pure twist does

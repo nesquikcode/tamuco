@@ -1019,9 +1019,13 @@ pub fn run_event_loop(app: &AndroidApp) {
                     }
                     // Tamuco: the renderer's `other` mixes the pacer's wait
                     // with layout and prepaint, which it cannot see. Report
-                    // the tick and the gap between ticks so a device log can
-                    // split them (see `gpui-mobile`'s `frame_report`).
-                    if let Some(report) = crate::frame_report::record(tick_started.elapsed()) {
+                    // the tick, the gap between ticks and the cadence against
+                    // the pacer's interval so a device log can split them (see
+                    // `gpui-mobile`'s `frame_report`).
+                    let interval = super::frame_source::interval();
+                    if let Some(report) =
+                        crate::frame_report::record(tick_started.elapsed(), interval)
+                    {
                         log::info!("{report}");
                     }
 

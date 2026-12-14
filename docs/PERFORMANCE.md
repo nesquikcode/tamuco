@@ -81,14 +81,15 @@ Items marked **[measure]** need a device trace before we change behaviour.
     see** (section 7.20). `other` — the interval minus acquire/render/present —
     is the largest term on every 120 Hz screen and mixes GPUI's layout and
     prepaint with the pacer's idle wait. `gpui-mobile` measures the tick inside
-    `request_frame()` and the gap between ticks and logs both every two seconds,
-    so the same device log says whether the budget went to the client, to the
-    loop or to waiting.
+    `request_frame()` and the gap between ticks and logs both, plus a cadence
+    split (on time / one vsync late / not requested), every two seconds, so the
+    same device log says whether the budget went to the client, to the loop or
+    to waiting.
 13. **The pacer now uses the panel's real rate** (section 7.21). The 16.667 ms
     constant was also the unit of the watchdog and of the loop's backstop: on
     this 120 Hz panel a dropped callback took four vsyncs to recover and the
     clock fallback would have capped the loop at 60. The choreographer's frame
-    times are averaged into the actual interval and adopted by the pacer.
+    times are sampled into the actual interval and adopted by the pacer.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -1475,9 +1476,9 @@ records, for every frame the loop draws:
 - `gap`, the time from the end of the previous tick to the start of this one —
   the vsync wait plus the loop's own work;
 
-and logs a two-second summary (`frames= tick= tick_max= gap= gap_max=`), the
-same window the renderer's summary uses, so the two lines describe the same
-stretch of time:
+and logs a two-second summary (`frames= tick= tick_max= gap= gap_max=
+cadence=`), the same window the renderer's summary uses, so the two lines
+describe the same stretch of time:
 
 ```text
 layout + prepaint + paint = tick - (acquire + render + present)
@@ -1487,10 +1488,37 @@ A screen that misses its vsync now says which side it lost the frame on: a
 `tick` over the interval is the client, a `gap` one interval too long is the
 wait, and a `tick` whose measured parts do not add up is the renderer.
 
-Tests: `frame_report`'s five tests pin the arithmetic — the first frame has no
-gap, a long tick shortens the gap instead of making it negative, the window
-closes at two seconds, the totals reset, and the printed line. They run without
-a device: `rustc --edition 2024 --test src/frame_report.rs`.
+The mean gap alone cannot separate a met deadline from a missed one — 5 ms is
+one skipped vsync at 120 Hz and 2.5 idle intervals at 60 — so every frame is
+also classified by its `tick + gap` (start to start) against the pacer's
+interval: `cadence=on/late/idle`, where `on` is one interval, `late` is one
+extra vsync, and `idle` is a frame the app did not request per interval. An
+`idle`-heavy window is why `fps` from the renderer's summary can read 84 on a
+screen that is drawing every frame it asks for.
+
+First read from the test device (startup, then a settled chat list):
+
+| term | ms per frame |
+| --- | --- |
+| `tick` | 6.51 |
+| — `acquire` | 0.10 |
+| — `render` | 1.07 |
+| — `present` | 0.90 |
+| — layout + prepaint + paint | 4.44 |
+| `gap` | 5.36 |
+| interval | 11.92 |
+
+The client's own work is the largest term inside the vsync, twice the
+renderer's; the second window also logged `gap_max=469.06ms`, half a second in
+which the app wanted no frame, which is exactly the case the cadence split
+exists for. At 84 fps mean that window was not missing 30% of its deadlines —
+that number has to be read next to `cadence`.
+
+Tests: `frame_report`'s six tests pin the arithmetic and the classification —
+the first frame has no gap, a long tick shortens the gap instead of making it
+negative, a 1.6-interval frame is `late`, a 2.5-interval one is `idle`, the
+window closes at two seconds, the totals reset, and the printed line. They run
+without a device: `rustc --edition 2024 --test src/frame_report.rs`.
 
 ---
 
@@ -1503,25 +1531,40 @@ panel that made the watchdog wait four vsyncs before recovering a dropped
 callback, and it would have capped the clock fallback at 60.
 
 The choreographer already knows the rate: `AChoreographer` hands each callback
-its frame time, and consecutive callbacks are one refresh interval apart.
-`frame_source` now averages those deltas (EMA, weight 1/8, ~66 ms to settle at
-120 Hz) and the pacer adopts the result the next time a frame is due
-(`FramePacer::set_interval`). A gap outside 4-50 ms is the app idling between
-animations or the display switching rate, not a rate: the average restarts and
-the pacer ignores out-of-range samples. A rate change is logged once, so a
-device log says what the pacer believes:
+its frame time, and consecutive callbacks are some number of refresh intervals
+apart. The first version averaged those deltas (EMA, weight 1/8, ~66 ms to
+settle at 120 Hz), and the first device log showed why that cannot work:
 
 ```text
-frame_source: display refresh 8.35 ms (119.7 Hz)
+frame_source: display refresh 8.36 ms (119.6 Hz)
+frame_source: display refresh 33.11 ms (30.2 Hz)
+frame_source: display refresh 8.33 ms (120.0 Hz)
+frame_source: display refresh 16.67 ms (60.0 Hz)
+frame_source: display refresh 25.08 ms (39.9 Hz)
+```
+
+Our own posts are what move that clock, and a post always lands on a frame
+boundary, so the deltas are whole multiples of the panel's interval — 8.3,
+16.7, 25.0, 33.3 ms here. Their average measures how fast the app happened to
+draw, not the panel. The one sample that is always one vsync is the smallest,
+so `RefreshSamples` keeps the last eight deltas and the pacer adopts their
+minimum. Eight is long enough for a real rate change to rotate the old minimum
+out (66 ms at 120 Hz) and short enough not to lag a display switch. A delta
+outside 4-50 ms is the app idling between animations or a rate the fallback
+could not follow: the window is cleared rather than averaged across the gap. A
+rate change is logged once, so a device log says what the pacer believes:
+
+```text
+frame_source: display refresh 8.36 ms (119.6 Hz)
 ```
 
 Exact by construction — the interval feeds two timers and both want the
-display's real rate. Tests: `a_faster_panel_tightens_the_backstop_and_the_watchdog`
-(an 8.3 ms interval makes the backstop and the watchdog 16.7 ms instead of
-32 ms), `an_implausible_interval_is_ignored`, and
-`the_clock_fallback_uses_the_adopted_interval`. `gpui-mobile` keeps them
-runnable without a device: `rustc --edition 2024 --test src/frame_pacer.rs`
-(13 tests).
+display's real rate. Tests: `a_skipped_vsync_does_not_slow_the_estimate`
+(deltas of 1, 2 and 3 vsyncs estimate 8.3 ms),
+`a_slower_panel_rotates_the_old_minimum_out`, `an_idle_gap_forgets_the_samples`
+and `a_faster_panel_tightens_the_backstop_and_the_watchdog`. `gpui-mobile`
+keeps them runnable without a device: `rustc --edition 2024 --test
+src/frame_pacer.rs` (17 tests).
 
 ---
 
@@ -1535,9 +1578,11 @@ runnable without a device: `rustc --edition 2024 --test src/frame_pacer.rs`
   `frame_report.rs` measures the tick (`request_frame()`: layout, prepaint,
   paint, acquire, encode, present) and the gap between ticks (vsync wait,
   `poll_events`, tasks, input) and logs both every two seconds, so `other` is
-  now split into what the client did and what the loop did. The timeout handed
-  to `ALooper_pollOnce` turned out to be the wrong number to want: it is the
-  *upper bound* on the wait, while the measured gap is the wait itself.
+  now split into what the client did and what the loop did. A cadence split
+  (on time / one vsync late / not requested) keeps an idle window from reading
+  as a missed deadline. The timeout handed to `ALooper_pollOnce` turned out to
+  be the wrong number to want: it is the *upper bound* on the wait, while the
+  measured gap is the wait itself.
 - **Done:** `probe_scene` in the frame summary — per-kind instance counts and
   covered device pixels (quads, shadows with their blur margin, paths with
   vertex count, mono/subpixel/polychrome sprites) for the same frame that
@@ -1654,9 +1699,12 @@ runnable without a device: `rustc --edition 2024 --test src/frame_pacer.rs`
   pacer tests. **Deferred: needs on-device verification of the tail, so it was
   not landed without a device.**
 - **Done (§7.21):** the real refresh rate. The choreographer's frame times are
-  averaged (EMA, 1/8) and adopted by the pacer through `set_interval`, so the
-  watchdog and the clock fallback count in the panel's interval (8.3 ms here,
-  not 16.7). Out-of-range gaps restart the average instead of dragging it.
+  sampled and the smallest of the last eight deltas (the only one that is one
+  vsync) is adopted by the pacer through `set_interval`, so the watchdog and
+  the clock fallback count in the panel's interval (8.3 ms here, not 16.7).
+  Averaging the deltas did not survive the first device log: it printed 30, 40,
+  60 and 120 Hz within a second because a skipped vsync is a second delta.
+  Out-of-range gaps clear the window instead of dragging it.
   `AndroidDisplay::refresh_interval()` still returns `None`: the pacer reads
   the observed rate directly, so a second source would only be able to
   disagree with it. `HIGH_FRAME_RATE` stays in `window.rs`: it is the *request*

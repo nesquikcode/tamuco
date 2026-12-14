@@ -234,12 +234,93 @@ impl FramePacer {
     }
 }
 
+/// How many callback deltas the refresh estimate looks at.
+const REFRESH_SAMPLES: usize = 8;
+
+/// The display's refresh interval, sampled from the vsync callback's frame
+/// times.
+///
+/// The obvious estimate is the average of the deltas, and a device log showed
+/// why that is wrong: at 120 Hz it printed 30.2, 39.9, 60.0 and 119.6 Hz inside
+/// two seconds. Our own posts are what move the choreographer's clock, and a
+/// post always lands on a frame boundary, so consecutive callbacks are a whole
+/// number of vsyncs apart: 8.3, 16.7, 25.0, 33.3 ms on this panel. An average
+/// of those is a statement about how fast the app happened to be drawing, not
+/// about the panel.
+///
+/// The one sample that is always one vsync is the smallest, so the estimate is
+/// the minimum of the recent deltas. The window has to be long enough for a
+/// real rate change to rotate the old minimum out — eight callbacks, 66 ms at
+/// 120 Hz — and short enough that the pacer follows a display switch promptly.
+pub(crate) struct RefreshSamples {
+    /// The previous frame time in nanoseconds, `None` before the first.
+    last: Option<u64>,
+    /// The last [`REFRESH_SAMPLES`] plausible deltas, `0` for an empty slot.
+    recent: [u64; REFRESH_SAMPLES],
+    /// The slot the next delta goes to.
+    next: usize,
+}
+
+impl RefreshSamples {
+    pub(crate) const fn new() -> Self {
+        Self {
+            last: None,
+            recent: [0; REFRESH_SAMPLES],
+            next: 0,
+        }
+    }
+
+    /// Feeds one choreographer frame time (nanoseconds since boot) and returns
+    /// the estimate after the sample, if there is a plausible delta yet.
+    ///
+    /// A delta outside [`MIN_INTERVAL`]..=[`MAX_INTERVAL`] is not a display
+    /// rate: the app idled between two animations, or the panel is switching
+    /// to a rate the clock fallback could not follow. The window then starts
+    /// over, because the deltas on either side of the gap describe different
+    /// clocks.
+    pub(crate) fn record(&mut self, nanos: u64) -> Option<Duration> {
+        let previous = self.last.replace(nanos)?;
+        let delta = nanos.saturating_sub(previous);
+        if !(MIN_INTERVAL.as_nanos() as u64..=MAX_INTERVAL.as_nanos() as u64).contains(&delta) {
+            self.recent = [0; REFRESH_SAMPLES];
+            return None;
+        }
+        self.recent[self.next] = delta;
+        self.next = (self.next + 1) % REFRESH_SAMPLES;
+        self.estimate()
+    }
+
+    /// The smallest recent delta: the panel's interval, since every callback
+    /// arrives a whole number of intervals after the previous one.
+    pub(crate) fn estimate(&self) -> Option<Duration> {
+        self.recent
+            .iter()
+            .copied()
+            .filter(|&delta| delta > 0)
+            .min()
+            .map(Duration::from_nanos)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{cell::Cell, rc::Rc};
 
     const INTERVAL: Duration = Duration::from_millis(16);
+
+    /// One 120 Hz vsync interval in nanoseconds, the test device's panel.
+    const VSYNC_120: u64 = 8_333_000;
+
+    fn feed(samples: &mut RefreshSamples, deltas: &[u64]) -> Option<Duration> {
+        let mut time = 1_000_000;
+        let mut estimated = samples.record(time);
+        for &delta in deltas {
+            time += delta;
+            estimated = samples.record(time);
+        }
+        estimated
+    }
 
     /// A vsync pacer that has just drawn a frame at `now`, so the next
     /// demand is inside the interval and waits for a vsync.
@@ -494,5 +575,55 @@ mod tests {
             Some(Duration::from_micros(7_333)),
             "the fallback now waits 8.3 ms, not 16 ms, after the last frame"
         );
+    }
+
+    #[test]
+    fn a_skipped_vsync_does_not_slow_the_estimate() {
+        let mut samples = RefreshSamples::new();
+
+        // 1, then 2, then 3 vsyncs apart — the loop was drawing every second
+        // and third frame. Only the delta of one vsync says what the panel is.
+        let estimate = feed(&mut samples, &[VSYNC_120, 2 * VSYNC_120, 3 * VSYNC_120]);
+        assert_eq!(estimate, Some(Duration::from_nanos(VSYNC_120)));
+        assert_eq!(samples.estimate(), Some(Duration::from_nanos(VSYNC_120)));
+    }
+
+    #[test]
+    fn a_slower_panel_rotates_the_old_minimum_out() {
+        let mut samples = RefreshSamples::new();
+        feed(&mut samples, &[VSYNC_120]);
+        assert_eq!(samples.estimate(), Some(Duration::from_nanos(VSYNC_120)));
+
+        // The display switched to 60 Hz: every delta is now two of the old
+        // intervals. Once the window holds only those, the estimate follows.
+        let mut estimate = samples.estimate();
+        for _ in 0..REFRESH_SAMPLES {
+            estimate = feed(&mut samples, &[2 * VSYNC_120]);
+        }
+        assert_eq!(estimate, Some(Duration::from_nanos(2 * VSYNC_120)));
+    }
+
+    #[test]
+    fn an_idle_gap_forgets_the_samples() {
+        let mut samples = RefreshSamples::new();
+        feed(&mut samples, &[VSYNC_120]);
+
+        // 300 ms between callbacks is the app idling, not a 3.3 Hz display.
+        let time = 300_000_000;
+        assert_eq!(samples.record(time), None);
+        assert_eq!(samples.estimate(), None);
+    }
+
+    #[test]
+    fn an_implausible_delta_is_forgotten() {
+        let mut samples = RefreshSamples::new();
+        feed(&mut samples, &[VSYNC_120, VSYNC_120]);
+
+        // Faster than 240 Hz, then slower than 20 Hz: neither is a panel.
+        let mut time = 400_000_000;
+        assert_eq!(samples.record(time), None);
+        assert_eq!(samples.estimate(), None);
+        time += 1_000_000;
+        assert_eq!(samples.record(time), None, "1 ms is not a frame rate");
     }
 }

@@ -45,14 +45,14 @@ use std::{
     cell::RefCell,
     ptr,
     sync::{
-        OnceLock,
-        atomic::{AtomicBool, AtomicI64, AtomicPtr, Ordering},
+        Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicPtr, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
 };
 
-use crate::frame_pacer::{FramePacer, MAX_INTERVAL, MIN_INTERVAL};
+use crate::frame_pacer::{FramePacer, RefreshSamples};
 
 /// Longest the loop blocks with nothing due; a missed wakeup costs at most
 /// this much latency instead of a frozen app.
@@ -64,18 +64,10 @@ const IDLE_POLL_CAP: Duration = Duration::from_secs(1);
 /// makes both a little cautious until the first samples arrive.
 const DEFAULT_REFRESH_INTERVAL: Duration = Duration::from_micros(16_667);
 
-/// Spacing between vsync callbacks, as an exponentially weighted average in
-/// nanoseconds, or `0` before the first sample. Written by the vsync thread,
-/// read by the loop thread, adopted by the pacer when a frame is due.
-static VSYNC_INTERVAL_NANOS: AtomicI64 = AtomicI64::new(0);
-
-/// The previous callback's frame time in nanoseconds, or `-1`. The difference
-/// to the next one is the sample above.
-static LAST_VSYNC_NANOS: AtomicI64 = AtomicI64::new(-1);
-
-/// Weight of one sample in [`VSYNC_INTERVAL_NANOS`]: 1/8, so the average
-/// settles in about eight vsyncs (66 ms at 120 Hz, 133 ms at 60 Hz).
-const VSYNC_SAMPLE_WEIGHT: i64 = 8;
+/// Frame times from the vsync callback, turned into the panel's interval.
+/// Written by the vsync thread, read by the loop thread, adopted by the pacer
+/// when a frame is due.
+static VSYNC_SAMPLES: Mutex<RefreshSamples> = Mutex::new(RefreshSamples::new());
 
 thread_local! {
     /// The loop thread's pacer, installed by [`install`].
@@ -201,45 +193,38 @@ unsafe extern "C" fn on_vsync(
     wake_looper(&MAIN_LOOPER);
 }
 
-/// Feeds one choreographer timestamp into the refresh-interval average.
+/// Feeds one choreographer frame time into the refresh-interval samples.
 ///
-/// A gap outside [`MIN_INTERVAL`]..=[`MAX_INTERVAL`] is not a slower panel: it
-/// is the app idling between animations, or the display switching rate. The
-/// average then restarts, so the next pair of consecutive callbacks seeds the
-/// new rate instead of being smoothed against the old one.
+/// The estimate is the smallest recent delta, not an average: see
+/// [`RefreshSamples`]. A lock is enough here — one sample per frame, one read
+/// per drawn frame, and the critical section is a store index.
 fn record_vsync(nanos: i64) {
     if nanos <= 0 {
         return;
     }
-    let last = LAST_VSYNC_NANOS.swap(nanos, Ordering::AcqRel);
-    if last <= 0 {
-        return;
-    }
-    let delta = nanos - last;
-    if !(MIN_INTERVAL.as_nanos() as i64..=MAX_INTERVAL.as_nanos() as i64).contains(&delta) {
-        VSYNC_INTERVAL_NANOS.store(0, Ordering::Release);
-        return;
-    }
-    let previous = VSYNC_INTERVAL_NANOS.load(Ordering::Acquire);
-    let next = if previous <= 0 {
-        delta
-    } else {
-        previous + (delta - previous) / VSYNC_SAMPLE_WEIGHT
-    };
-    VSYNC_INTERVAL_NANOS.store(next, Ordering::Release);
+    let mut samples = VSYNC_SAMPLES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    samples.record(nanos as u64);
+}
+
+/// The panel's interval as the last callbacks measured it.
+fn observed_interval() -> Option<Duration> {
+    VSYNC_SAMPLES
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .estimate()
 }
 
 /// Moves the pacer onto the panel's observed rate once a callback has fired.
 ///
-/// The average keeps moving by a few microseconds after it has settled, so a
-/// rate change is logged (once, and only when it moves by a tenth) and the
-/// drift is not.
+/// The estimate moves by a few microseconds after it has settled, so a rate
+/// change is logged (once, and only when it moves by a tenth) and the drift is
+/// not.
 fn adopt_vsync_interval(pacer: &FramePacer) {
-    let nanos = VSYNC_INTERVAL_NANOS.load(Ordering::Acquire);
-    if nanos <= 0 {
+    let Some(interval) = observed_interval() else {
         return;
-    }
-    let interval = Duration::from_nanos(nanos as u64);
+    };
     let previous = pacer.interval();
     if !pacer.set_interval(interval) {
         return;
@@ -253,6 +238,18 @@ fn adopt_vsync_interval(pacer: &FramePacer) {
             1.0 / interval.as_secs_f64(),
         );
     }
+}
+
+/// The interval the pacer is pacing at, for the loop's cadence report.
+///
+/// Reads the pacer without handing it a vsync: [`with_pacer`] would consume
+/// `FRAME_DUE` and mark a frame due outside the loop's own `take_frame`.
+pub(crate) fn interval() -> Duration {
+    PACER.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .map_or(DEFAULT_REFRESH_INTERVAL, FramePacer::interval)
+    })
 }
 
 fn wake_looper(looper: &AtomicPtr<ndk_sys::ALooper>) {
