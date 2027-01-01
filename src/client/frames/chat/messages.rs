@@ -24,7 +24,7 @@ use crate::client::frames::main::{accepts_long_press, view_listener};
 use crate::client::links::{Link, LinkKind};
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
 use crate::client::theme::Theme;
-use crate::protocol::chat::{ClientChatMember, ClientMessage};
+use crate::protocol::chat::{ClientChat, ClientChatMember, ClientMessage};
 
 /// Break a run of same-author messages after this many milliseconds, so a nick
 /// is repeated when the conversation resumes after a pause.
@@ -47,12 +47,13 @@ pub(super) fn starts_message_group(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn message_list(
     theme: &Theme,
     chat_uuid: Uuid,
     messages: &Arc<Vec<ClientMessage>>,
-    pending: &[PendingMessage],
-    members: &[ClientChatMember],
+    pending: &Arc<Vec<PendingMessage>>,
+    chats: &Arc<Vec<ClientChat>>,
     history: &ChatHistoryStatus,
     list_state: &ListState,
     server_index: Option<usize>,
@@ -60,7 +61,7 @@ pub(super) fn message_list(
     max_message_width: f32,
     media_max_width: f32,
     message_font_size: f32,
-    audio_state: Option<&AudioUiState>,
+    audio_state: Option<&Arc<AudioUiState>>,
     slider_bounds: &SliderBounds,
     net: &Arc<NetState>,
     view: WeakEntity<MainView>,
@@ -75,12 +76,18 @@ pub(super) fn message_list(
     message_selection::begin_frame(chat_uuid);
     let theme = theme.clone();
     let messages = messages.clone();
-    let pending = pending.to_vec();
+    // The outbox, chat snapshot and audio snapshot are shared handles: the
+    // row closure lives as long as the frame's element tree, so it owns one
+    // `Arc` bump each instead of copying the vectors every frame.
+    let pending = pending.clone();
+    let chats = chats.clone();
     let history = history.clone();
     let audio_state = audio_state.cloned();
     let slider_bounds = slider_bounds.clone();
     let net = net.clone();
-    let members = members.to_vec();
+    // Members come from the frame's chat snapshot; resolving the chat once
+    // avoids copying the member list (and its strings) on every frame.
+    let chat_position = chats.iter().position(|chat| chat.uuid == chat_uuid);
     let gap = theme.metrics.small_spacing;
     // Message rows are separated by half the small gap: the nick and the
     // avatar already break a run, so the old full gap read as a blank line.
@@ -141,18 +148,22 @@ pub(super) fn message_list(
                 .and_then(|previous| messages.get(previous));
             let starts_group = starts_message_group(previous, message);
             new_group = starts_group && index > 0;
+            let members = chat_position
+                .and_then(|position| chats.get(position))
+                .map(|chat| &chat.members[..])
+                .unwrap_or(&[]);
             let row = message_row(
                 &theme,
                 chat_uuid,
                 message,
-                &members,
+                members,
                 server_index,
                 own_uuid,
                 starts_group,
                 max_message_width,
                 media_max_width,
                 message_font_size,
-                audio_state.as_ref(),
+                audio_state.as_deref(),
                 &slider_bounds,
                 net.as_ref(),
                 &view,
@@ -163,8 +174,11 @@ pub(super) fn message_list(
             // animate the whole history at once. Own messages are skipped
             // while the outbox row is on screen to avoid a blink on echo.
             if index == last_index && own_uuid != Some(message.uuid) {
-                fade_in_row(row, format!("message-{}-{}", chat_uuid, message.uuid))
-                    .into_any_element()
+                fade_in_row(
+                    row,
+                    row_element_id(RowIdKind::MessageFade, chat_uuid, message.uuid),
+                )
+                .into_any_element()
             } else {
                 row.into_any_element()
             }
@@ -186,13 +200,13 @@ pub(super) fn message_list(
                     max_message_width,
                     media_max_width,
                     message_font_size,
-                    audio_state.as_ref(),
+                    audio_state.as_deref(),
                     &slider_bounds,
                     net.as_ref(),
                     &view,
                     window,
                 ),
-                format!("pending-{}-{}", chat_uuid, message.client_msg_id),
+                row_element_id(RowIdKind::PendingFade, chat_uuid, message.client_msg_id),
             )
             .into_any_element()
         };
@@ -216,12 +230,62 @@ pub(super) fn message_list(
 
 /// Applies the shared message entrance animation: fade in and rise a few
 /// pixels. The element ID keeps the animation from replaying on every frame.
-fn fade_in_row(row: Div, id: String) -> impl IntoElement {
+fn fade_in_row(row: Div, id: SharedString) -> impl IntoElement {
     row.with_animation(
-        ElementId::Name(id.into()),
+        ElementId::Name(id),
         Animation::new(Duration::from_millis(180)).with_easing(ease_in_out),
         |row, progress| row.opacity(progress).mt(px((1.0 - progress) * 8.0)),
     )
+}
+
+/// Kinds of per-row element name that are formatted from UUIDs. Every one of
+/// them used to format two UUIDs again on each frame the row was built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum RowIdKind {
+    MessageFade,
+    PendingFade,
+    MessageText,
+    PendingText,
+    PendingSpinner,
+}
+
+/// Upper bound on the memoized row element ids. The visible list holds a few
+/// dozen rows; clearing only costs one format per id, never a visual change.
+pub(super) const ROW_ID_CACHE_CAPACITY: usize = 256;
+
+thread_local! {
+    static ROW_ELEMENT_IDS: RefCell<HashMap<(RowIdKind, Uuid, Uuid), SharedString>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Stable element name of a row part, formatted once per message and reused on
+/// every frame so the name and its animation identity stay identical across
+/// frames without formatting UUIDs per row per frame.
+pub(super) fn row_element_id(kind: RowIdKind, chat: Uuid, message: Uuid) -> SharedString {
+    ROW_ELEMENT_IDS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(id) = cache.get(&(kind, chat, message)) {
+            return id.clone();
+        }
+        if cache.len() >= ROW_ID_CACHE_CAPACITY {
+            cache.clear();
+        }
+        let id: SharedString = match kind {
+            RowIdKind::MessageFade => format!("message-{chat}-{message}").into(),
+            RowIdKind::PendingFade => format!("pending-{chat}-{message}").into(),
+            RowIdKind::MessageText => format!("message-text-{message}").into(),
+            RowIdKind::PendingText => format!("pending-text-{message}").into(),
+            RowIdKind::PendingSpinner => format!("pending-spinner-{message}").into(),
+        };
+        cache.insert((kind, chat, message), id.clone());
+        id
+    })
+}
+
+/// Test-only: number of memoized row element ids held on this thread.
+#[cfg(test)]
+pub(super) fn row_id_cache_len() -> usize {
+    ROW_ELEMENT_IDS.with(|cache| cache.borrow().len())
 }
 
 /// Measured geometry of a wrapped paragraph.
@@ -264,6 +328,49 @@ impl WrappedWidthKey {
             formatting_hash,
         }
     }
+
+    fn probe(&self) -> WrappedWidthProbe<'_> {
+        WrappedWidthProbe {
+            text: self.text.as_ref(),
+            font_size_bits: self.font_size_bits,
+            max_width_bits: self.max_width_bits,
+            font_id: self.font_id,
+            formatting_hash: self.formatting_hash,
+        }
+    }
+}
+
+/// Borrowed view of a width identity. Looking a row up with this borrows the
+/// row text instead of allocating a `SharedString` for the key first, so a
+/// cache hit costs no allocation at all.
+#[derive(Clone, Copy)]
+struct WrappedWidthProbe<'a> {
+    text: &'a str,
+    font_size_bits: u32,
+    max_width_bits: u32,
+    font_id: FontId,
+    formatting_hash: u64,
+}
+
+impl WrappedWidthProbe<'_> {
+    fn hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.text.hash(&mut hasher);
+        self.font_size_bits.hash(&mut hasher);
+        self.max_width_bits.hash(&mut hasher);
+        self.font_id.hash(&mut hasher);
+        self.formatting_hash.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn matches(&self, key: &WrappedWidthKey) -> bool {
+        key.font_size_bits == self.font_size_bits
+            && key.max_width_bits == self.max_width_bits
+            && key.font_id == self.font_id
+            && key.formatting_hash == self.formatting_hash
+            && key.text.as_ref() == self.text
+    }
 }
 
 /// Upper bound on the memoized widths. The visible list is a few dozen rows
@@ -276,26 +383,90 @@ pub(super) const WRAPPED_WIDTH_CACHE_CAPACITY: usize = 512;
 /// survive a frame for an element that is rebuilt), and every visible row is
 /// measured once or twice, so without this the same strings were shaped again
 /// on each frame of scrolling, typing or animation.
+///
+/// Buckets are keyed by the hash of the identity so the lookup can compare
+/// borrow-checked fields; two different texts that collide share a bucket and
+/// are told apart by [`WrappedWidthProbe::matches`].
 #[derive(Default)]
 pub(super) struct WrappedWidthCache {
-    widths: HashMap<WrappedWidthKey, WrappedText>,
+    entries: HashMap<u64, Vec<(WrappedWidthKey, WrappedText)>>,
+    len: usize,
 }
 
 impl WrappedWidthCache {
+    fn lookup(&self, probe: &WrappedWidthProbe<'_>) -> Option<WrappedText> {
+        let bucket = self.entries.get(&probe.hash())?;
+        bucket
+            .iter()
+            .find(|(key, _)| probe.matches(key))
+            .map(|(_, text)| *text)
+    }
+
+    #[cfg(test)]
     pub(super) fn get(&self, key: &WrappedWidthKey) -> Option<WrappedText> {
-        self.widths.get(key).copied()
+        self.lookup(&key.probe())
     }
 
     pub(super) fn insert(&mut self, key: WrappedWidthKey, text: WrappedText) {
-        if self.widths.len() >= WRAPPED_WIDTH_CACHE_CAPACITY {
-            self.widths.clear();
+        if self.len >= WRAPPED_WIDTH_CACHE_CAPACITY {
+            self.entries.clear();
+            self.len = 0;
         }
-        self.widths.insert(key, text);
+        let bucket = self.entries.entry(key.probe().hash()).or_default();
+        if let Some(entry) = bucket.iter_mut().find(|(existing, _)| *existing == key) {
+            entry.1 = text;
+            return;
+        }
+        bucket.push((key, text));
+        self.len += 1;
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.widths.len()
+        self.len
+    }
+}
+
+/// Test-only access to the bucket layout. A real 64-bit hash collision cannot
+/// be produced in a test, so these helpers place two distinct identities into
+/// one bucket the way a collision would and read them back through the same
+/// bucket scan `lookup` uses.
+#[cfg(test)]
+impl WrappedWidthCache {
+    /// Number of hash buckets holding entries. Smaller than `len()` only when
+    /// two identities share a bucket.
+    pub(super) fn bucket_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Appends `key` to the bucket `template` hashes to, bypassing the hash of
+    /// `key` itself. `key` must not already be in the cache.
+    pub(super) fn push_into_bucket_of(
+        &mut self,
+        template: &WrappedWidthKey,
+        key: WrappedWidthKey,
+        text: WrappedText,
+    ) {
+        self.entries
+            .entry(template.probe().hash())
+            .or_default()
+            .push((key, text));
+        self.len += 1;
+    }
+
+    /// Scans the bucket `template` hashes to for `key`, the lookup a colliding
+    /// identity would take.
+    pub(super) fn bucket_get(
+        &self,
+        template: &WrappedWidthKey,
+        key: &WrappedWidthKey,
+    ) -> Option<WrappedText> {
+        let probe = key.probe();
+        self.entries
+            .get(&template.probe().hash())?
+            .iter()
+            .find(|(stored, _)| probe.matches(stored))
+            .map(|(_, text)| *text)
     }
 }
 
@@ -313,39 +484,45 @@ thread_local! {
 /// the last row's width let the message timestamp share that row when it fits.
 ///
 /// `runs` must be the exact run list the bubble paints, so a bold or mono span
-/// wraps at the width it will actually occupy. `None` keeps the previous
-/// single-run path used by the nick, the timestamp and other plain labels.
+/// wraps at the width it will actually occupy, together with its run
+/// fingerprint (`runs_fingerprint`, computed once when the runs are built).
+/// `None` keeps the previous single-run path used by the nick, the timestamp
+/// and other plain labels.
 fn wrapped_text_metrics(
     window: &Window,
     text: &str,
     font_size: f32,
     max_width: f32,
-    runs: Option<&[TextRun]>,
+    runs: Option<(&[TextRun], u64)>,
 ) -> WrappedText {
     if text.is_empty() || max_width <= 0.0 {
         return WrappedText::default();
     }
 
-    let font_size = px(font_size.max(1.0));
+    let font_size = font_size.max(1.0);
     let style = window.text_style();
     let plain = style.to_run(text.len());
     let (run_slice, formatting_hash) = match runs {
-        Some(runs) => (runs, runs_fingerprint(runs)),
+        Some((runs, fingerprint)) => (runs, fingerprint),
         None => (std::slice::from_ref(&plain), 0),
     };
     let font_id = window.text_system().resolve_font(&plain.font);
-    let key = WrappedWidthKey::new(
-        SharedString::from(text.to_string()),
-        f32::from(font_size),
-        max_width,
+    // Probe the cache with borrowed text so a hit allocates nothing; the
+    // key's `SharedString` is created only when the row has to be measured.
+    let probe = WrappedWidthProbe {
+        text,
+        font_size_bits: font_size.to_bits(),
+        max_width_bits: max_width.to_bits(),
         font_id,
         formatting_hash,
-    );
-    if let Some(metrics) = WRAPPED_WIDTHS.with(|cache| cache.borrow().get(&key)) {
+    };
+    if let Some(metrics) = WRAPPED_WIDTHS.with(|cache| cache.borrow().lookup(&probe)) {
         return metrics;
     }
 
-    let metrics = measure_wrapped_text(window, text, run_slice, font_size, max_width);
+    let shared = SharedString::from(text);
+    let metrics = measure_wrapped_text(window, &shared, run_slice, px(font_size), max_width);
+    let key = WrappedWidthKey::new(shared, font_size, max_width, font_id, formatting_hash);
 
     WRAPPED_WIDTHS.with(|cache| cache.borrow_mut().insert(key, metrics));
     metrics
@@ -368,7 +545,7 @@ fn runs_fingerprint(runs: &[TextRun]) -> u64 {
 
 fn measure_wrapped_text(
     window: &Window,
-    text: &str,
+    text: &SharedString,
     runs: &[TextRun],
     font_size: Pixels,
     max_width: f32,
@@ -383,13 +560,11 @@ fn measure_wrapped_text(
     // Re-shaping at the measured width can break a row differently, so shrink
     // until the widest row stops moving. Widths never grow, so this converges.
     for _ in 0..4 {
-        let Ok(lines) = window.text_system().shape_text(
-            SharedString::from(text.to_string()),
-            font_size,
-            runs,
-            Some(px(width)),
-            None,
-        ) else {
+        let Ok(lines) =
+            window
+                .text_system()
+                .shape_text(text.clone(), font_size, runs, Some(px(width)), None)
+        else {
             return metrics;
         };
 
@@ -518,8 +693,12 @@ fn pending_row(
                 .text_size(px(message_font_size))
                 .text_color(theme.colors.text_primary.rgba())
                 .child(message_text(
-                    text,
-                    ElementId::Name(format!("pending-text-{}", message.client_msg_id).into()),
+                    SharedString::from(text),
+                    ElementId::Name(row_element_id(
+                        RowIdKind::PendingText,
+                        chat_uuid,
+                        message.client_msg_id,
+                    )),
                     chat_uuid,
                     message.client_msg_id,
                     prepared,
@@ -560,7 +739,7 @@ fn pending_row(
             .child(pending_spinner(
                 theme,
                 12.0,
-                format!("pending-spinner-{}", message.client_msg_id),
+                row_element_id(RowIdKind::PendingSpinner, chat_uuid, message.client_msg_id),
             ))
             .child(
                 div()
@@ -595,7 +774,7 @@ fn pending_row(
 /// the outbox for as long as the server is unreachable, and an uncapped
 /// spinner would then repaint the whole view at the display refresh rate
 /// forever.
-fn pending_spinner(theme: &Theme, size: f32, id: String) -> impl IntoElement {
+fn pending_spinner(theme: &Theme, size: f32, id: SharedString) -> impl IntoElement {
     let track = theme.colors.text_secondary.rgba();
     let spinner = canvas(
         |_, _, _| (),
@@ -610,7 +789,7 @@ fn pending_spinner(theme: &Theme, size: f32, id: String) -> impl IntoElement {
     .size(px(size));
 
     spinner.with_animation(
-        ElementId::Name(id.into()),
+        ElementId::Name(id),
         Animation::new(Duration::from_millis(800))
             .repeat()
             .with_max_fps(20.0),
@@ -708,19 +887,48 @@ fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity
     div().h(px(0.0))
 }
 
+/// Upper bound on the memoized time labels. A visible list holds a few dozen
+/// distinct timestamps; the extra room absorbs scrolling, and a full clear
+/// only costs one reformat per label.
+const TIME_LABEL_CACHE_CAPACITY: usize = 256;
+
+thread_local! {
+    static TIME_LABELS: RefCell<HashMap<u64, SharedString>> = RefCell::new(HashMap::new());
+}
+
 /// Local wall-clock time of a message as `HH:MM`. Conversion failures
 /// (for example a timestamp that does not fit in `i64`) hide the label.
-pub(super) fn message_time_label(sent_at: u64) -> String {
+///
+/// The formatted label is memoized per timestamp: a visible row asks for the
+/// same `sent_at` on every frame, and formatting through `jiff` (with a time
+/// zone conversion) costs far more than a cache hit.
+pub(super) fn message_time_label(sent_at: u64) -> SharedString {
+    TIME_LABELS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(label) = cache.get(&sent_at) {
+            return label.clone();
+        }
+        let label = format_time_label(sent_at);
+        if cache.len() >= TIME_LABEL_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(sent_at, label.clone());
+        label
+    })
+}
+
+fn format_time_label(sent_at: u64) -> SharedString {
     let Ok(millis) = i64::try_from(sent_at) else {
-        return String::new();
+        return SharedString::default();
     };
     let Ok(timestamp) = jiff::Timestamp::from_millisecond(millis) else {
-        return String::new();
+        return SharedString::default();
     };
-    timestamp
+    let label = timestamp
         .to_zoned_datetime(system_time_zone().clone())
         .strftime("%H:%M")
-        .to_string()
+        .to_string();
+    SharedString::from(label)
 }
 
 /// System time zone resolved once. `TimeZone::system()` runs a platform
@@ -778,7 +986,12 @@ pub(super) fn time_placement(
 }
 
 /// Timestamp label of one message, styled for the bubble it sits in.
-fn message_time_label_div(color: Rgba, font_size: f32, line_height: f32, label: String) -> Div {
+fn message_time_label_div(
+    color: Rgba,
+    font_size: f32,
+    line_height: f32,
+    label: SharedString,
+) -> Div {
     div()
         .flex_shrink_0()
         .line_height(px(line_height))
@@ -796,12 +1009,16 @@ fn message_time_label_div(color: Rgba, font_size: f32, line_height: f32, label: 
 struct PreparedText {
     runs: Vec<TextRun>,
     links: Vec<Link>,
+    /// Shaping fingerprint of `runs`, hashed once here so measuring the same
+    /// styled row on each frame does not rehash its runs again.
+    runs_fingerprint: u64,
 }
 
 impl PreparedText {
-    /// The run list for `wrapped_text_metrics`, if this text is styled at all.
-    fn metrics_runs(&self) -> Option<&[TextRun]> {
-        (!self.runs.is_empty()).then_some(self.runs.as_slice())
+    /// The run list and its fingerprint for `wrapped_text_metrics`, if this
+    /// text is styled at all.
+    fn metrics_runs(&self) -> Option<(&[TextRun], u64)> {
+        (!self.runs.is_empty()).then_some((self.runs.as_slice(), self.runs_fingerprint))
     }
 }
 
@@ -820,6 +1037,7 @@ fn prepare_text(
         return PreparedText {
             runs: Vec::new(),
             links,
+            runs_fingerprint: 0,
         };
     }
 
@@ -883,7 +1101,12 @@ fn prepare_text(
         runs.push(run);
     }
 
-    PreparedText { runs, links }
+    let runs_fingerprint = runs_fingerprint(&runs);
+    PreparedText {
+        runs,
+        links,
+        runs_fingerprint,
+    }
 }
 
 /// Applies bold, italic and mono to a run. The family is left alone unless the
@@ -914,7 +1137,7 @@ const MONO_FONT_FAMILY: &str = "Lilex";
 /// exposed to the row so a long press can map the finger to a word and paint
 /// the selection highlight under the glyphs.
 fn message_text(
-    text: &str,
+    text: SharedString,
     id: ElementId,
     chat_uuid: Uuid,
     message_uuid: Uuid,
@@ -923,19 +1146,22 @@ fn message_text(
     selection_color: Rgba,
     view: &WeakEntity<MainView>,
 ) -> AnyElement {
+    // The row shares one `SharedString` of the text between the styled element,
+    // the copy payload and the selection element; cloning the handle costs no
+    // allocation, so a row allocates its text payload once per frame.
     let styled = if prepared.runs.is_empty() {
-        StyledText::new(text.to_string())
+        StyledText::new(text.clone())
     } else {
-        StyledText::new(text.to_string()).with_runs(prepared.runs)
+        StyledText::new(text.clone()).with_runs(prepared.runs)
     };
     let tap_view = view.clone();
     let tap_layout = layout_out.clone();
-    let tap_text: SharedString = text.to_string().into();
+    let tap_text = text.clone();
     let mut element = SelectableMessageText::new(
         id,
         chat_uuid,
         message_uuid,
-        text.to_string(),
+        text,
         styled,
         selection_color,
         layout_out,
@@ -1155,10 +1381,14 @@ fn message_row(
     } else {
         theme.colors.accent.rgba().alpha(0.38)
     };
+    // One shared text payload per row: the bubble's styled text, the copy
+    // payload and the selection element all clone this handle instead of
+    // copying the string again on every frame.
+    let text_payload: SharedString = SharedString::from(text);
     if !text.is_empty() {
         let message_uuid = message.uuid;
         let view = view.clone();
-        let payload: SharedString = text.to_string().into();
+        let payload = text_payload.clone();
         let selection_text = payload.clone();
         let link_ranges: Vec<std::ops::Range<usize>> = prepared
             .links
@@ -1378,8 +1608,12 @@ fn message_row(
                         .text_size(px(message_font_size))
                         .text_color(text_color)
                         .child(message_text(
-                            text,
-                            ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                            text_payload,
+                            ElementId::Name(row_element_id(
+                                RowIdKind::MessageText,
+                                chat_uuid,
+                                message.uuid,
+                            )),
                             chat_uuid,
                             message.uuid,
                             prepared,
@@ -1419,8 +1653,12 @@ fn message_row(
                         .text_size(px(message_font_size))
                         .text_color(text_color)
                         .child(message_text(
-                            text,
-                            ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                            text_payload,
+                            ElementId::Name(row_element_id(
+                                RowIdKind::MessageText,
+                                chat_uuid,
+                                message.uuid,
+                            )),
                             chat_uuid,
                             message.uuid,
                             prepared,
@@ -1459,8 +1697,12 @@ fn message_row(
                 .text_size(px(message_font_size))
                 .text_color(text_color)
                 .child(message_text(
-                    text,
-                    ElementId::Name(format!("message-text-{}", message.uuid).into()),
+                    text_payload,
+                    ElementId::Name(row_element_id(
+                        RowIdKind::MessageText,
+                        chat_uuid,
+                        message.uuid,
+                    )),
                     chat_uuid,
                     message.uuid,
                     prepared,

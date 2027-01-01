@@ -400,9 +400,13 @@ fn pick_corner_radius_flat(center_to_point: vec2<f32>, radii: vec4<f32>) -> f32 
 }
 
 fn quad_sdf_impl(corner_center_to_point: vec2<f32>, corner_radius: f32) -> f32 {
-    if (corner_radius == 0.0) {
-        // Fast path for unrounded corners.
-        return max(corner_center_to_point.x, corner_center_to_point.y);
+    // Tamuco: for an unrounded corner, or for a point inside the inset quad
+    // (both components at most zero), the outside term `length(max(0, p))` is
+    // exactly zero and the inside term is `max(p)`, so the signed distance is
+    // `max(p) - corner_radius` without the `sqrt`. Subtracting a zero radius
+    // from `max(p)` leaves the unrounded value unchanged bit for bit.
+    if (corner_radius == 0.0 || (corner_center_to_point.x <= 0.0 && corner_center_to_point.y <= 0.0)) {
+        return max(corner_center_to_point.x, corner_center_to_point.y) - corner_radius;
     } else {
         // Signed distance of the point from a quad that is inset by corner_radius.
         // It is negative inside this quad, and positive outside.
@@ -655,6 +659,129 @@ fn vs_quad_solid(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index)
 @fragment
 fn fs_quad_solid(input: QuadSolidVarying) -> @location(0) vec4<f32> {
     return input.color;
+}
+
+// Tamuco: a rounded quad filled with a solid colour and with no border. The
+// general `fs_quad` reconstructs the gradient/pattern background and runs the
+// border branches on every covered pixel; for this shape the background is one
+// flat colour and the only pixels that need any arithmetic are the antialiasing
+// band around the rounded corners. The interior test and the borderless SDF
+// reduction below are transcribed from `fs_quad` (with `border_widths` all
+// zero, `reduced_border` is `(-0.5, -0.5)`), so every fragment evaluates the
+// same expression as the general shader and only the skipped work differs.
+struct QuadRoundedVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) color: vec4<f32>,
+    @location(1) @interpolate(flat) border_color: vec4<f32>,
+    @location(2) clip_distances: vec4<f32>,
+    // Packs `bounds.origin.xy` and `bounds.size.xy`.
+    @location(3) @interpolate(flat) bounds: vec4<f32>,
+    // Packs `top_left, top_right, bottom_right, bottom_left`.
+    @location(4) @interpolate(flat) corner_radii: vec4<f32>,
+}
+
+@vertex
+fn vs_quad_rounded(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadRoundedVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let quad = load_quad(instance_id);
+
+    var out = QuadRoundedVarying();
+    out.position = to_device_position(unit_vertex, quad.bounds);
+    out.color = hsla_to_rgba(quad.background.solid);
+    out.border_color = hsla_to_rgba(quad.border_color);
+    out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(
+        quad.corner_radii.top_left,
+        quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right,
+        quad.corner_radii.bottom_left,
+    );
+    return out;
+}
+
+@fragment
+fn fs_quad_rounded(input: QuadRoundedVarying) -> @location(0) vec4<f32> {
+    // Alpha clip first, since we don't have `clip_distance`.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
+    let background_color = input.color;
+    let bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    let corner_radii = Corners(
+        input.corner_radii.x,
+        input.corner_radii.y,
+        input.corner_radii.z,
+        input.corner_radii.w,
+    );
+    let size = bounds.size;
+    let half_size = size / 2.0;
+    let point = input.position.xy - bounds.origin;
+    let center_to_point = point - half_size;
+
+    // Fast path for the interior. A point at least `max_corner_radius + 1`
+    // inside every edge is at least one pixel inside the nearest rounded corner
+    // (corner_center_to_point <= -1) and further than the antialiasing band
+    // from every straight border, which is a subset of the general shader's
+    // `is_within_inner_straight_border && !is_near_rounded_corner` test. That
+    // test returns `blend_color(background_color, 1.0)`.
+    let max_corner = max(
+        max(input.corner_radii.x, input.corner_radii.y),
+        max(input.corner_radii.z, input.corner_radii.w),
+    );
+    let margin = vec2<f32>(max_corner + 1.0);
+    if (all(point >= margin) && all(point <= size - margin)) {
+        return blend_color(background_color, 1.0);
+    }
+
+    // Signed distance field threshold for inclusion of pixels. 0.5 is the
+    // minimum distance between the center of the pixel and the edge.
+    let antialias_threshold = 0.5;
+
+    // Radius of the nearest corner
+    let corner_radius = pick_corner_radius(center_to_point, corner_radii);
+
+    // Vector from the corner of the quad bounds to the point, after mirroring
+    // the point into the bottom right quadrant. Both components are <= 0.
+    let corner_to_point = abs(center_to_point) - half_size;
+
+    // Vector from the point to the center of the rounded corner's circle, also
+    // mirrored into bottom right quadrant.
+    let corner_center_to_point = corner_to_point + corner_radius;
+
+    // Signed distance of the point to the outside edge of the quad's border. It
+    // is positive outside this edge, and negative inside.
+    let outer_sdf = quad_sdf_impl(corner_center_to_point, corner_radius);
+
+    // Distance to the inside edge of a zero-width border, which `fs_quad`
+    // reduces with `reduced_border = (-0.5, -0.5)` to these three cases.
+    var inner_sdf = 0.0;
+    if (corner_center_to_point.x <= 0 || corner_center_to_point.y <= 0) {
+        // Fast path for straight borders.
+        inner_sdf = antialias_threshold - max(corner_to_point.x, corner_to_point.y);
+    } else if (corner_to_point.x > antialias_threshold || corner_to_point.y > antialias_threshold) {
+        // Fast path for points that must be outside the inner edge.
+        inner_sdf = -1.0;
+    } else {
+        // Fast path for a circular inner edge.
+        inner_sdf = antialias_threshold - outer_sdf;
+    }
+
+    // Negative when inside the border
+    let border_sdf = max(inner_sdf, outer_sdf);
+
+    var color = background_color;
+    if (border_sdf < antialias_threshold) {
+        // A zero-width border still mixes in `border_color` where the outer
+        // edge of a rounded corner is between 0 and the antialias threshold,
+        // so the general shader's blend is kept rather than assumed away.
+        let blended_border = over(background_color, input.border_color);
+        color = mix(background_color, blended_border,
+                    saturate(antialias_threshold - inner_sdf));
+    }
+
+    return blend_color(color, saturate(antialias_threshold - outer_sdf));
 }
 
 @fragment
@@ -1261,7 +1388,11 @@ fn vs_path(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) insta
 
 @fragment
 fn fs_path(input: PathVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.texture_coords);
+    // Tamuco: the path intermediate has a single mip level
+    // (`create_path_intermediate`), so an explicit level 0 is what implicit
+    // derivatives selected anyway and no derivatives are needed in the fragment
+    // stage.
+    let sample = textureSampleLevel(t_sprite, s_sprite, input.texture_coords, 0.0);
     return sample;
 }
 
@@ -1367,13 +1498,16 @@ fn vs_mono_sprite(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index
 
 @fragment
 fn fs_mono_sprite(input: MonoSpriteVarying) -> @location(0) vec4<f32> {
-    let sample = textureSample(t_sprite, s_sprite, input.tile_position).r;
-    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
-
-    // Alpha clip after using the derivatives.
+    // Tamuco: clip before sampling and sample an explicit level 0. The atlas
+    // has a single mip level (`wgpu_atlas.rs`), so level 0 is what implicit
+    // derivatives selected anyway; without the implicit sample the early
+    // return is safe (no derivatives in non-uniform control flow) and a glyph
+    // that is scrolled out of its content mask never samples the atlas.
     if (any(input.clip_distances < vec4<f32>(0.0))) {
         return vec4<f32>(0.0);
     }
+    let sample = textureSampleLevel(t_sprite, s_sprite, input.tile_position, 0.0).r;
+    let alpha_corrected = apply_contrast_and_gamma_correction(sample, input.color.rgb, gamma_params.grayscale_enhanced_contrast, gamma_params.gamma_ratios);
 
     return blend_color(input.color, alpha_corrected);
 }

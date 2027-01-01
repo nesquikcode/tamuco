@@ -169,15 +169,20 @@ impl Render for MainView {
         };
 
         // Outbox rows belong to the selected chat and sit after the confirmed
-        // messages in the virtualized list.
-        let pending: Vec<PendingMessage> = match (server_index, selected_chat_data) {
-            (Some(index), Some(chat)) => net
-                .pending_messages(index)
-                .into_iter()
-                .filter(|message| message.chat == chat.uuid)
-                .collect(),
-            _ => Vec::new(),
-        };
+        // messages in the virtualized list. `pending_messages` returns an owned
+        // copy, so the filtered snapshot is built once per frame and shared as
+        // an `Arc`: the row closure of the virtualized list outlives the frame,
+        // and capturing (cloning) the `Arc` costs a handle bump instead of
+        // copying the filtered vector again.
+        let pending: Arc<Vec<PendingMessage>> =
+            Arc::new(match (server_index, selected_chat_data) {
+                (Some(index), Some(chat)) => net
+                    .pending_messages(index)
+                    .into_iter()
+                    .filter(|message| message.chat == chat.uuid)
+                    .collect(),
+                _ => Vec::new(),
+            });
 
         // Keep the message list's cached row count in sync and load an older
         // page when the scroll handler reported that the history control is
@@ -185,7 +190,7 @@ impl Render for MainView {
         // reader's position.
         if let (Some(index), Some(chat)) = (server_index, selected_chat_data) {
             net.ensure_history(index, chat.uuid);
-            self.sync_message_list(chat.uuid, messages.as_slice(), &pending);
+            self.sync_message_list(chat.uuid, messages.as_slice(), pending.as_slice());
         } else {
             self.message_list_chat = None;
         }
@@ -204,15 +209,17 @@ impl Render for MainView {
         if let Some(player) = self.audio_player.as_mut() {
             player.sync();
         }
+        // Shared with the message list's row closure so the frame does not
+        // copy the player state (and its file hash) per row snapshot.
         let audio_state = self.audio_key.as_ref().and_then(|(server_index, sha256)| {
             let player = self.audio_player.as_ref()?;
-            Some(AudioUiState {
+            Some(Arc::new(AudioUiState {
                 server_index: *server_index,
                 sha256: sha256.clone(),
                 position: player.position(),
                 duration: player.duration(),
                 playing: player.is_playing(),
-            })
+            }))
         });
         self.sync_media_viewer(&net, now);
 
@@ -268,6 +275,7 @@ impl Render for MainView {
                 Some(chat) => chat::render(
                     &theme,
                     chat,
+                    &chats,
                     &messages,
                     &pending,
                     &history,
@@ -396,22 +404,22 @@ impl Render for MainView {
             );
 
         // Desktop always keeps the title bar. Vertically laid out screens give
-        // the active chat the full height; collapsing the bar's height with the
-        // slide keeps the layout from jumping when the pane covers the list.
+        // the active chat the full height and drop the bar once the chat fills
+        // the screen. The bar keeps a constant height for the whole slide:
+        // shrinking it with the tween changed the body's height on every
+        // animation frame, which re-laid out both panes (message list rows
+        // included) each frame. The final state is the same as before.
         if !mobile {
             root = root.child(topbar::render(&theme, window.is_maximized(), false, cx));
-        } else {
-            let bar_height = theme.metrics.top_bar_height * (1.0 - chat_slide).clamp(0.0, 1.0);
-            if bar_height > 0.5 {
-                root = root.child(
-                    div()
-                        .w_full()
-                        .h(px(bar_height))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .child(topbar::render(&theme, false, true, cx)),
-                );
-            }
+        } else if chat_slide < 1.0 {
+            root = root.child(
+                div()
+                    .w_full()
+                    .h(px(theme.metrics.top_bar_height))
+                    .flex_shrink_0()
+                    .overflow_hidden()
+                    .child(topbar::render(&theme, false, true, cx)),
+            );
         }
 
         let mut root = root

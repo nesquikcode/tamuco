@@ -9,11 +9,11 @@ use crate::client::config::WindowBackground;
 use crate::client::frames::main::{
     EditTarget, MainView, field_activate, field_context, field_drag,
 };
-use crate::client::theme::{Theme, parse_hex_color};
+use crate::client::theme::Theme;
 use crate::client::widgets::text_input::TextField;
 
 use super::page::info_row;
-use super::theme::{ThemeEditDraft, field_label};
+use super::theme::ThemeEditDraft;
 
 pub(super) fn appearance_body(
     config: &ClientConfig,
@@ -72,10 +72,9 @@ pub(super) fn appearance_body(
             );
         }
 
-        for index in 0..edit.rows.len() {
+        for (index, row) in edit.rows.iter().enumerate() {
             let focused = edit.focused == Some(index);
-            let (label, value) = edit.row(index).unwrap_or(("", ""));
-            let swatch = parse_hex_color(value).unwrap_or(theme.colors.text_muted.rgba());
+            let swatch = edit.swatch(index).unwrap_or(theme.colors.text_muted.rgba());
 
             body = body.child(
                 div()
@@ -89,7 +88,7 @@ pub(super) fn appearance_body(
                             .truncate()
                             .text_size(px(theme.metrics.small_font_size))
                             .text_color(theme.colors.text_secondary.rgba())
-                            .child(field_label(label)),
+                            .child(row.label.clone()),
                     )
                     .child(
                         div()
@@ -101,21 +100,16 @@ pub(super) fn appearance_body(
                             .bg(swatch),
                     )
                     .child(
-                        TextField::new(
-                            format!("theme-color-{index}"),
-                            theme,
-                            value.to_string(),
-                            "#RRGGBBAA",
-                        )
-                        .focused(focused)
-                        .editing(edit.cursor())
-                        .height(30.0)
-                        .font_size(theme.metrics.small_font_size)
-                        .padding(theme.metrics.small_spacing)
-                        .grow()
-                        .on_activate(field_activate(cx, EditTarget::ThemeColor(index)))
-                        .on_drag(field_drag(cx, EditTarget::ThemeColor(index)))
-                        .on_context(field_context(cx, EditTarget::ThemeColor(index))),
+                        TextField::new(row.field_id.clone(), theme, row.value.clone(), "#RRGGBBAA")
+                            .focused(focused)
+                            .editing(edit.cursor())
+                            .height(30.0)
+                            .font_size(theme.metrics.small_font_size)
+                            .padding(theme.metrics.small_spacing)
+                            .grow()
+                            .on_activate(field_activate(cx, EditTarget::ThemeColor(index)))
+                            .on_drag(field_drag(cx, EditTarget::ThemeColor(index)))
+                            .on_context(field_context(cx, EditTarget::ThemeColor(index))),
                     ),
             );
         }

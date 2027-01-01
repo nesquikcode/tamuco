@@ -9,8 +9,6 @@ use gpui::{
     TextLayout, Window, div, prelude::*, px,
 };
 
-use crate::client::theme::Theme;
-
 /// Maps a wrapped-layout byte index back to the character index the owning
 /// view stores in its [`TextCursor`](crate::client::widgets::text_edit::TextCursor).
 pub(super) fn wrapped_cursor_index(
@@ -56,18 +54,19 @@ pub(super) fn line_ranges(chars: &[char]) -> Vec<(usize, usize)> {
 }
 
 /// Renders one visual line with its share of the selection and the caret.
+/// `caret_at` carries the caret position and its element id only when the
+/// field is focused, so unfocused fields build no caret ids.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn text_line(
-    theme: &Theme,
+    caret_color: Rgba,
     font_size: f32,
-    caret_id: ElementId,
     masked: bool,
     text_color: Rgba,
     selection_color: Rgba,
     chars: &[char],
     line: (usize, usize),
     range: Range<usize>,
-    caret_at: Option<usize>,
+    caret_at: Option<(usize, ElementId)>,
 ) -> gpui::Div {
     let (start, end) = line;
     let sel_start = range.start.clamp(start, end);
@@ -84,8 +83,10 @@ pub(super) fn text_line(
     if sel_start > start {
         row = row.child(plain_segment(masked, &chars[start..sel_start], text_color));
     }
-    if caret_at == Some(sel_start) {
-        row = row.child(caret(theme, font_size, caret_id.clone()));
+    if let Some((at, id)) = caret_at.as_ref()
+        && *at == sel_start
+    {
+        row = row.child(caret(caret_color, font_size, id.clone()));
     }
     if sel_end > sel_start {
         row = row.child(
@@ -94,8 +95,11 @@ pub(super) fn text_line(
                 .bg(selection_color),
         );
     }
-    if sel_end > sel_start && caret_at == Some(sel_end) {
-        row = row.child(caret(theme, font_size, caret_id));
+    if sel_end > sel_start
+        && let Some((at, id)) = caret_at.as_ref()
+        && *at == sel_end
+    {
+        row = row.child(caret(caret_color, font_size, id.clone()));
     }
     if end > sel_end {
         row = row.child(plain_segment(masked, &chars[sel_end..end], text_color));
@@ -169,13 +173,13 @@ pub(super) fn cursor_index(
     end
 }
 
-pub(super) fn caret(theme: &Theme, font_size: f32, id: ElementId) -> gpui::AnyElement {
+pub(super) fn caret(color: Rgba, font_size: f32, id: ElementId) -> gpui::AnyElement {
     let caret = div()
         .flex_shrink_0()
         .w(px(1.0))
         .h(px(font_size + 4.0))
         .ml(px(1.0))
-        .bg(theme.colors.text_primary.rgba());
+        .bg(color);
 
     // Blinking schedules a repaint 12 times a second for as long as a field
     // is focused, which redraws the entire view (including the message list)

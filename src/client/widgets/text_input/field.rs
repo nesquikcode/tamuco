@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, DispatchPhase, ElementId, IntoElement, LongPressEvent, Modifiers, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderOnce, SharedString, StyledText,
+    MouseDownEvent, MouseMoveEvent, Pixels, Point, RenderOnce, Rgba, SharedString, StyledText,
     TextLayout, TextRun, TouchPhase, Window, canvas, div, prelude::*, px, rgba,
 };
 
@@ -77,12 +77,38 @@ impl Default for ContentTypes {
     }
 }
 
+/// Theme values a field paints with, copied when the field is built. A field
+/// is rebuilt every frame, so holding only these values avoids cloning the
+/// whole theme (name, every color string) for each field on each frame.
+#[derive(Clone, Copy)]
+struct FieldStyle {
+    text_primary: Rgba,
+    text_muted: Rgba,
+    selected: Rgba,
+    input: Rgba,
+    accent: Rgba,
+    divider: Rgba,
+}
+
+impl FieldStyle {
+    fn from_theme(theme: &Theme) -> Self {
+        Self {
+            text_primary: theme.colors.text_primary.rgba(),
+            text_muted: theme.colors.text_muted.rgba(),
+            selected: theme.colors.selected.rgba(),
+            input: theme.colors.input.rgba(),
+            accent: theme.colors.accent.rgba(),
+            divider: theme.colors.divider.rgba(),
+        }
+    }
+}
+
 /// A styled text field shared by the dialogs and the message input.
 #[derive(IntoElement)]
 pub struct TextField {
     id: ElementId,
     caret_prefix: SharedString,
-    theme: Theme,
+    style: FieldStyle,
     value: SharedString,
     placeholder: SharedString,
     focused: bool,
@@ -121,7 +147,7 @@ impl TextField {
         Self {
             id: ElementId::Name(id.clone()),
             caret_prefix: format!("{id}-caret").into(),
-            theme: theme.clone(),
+            style: FieldStyle::from_theme(theme),
             value: value.into(),
             placeholder: placeholder.into(),
             focused: false,
@@ -280,7 +306,7 @@ impl RenderOnce for TextField {
         let Self {
             id,
             caret_prefix,
-            theme,
+            style,
             value,
             placeholder,
             focused,
@@ -304,32 +330,28 @@ impl RenderOnce for TextField {
         } = self;
 
         let empty = value.is_empty();
-        let placeholder_color = theme.colors.text_muted.rgba();
+        let placeholder_color = style.text_muted;
         let text_color = if empty {
             placeholder_color
         } else {
-            theme.colors.text_primary.rgba()
+            style.text_primary
         };
-        let selection_color = theme.colors.selected.rgba();
+        let selection_color = style.selected;
         let line_height = font_size + 4.0;
 
         // A bare field paints no plate and only outlines itself while focused,
         // so the composer input blends into the chat background.
-        let background = if bare {
-            rgba(0x00000000)
-        } else {
-            theme.colors.input.rgba()
-        };
+        let background = if bare { rgba(0x00000000) } else { style.input };
         let outline = if bare {
             if focused {
-                theme.colors.accent.rgba()
+                style.accent
             } else {
                 rgba(0x00000000)
             }
         } else if focused {
-            theme.colors.accent.rgba()
+            style.accent
         } else {
-            theme.colors.divider.rgba()
+            style.divider
         };
 
         let mut field = div()
@@ -494,7 +516,11 @@ impl RenderOnce for TextField {
                 .min_w(px(0.0))
                 .whitespace_nowrap();
             if focused {
-                row = row.child(caret(&theme, font_size, caret_id(&caret_prefix, 0)));
+                row = row.child(caret(
+                    style.text_primary,
+                    font_size,
+                    caret_id(&caret_prefix, 0),
+                ));
             }
             row = row.child(div().min_w(px(0.0)).whitespace_nowrap().child(placeholder));
             // A multi-line field is taller than one line: center the placeholder
@@ -527,7 +553,7 @@ impl RenderOnce for TextField {
                             cursor,
                             focused,
                             selection_color,
-                            caret_color: theme.colors.text_primary.rgba(),
+                            caret_color: style.text_primary,
                             scroll: scroll.clone(),
                             viewport,
                             layout_out: wrapped_layout.clone(),
@@ -535,12 +561,14 @@ impl RenderOnce for TextField {
                 );
             } else if multiline {
                 for (line_ix, line) in line_ranges(&chars).into_iter().enumerate() {
+                    // Only the focused line needs a caret, and its element id
+                    // is formatted only then: unfocused fields in a list (the
+                    // theme editor) build no caret ids per frame.
                     let caret_at = (focused && cursor.cursor >= line.0 && cursor.cursor <= line.1)
-                        .then_some(cursor.cursor);
+                        .then(|| (cursor.cursor, caret_id(&caret_prefix, line_ix)));
                     area = area.child(text_line(
-                        &theme,
+                        style.text_primary,
                         font_size,
-                        caret_id(&caret_prefix, line_ix),
                         masked,
                         text_color,
                         selection_color,
@@ -551,11 +579,10 @@ impl RenderOnce for TextField {
                     ));
                 }
             } else {
-                let caret_at = focused.then_some(cursor.cursor);
+                let caret_at = focused.then(|| (cursor.cursor, caret_id(&caret_prefix, 0)));
                 area = area.child(text_line(
-                    &theme,
+                    style.text_primary,
                     font_size,
-                    caret_id(&caret_prefix, 0),
                     masked,
                     text_color,
                     selection_color,

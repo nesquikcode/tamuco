@@ -92,10 +92,10 @@ impl Theme {
         self.metrics.normalize();
 
         for (field, color) in self.colors.entries() {
-            if parse_hex_color(&color.0).is_none() {
+            if !color.is_valid() {
                 warnings.push(format!(
                     "theme color '{field}' is not valid hex: '{}'",
-                    color.0
+                    color.as_str()
                 ));
             }
         }
@@ -279,22 +279,56 @@ impl ThemeMetrics {
     }
 }
 
+/// Shown when a theme file holds a color that is not valid hex.
+const FALLBACK_COLOR: Rgba = Rgba {
+    r: 1.0,
+    g: 0.0,
+    b: 1.0,
+    a: 1.0,
+};
+
+/// A theme color keeps the hex text from the theme file and the parsed value
+/// next to it, so painting a frame never re-parses the string. Serializes as
+/// the plain hex string, exactly as before.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct HexColor(pub String);
+#[serde(from = "String", into = "String")]
+pub struct HexColor {
+    value: String,
+    rgba: Rgba,
+}
 
 impl HexColor {
     pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
+        let value = value.into();
+        let rgba = parse_hex_color(&value).unwrap_or(FALLBACK_COLOR);
+        Self { value, rgba }
     }
 
+    /// The hex text stored in the theme file (or typed in the editor).
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+
+    /// Whether the text parses as a color.
+    pub fn is_valid(&self) -> bool {
+        parse_hex_color(&self.value).is_some()
+    }
+
+    /// Parsed color, cached since the color was built.
     pub fn rgba(&self) -> Rgba {
-        parse_hex_color(&self.0).unwrap_or(Rgba {
-            r: 1.0,
-            g: 0.0,
-            b: 1.0,
-            a: 1.0,
-        })
+        self.rgba
+    }
+}
+
+impl From<String> for HexColor {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
+impl From<HexColor> for String {
+    fn from(color: HexColor) -> Self {
+        color.value
     }
 }
 
@@ -351,6 +385,10 @@ fn expand_nibble(value: &str) -> Option<u8> {
 mod tests {
     use super::*;
 
+    fn channels(color: Rgba) -> [f32; 4] {
+        [color.r, color.g, color.b, color.a]
+    }
+
     #[test]
     fn parses_hex_colors() {
         let color = parse_hex_color("#5865f2").unwrap();
@@ -362,5 +400,95 @@ mod tests {
         assert!(parse_hex_color("#fff").is_some());
         assert!(parse_hex_color("5865f280").is_some());
         assert!(parse_hex_color("nope").is_none());
+    }
+
+    #[test]
+    fn hex_color_keeps_its_text_and_parsed_semantics() {
+        // `HexColor` replaced a plain `String` wrapper, so its text, validity
+        // and painted color must stay exactly what `parse_hex_color` produced.
+        let inputs = [
+            "#5865f2",
+            "5865f280",
+            "#fff",
+            "#f008",
+            "#12345678",
+            " #123456 ",
+            "##fff",
+            "nope",
+            "",
+            "#12",
+            "#12345",
+        ];
+
+        for input in inputs {
+            let color = HexColor::new(input);
+            assert_eq!(color.as_str(), input, "text was rewritten for {input:?}");
+            assert_eq!(
+                color.is_valid(),
+                parse_hex_color(input).is_some(),
+                "validity differs for {input:?}"
+            );
+            let expected = parse_hex_color(input).unwrap_or(FALLBACK_COLOR);
+            assert_eq!(
+                channels(color.rgba()),
+                channels(expected),
+                "color differs for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hex_color_applies_the_alpha_digits() {
+        // Six-digit colors are opaque; a trailing alpha byte or nibble is kept.
+        let opaque = HexColor::new("#fff");
+        assert_eq!(opaque.rgba().a, 1.0);
+
+        let byte_alpha = HexColor::new("#ffffff80");
+        assert!((byte_alpha.rgba().a - 128.0 / 255.0).abs() < 1e-6);
+
+        let nibble_alpha = HexColor::new("#f008");
+        assert!((nibble_alpha.rgba().r - 1.0).abs() < 1e-6);
+        assert_eq!(nibble_alpha.rgba().g, 0.0);
+        assert_eq!(nibble_alpha.rgba().b, 0.0);
+        assert!((nibble_alpha.rgba().a - 136.0 / 255.0).abs() < 1e-6);
+
+        let invalid = HexColor::new("nope");
+        assert!(!invalid.is_valid());
+        assert_eq!(channels(invalid.rgba()), channels(FALLBACK_COLOR));
+    }
+
+    #[test]
+    fn hex_color_serializes_as_the_plain_hex_string() {
+        let color = HexColor::new("#5865f2");
+        let json = serde_json::to_string(&color).expect("serialize hex color");
+        assert_eq!(json, "\"#5865f2\"");
+
+        // Deserializing an existing theme file yields the same text and color.
+        let parsed: HexColor = serde_json::from_str("\"#5865f280\"").expect("parse hex color");
+        assert_eq!(parsed.as_str(), "#5865f280");
+        assert!(parsed.is_valid());
+        assert_eq!(
+            channels(parsed.rgba()),
+            channels(parse_hex_color("#5865f280").unwrap())
+        );
+
+        // An invalid color in the file is preserved verbatim for the editor and
+        // painted with the fallback, as it was before the parse cache.
+        let invalid: HexColor = serde_json::from_str("\"zzz\"").expect("parse invalid color");
+        assert_eq!(invalid.as_str(), "zzz");
+        assert!(!invalid.is_valid());
+        assert_eq!(channels(invalid.rgba()), channels(FALLBACK_COLOR));
+
+        let theme = Theme::default();
+        let raw = serde_json::to_string(&theme).expect("serialize theme");
+        let restored: Theme = serde_json::from_str(&raw).expect("parse theme");
+        assert_eq!(
+            restored.colors.chat_list.as_str(),
+            theme.colors.chat_list.as_str()
+        );
+        assert_eq!(
+            channels(restored.colors.chat_list.rgba()),
+            channels(theme.colors.chat_list.rgba())
+        );
     }
 }

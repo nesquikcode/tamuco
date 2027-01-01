@@ -1,6 +1,9 @@
 //! Messages, history pages, chat lists/previews, chat creation and the pending
 //! message outbox.
 
+use std::cell::RefCell;
+use std::sync::OnceLock;
+
 use crate::protocol::chat::ChatPreview;
 
 use super::*;
@@ -786,6 +789,51 @@ impl NetState {
             .cloned()
     }
 
+    /// Chat-list subtitle for one chat: `author: preview` of the stored
+    /// preview message, or `Нет сообщений` when there is none.
+    ///
+    /// The chat list redraws every visible row on every frame, and formatting
+    /// the subtitle allocated (`user_name`, `message_preview`, `format!`) per
+    /// row. The text is memoized instead and rebuilt only when the stored
+    /// preview message is replaced. The cache is per thread because rows are
+    /// built on the UI thread, so the lookup takes no extra lock; the message
+    /// is cloned only on a miss, after the previews lock is released.
+    pub fn chat_subtitle(&self, server_index: Option<usize>, chat: Uuid) -> Arc<str> {
+        let Some(server_index) = server_index else {
+            return no_messages_subtitle();
+        };
+
+        SUBTITLE_CACHE.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            let key = (server_index, chat);
+            let previews = self.chat_previews.lock().unwrap();
+            let current = previews.get(&key);
+            if let Some(entry) = cache.get(&key) {
+                if entry.matches(current) {
+                    return Arc::clone(&entry.text);
+                }
+            }
+            let source = current.cloned();
+            drop(previews);
+
+            let text: Arc<str> = match &source {
+                Some(message) => Arc::from(subtitle_text(message)),
+                None => no_messages_subtitle(),
+            };
+            if cache.len() >= SUBTITLE_CACHE_LIMIT {
+                cache.clear();
+            }
+            cache.insert(
+                key,
+                CachedSubtitle {
+                    source,
+                    text: Arc::clone(&text),
+                },
+            );
+            text
+        })
+    }
+
     pub(super) fn complete_message(
         &self,
         server_index: usize,
@@ -834,6 +882,67 @@ fn matches_pending_create(chat: &ClientChat, request: &ChatCreateRequest) -> boo
             .is_some_and(|value| value.eq_ignore_ascii_case(unique)),
         None => chat.name.trim() == request.name.trim(),
     }
+}
+
+/// How many chat subtitles one thread keeps before the cache is dropped. A
+/// bound only matters for a long session that cycles through many servers and
+/// chats; clearing just costs one re-format per row.
+const SUBTITLE_CACHE_LIMIT: usize = 4096;
+
+std::thread_local! {
+    /// Chat-list subtitles keyed by `(server index, chat uuid)`.
+    ///
+    /// GPUI builds list rows on the UI thread, so a per-thread map needs no
+    /// lock and the network workers keep writing `chat_previews` as before.
+    static SUBTITLE_CACHE: RefCell<HashMap<(usize, Uuid), CachedSubtitle>> =
+        RefCell::new(HashMap::new());
+}
+
+/// One memoized chat-list subtitle and the preview message it was built from.
+///
+/// `source` keeps the message's `Arc` fields alive, so pointer equality proves
+/// the stored message is still the one the text describes: a replaced message
+/// allocates new `Arc`s and cannot reuse a live address.
+struct CachedSubtitle {
+    source: Option<ClientMessage>,
+    text: Arc<str>,
+}
+
+impl CachedSubtitle {
+    /// Whether `current` is still the message this entry was built from.
+    fn matches(&self, current: Option<&ClientMessage>) -> bool {
+        match (&self.source, current) {
+            (None, None) => true,
+            (Some(cached), Some(message)) => {
+                cached.uuid == message.uuid
+                    && cached.sent_at == message.sent_at
+                    && Arc::ptr_eq(&cached.author, &message.author)
+                    && Arc::ptr_eq(&cached.content, &message.content)
+                    && Arc::ptr_eq(&cached.attachments, &message.attachments)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Subtitle of a chat without a preview message; shared so an empty chat
+/// neither allocates nor formats per frame.
+fn no_messages_subtitle() -> Arc<str> {
+    static NO_MESSAGES: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(NO_MESSAGES.get_or_init(|| Arc::from("Нет сообщений")))
+}
+
+/// Formats one chat-list subtitle: `author: preview`.
+///
+/// Same rules the chat list used inline: the author name comes from the
+/// message (`display::user_name`) and the preview is shared with OS
+/// notifications (`notifications::message_preview`).
+fn subtitle_text(message: &ClientMessage) -> String {
+    format!(
+        "{}: {}",
+        crate::client::display::user_name(Some(&message.author.text), message.uuid),
+        crate::client::notifications::message_preview(message)
+    )
 }
 
 /// Every stored digest referenced by a chat or one of its members.

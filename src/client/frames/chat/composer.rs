@@ -98,8 +98,8 @@ pub struct PendingAttachment {
 }
 
 /// Moves each attachment's displayed upload progress towards the value the
-/// server has acknowledged. Returns `true` while any animation still needs
-/// frames, so the view can request another one.
+/// server has acknowledged. Updates the stored tweens in place and returns
+/// nothing; the ring tile requests animation frames while its tween runs.
 pub fn sync_upload_animations(
     attachments: &mut [PendingAttachment],
     server_index: usize,
@@ -109,14 +109,20 @@ pub fn sync_upload_animations(
     let spec = AnimationSpec::new(UPLOAD_PROGRESS_DURATION, Easing::Linear);
 
     for attachment in attachments {
-        let target = if net.is_uploaded(server_index, &attachment.sha256) {
+        // A queued upload is the common case while the animation runs, and the
+        // progress query is the only one that neither allocates a key nor takes
+        // a second lock. A finished or failed upload has no queued job, so the
+        // progress query returns `None` and only then are the other two states
+        // read.
+        let target = if let Some(progress) = net.upload_progress(server_index, &attachment.sha256) {
+            progress
+        } else if net.is_uploaded(server_index, &attachment.sha256) {
             1.0
         } else if net.upload_error(server_index, &attachment.sha256).is_some() {
             // Keep the ring where it stopped; the failure overlay replaces it.
             attachment.upload.target()
         } else {
-            net.upload_progress(server_index, &attachment.sha256)
-                .unwrap_or(0.0)
+            0.0
         };
 
         attachment.upload.animate_to_with(target, now, spec);
@@ -752,6 +758,97 @@ fn photo_attachment(decoded: &image::DynamicImage, sha256: &str) -> Attachments 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::net::tests::{advance_upload, fail_upload, test_net};
+    use crate::protocol::FILE_CHUNK_SIZE;
+
+    /// A queued composer attachment backed by a real temp file, so the upload
+    /// job carries the same digest the file was hashed to.
+    fn queued_attachment(bytes: usize) -> (PathBuf, PendingAttachment) {
+        let path =
+            std::env::temp_dir().join(format!("tamuco-upload-anim-{}.bin", uuid::Uuid::new_v4()));
+        std::fs::write(&path, vec![3u8; bytes]).unwrap();
+        let attachment = pending_attachment(&path).expect("file should be attachable");
+        (path, attachment)
+    }
+
+    #[test]
+    fn upload_animation_follows_queued_progress_and_completion() {
+        let (path, attachment) = queued_attachment(FILE_CHUNK_SIZE + 5);
+        let sha256 = attachment.sha256.clone();
+        let net = test_net();
+        assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+
+        let mut attachments = [attachment];
+        let start = Instant::now();
+        // Queued with nothing acknowledged yet: the ring stays empty.
+        sync_upload_animations(&mut attachments, 0, &net, start);
+        assert_eq!(attachments[0].upload.target(), 0.0);
+
+        // Partially acknowledged: the ring animates to the reported fraction.
+        advance_upload(&net, 0, &sha256, FILE_CHUNK_SIZE as u64);
+        let progress = net
+            .upload_progress(0, &sha256)
+            .expect("a queued upload reports progress");
+        assert!(progress > 0.0 && progress < 1.0, "progress was {progress}");
+        sync_upload_animations(&mut attachments, 0, &net, start);
+        assert_eq!(attachments[0].upload.target(), progress);
+        let settled = attachments[0]
+            .upload
+            .value(start + UPLOAD_PROGRESS_DURATION);
+        assert_eq!(settled, progress);
+
+        // Stored: the job is gone, so the ring fills from the stored flag.
+        advance_upload(&net, 0, &sha256, 5);
+        assert!(net.is_uploaded(0, &sha256));
+        let done = start + 2 * UPLOAD_PROGRESS_DURATION;
+        sync_upload_animations(&mut attachments, 0, &net, done);
+        assert_eq!(attachments[0].upload.target(), 1.0);
+        assert_eq!(
+            attachments[0].upload.value(done + UPLOAD_PROGRESS_DURATION),
+            1.0
+        );
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_upload_keeps_the_ring_where_it_stopped() {
+        let (path, attachment) = queued_attachment(FILE_CHUNK_SIZE + 5);
+        let sha256 = attachment.sha256.clone();
+        let net = test_net();
+        assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+
+        let mut attachments = [attachment];
+        let start = Instant::now();
+        advance_upload(&net, 0, &sha256, FILE_CHUNK_SIZE as u64);
+        sync_upload_animations(&mut attachments, 0, &net, start);
+        let stopped = attachments[0].upload.target();
+        assert!(stopped > 0.0 && stopped < 1.0, "target was {stopped}");
+
+        // The failure overlay replaces the ring; the ring must not restart,
+        // drop to zero, or keep animating.
+        fail_upload(&net, 0, &sha256, "denied");
+        assert!(net.upload_error(0, &sha256).is_some());
+        let failed_at = start + UPLOAD_PROGRESS_DURATION;
+        sync_upload_animations(&mut attachments, 0, &net, failed_at);
+        assert_eq!(attachments[0].upload.target(), stopped);
+        assert_eq!(
+            attachments[0]
+                .upload
+                .value(failed_at + UPLOAD_PROGRESS_DURATION),
+            stopped
+        );
+        assert!(!attachments[0].upload.is_animating(failed_at));
+
+        // A file with no upload state at all settles at zero.
+        let (other_path, other) = queued_attachment(FILE_CHUNK_SIZE);
+        let mut unknown = [other];
+        sync_upload_animations(&mut unknown, 0, &net, start);
+        assert_eq!(unknown[0].upload.target(), 0.0);
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(other_path);
+    }
 
     #[test]
     fn composer_controls_are_shorter_and_rounder_than_dialog_fields() {

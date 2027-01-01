@@ -90,6 +90,16 @@ Items marked **[measure]** need a device trace before we change behaviour.
     this 120 Hz panel a dropped callback took four vsyncs to recover and the
     clock fallback would have capped the loop at 60. The choreographer's frame
     times are sampled into the actual interval and adopted by the pacer.
+14. **Rounded solid quads have their own pipeline, and the client caches its
+    per-frame work** (section 7.22). `fs_quad_rounded` is the zero-border
+    reduction of `fs_quad` for solid backgrounds with no border (`qcr`), and
+    the renderer now reuses its scratch buffers, dedupes pipeline/bind-group
+    state inside a pass and skips unchanged uniform writes. On the client,
+    modal panels keep a constant width while appearing (no per-frame re-wrap),
+    the mobile top bar keeps a constant height during the slide, `HexColor` /
+    `TextField` / theme-editor rows cache parsed values, the message list
+    memoizes wrapped widths, row ids and time labels, and the chat-list
+    subtitle is cached per chat. No device measurement for this batch yet.
 
 Recommended order: measure (section 7) → kill the path pass / MSAA cost
 (section 4) → fix per-frame client waste and virtualization (section 5) →
@@ -105,7 +115,7 @@ android_main (src/client/mobile.rs:90)
        ├─ frame_source: demand → AChoreographer → take_frame   (1 frame per vsync)
        ├─ platform.flush_main_thread_tasks()
        └─ win.request_frame() → GPUI frame callback
-            └─ MainView::render (src/client/frames/main.rs:3044)
+            └─ MainView::render (src/client/frames/main/render.rs:67)
                  ├─ clone config + theme, lock net, sync dialogs (per frame)
                  ├─ build one Div tree for the whole window
                  └─ request_animation_frame() while a tween runs
@@ -125,7 +135,9 @@ cache and the image/glyph atlases.
 ### Frame timing primitives
 
 - Animations are advanced from `render` and keep the clock alive by calling
-  `window.request_animation_frame()` (`src/client/frames/main.rs:3554-3560`).
+  `window.request_animation_frame()` (`src/client/frames/main/render.rs:856`;
+  per-widget canvases such as the upload ring call it from their paint
+  closure while a tween runs).
 - `animation.rs` is a pure tween; no timers, no independent clock.
 - On Android the platform layer turns that request into one `AChoreographer`
   callback and draws exactly one frame per callback
@@ -218,7 +230,7 @@ recreates the path/MSAA textures (`wgpu_renderer.rs:1047-1071`,
 animation (rotation, IME show/hide with `adjustResize`) produces a visible
 hitch. Keep it, but avoid resizing the surface for the keyboard when the client
 already shrinks its root by `keyboard_height`
-(`src/client/frames/main.rs:3180-3186`).
+(`src/client/frames/main/render.rs:232-233`, `src/client/keyboard.rs:28`).
 
 **P5. No frame timing.** ~~There is no instrumentation for render start, render
 duration, present duration, or dropped vsyncs.~~ Fixed: the renderer logs a
@@ -272,28 +284,40 @@ At 1080x2400 (2.59 M px), RGBA8:
 | path sprite composite (union of path bounds) | small |
 
 ≈ 100 MB per frame, every frame that contains one canvas icon, one spinner, the
-drawer arrow, the server pencil, the password eye, or an audio slider. Budget
+drawer arrow, the server pencil, a dialog chevron, or an audio slider. Budget
 phones have roughly 5-10 GB/s of achievable GPU bandwidth, so this pass alone
 can eat 10-20 ms. This matches the symptom: desktop fine, Android animations
 not.
 
-The client uses `canvas`/`PathBuilder` in:
+The client uses `canvas`/`PathBuilder` in (paths after the `frames/` module
+split):
 
-- `src/client/frames/menu.rs:400-409` — drawer back arrow
-- `src/client/frames/servers.rs:237-253` — server edit pencil
-- `src/client/frames/server_dialog.rs:512-524` — password eye
-- `src/client/frames/chat.rs:586-623` — pending spinner
-- `src/client/frames/chat.rs:1754-1760` — upload/download progress ring
-- `src/client/frames/chat.rs:1805-1823`, `1339-1350` — audio slider
-- `src/client/frames/chat.rs:1453-1458` — download progress ring
+- `src/client/widgets/icons.rs:16,48,78` — back arrow (drawer card, chat
+  header), "more" dots, pencil
+- `src/client/frames/servers.rs:266,297` — server list pencil, QR glyph
+- `src/client/frames/server_dialog/widgets.rs:22` — disclosure chevron
+- `src/client/frames/account_transfer.rs:322` — account-transfer QR code
+- `src/client/frames/menu/updates.rs:164` — update download arrow
+- `src/client/frames/settings/memory.rs:746,774` — memory page icons
+- `src/client/frames/chat/messages.rs:779` — pending spinner
+- `src/client/frames/chat/composer.rs:380,412,629` — send plane, attach clip,
+  upload progress ring
+- `src/client/frames/chat/attachments.rs:798,977,1149,1238` — audio transport
+  button, seek slider (path thumb), download ring
+- `src/client/frames/media_viewer/controls.rs:66,274,313` — close/play/volume/
+  rotate icons, video timeline slider
+
+Two more canvases paint nothing and emit no path vertices: the mobile chat-list
+drawer swipe surface (`chatlist.rs:224`) and the message selection listener
+(`chat/messages.rs:1400`) only register window gesture listeners.
 
 The drawer and the server/settings dialogs are exactly the screens whose
 appearance animations the user reports as slow, and each contains at least one
 of these.
 
-Caveat: the account, chat and recovery dialogs contain no canvas at all, and the
-empty chat list contains none either, so their appearance animations cannot be
-explained by this pass. That is evidence for a second, path-independent cost
+Caveat (as of that measurement): the account, chat and recovery dialogs
+contained no canvas at all, and the empty chat list contained none either, so
+their appearance animations cannot be explained by this pass. That is evidence for a second, path-independent cost
 (section 3.2: vsync/present, or otherwise unknown GPU work). The instrumentation
 in section 7 must separate the two before we decide how far to go with the patch.
 
@@ -322,9 +346,12 @@ Fixes, in increasing effort:
   (`div.rs` paints borders with `outline()`; no paths).
 - `.opacity()`: it only multiplies primitive colours
   (`gpui-pre/src/window.rs:4461-4477`); there is **no offscreen layer**.
-- Text shaping: two-frame cache keyed by text + font + runs
-  (`gpui-pre/src/text_system/line_layout.rs:478-595`); static text is not
-  reshaped per frame.
+- Text shaping: two-generation `LineLayoutCache` keyed by text + font + runs
+  (`gpui-pre/src/text_system/line_layout.rs:478-595`), so a layout survives one
+  frame boundary and static text is not reshaped per frame. It does **not**
+  help when the *wrap width* changes every frame (a tweened panel width), which
+  is why panels now keep a constant width during their appear animation (§7.22,
+  C1).
 - Avatar decoding: cached with a 2 s TTL (`src/client/avatar.rs:25-92`);
   `path_exists` uses the shared TTL cache (`src/client/path_cache.rs`).
 - Images referenced by path (`img(path)`) are resolved and cached by GPUI; the
@@ -343,18 +370,18 @@ including every animation frame.
 
 | work | location | cost |
 | --- | --- | --- |
-| deep clone of `ClientConfig` (servers, profile, warnings) | `main.rs:3054` | allocations |
-| deep clone of `Theme` | `main.rs:3055` | small |
-| `adopt_server_metadata`: clone servers again + `net.metadata()` per server | `main.rs:3053,1616-1658` | locks, clones |
-| `sync_recovery`: clone all registration requests | `main.rs:3068,1660-1661` | lock, clone |
-| `sync_chat_dialog` per frame | `main.rs:3077` | lock, clones |
-| `net.chats` / `net.messages` / `history_status` | `main.rs:3079-3109` | locks, `Arc` |
-| `net.ensure_history` (lock check) | `main.rs:3115` | lock |
-| `chat::sync_upload_animations` (all attachments) | `main.rs:3158-3165` | scan |
-| `audio_player.sync()` | `main.rs:3166-3168` | platform query |
-| chat list build (only visible rows now) | `chatlist.rs:66-160` | layout + paint |
-| message list build (only visible rows now) | `chat.rs:376-498` | layout + paint |
-| both mobile panes mounted during the slide | `main.rs:3198-3201` | 2x tree |
+| deep clone of `ClientConfig` (servers, profile, warnings) | `frames/main/render.rs:85` | allocations |
+| deep clone of `Theme` | `frames/main/render.rs:86` | small |
+| `adopt_server_metadata`: clone servers again + `net.metadata()` per server | `frames/main/render.rs:84`, `frames/main/state.rs:334` | locks, clones |
+| `sync_recovery`: clone all registration requests | `frames/main/render.rs:111`, `frames/main/state.rs:383` | lock, clone |
+| `sync_chat_dialog` per frame | `frames/main/render.rs:120`, `frames/main/chat_dialog_actions.rs:267` | lock, clones |
+| `net.chats` / `net.messages` / `history_status` | `frames/main/render.rs:139-168` | locks, `Arc` |
+| `net.ensure_history` (lock check) | `frames/main/render.rs:192` | lock |
+| `chat::sync_upload_animations` (all attachments) | `frames/main/render.rs:202-207`, `frames/chat/composer.rs:103` | scan |
+| `audio_player.sync()` | `frames/main/render.rs:209-211` | platform query |
+| chat list build (only visible rows now) | `chatlist.rs:17-104` | layout + paint |
+| message list build (only visible rows now) | `chat.rs:51-119` → `chat/messages.rs:51` | layout + paint |
+| both mobile panes mounted during the slide | `frames/main/render.rs:242-248, 300-358` | 2x tree |
 
 The clones and locks are microseconds each on a phone. They are not the reason
 an empty client stutters, but they are easy to remove and they add up on the
@@ -390,9 +417,10 @@ but it no longer affects per-frame cost.
 
 ### 5.3 Mobile transition mounts both panes
 
-`main.rs:3192-3201` intentionally keeps the chat list mounted under the chat
-pane while the slide runs, so the reveal does not show a blank frame. That
-doubles layout and paint during the exact 200 ms the user is watching. A cheap
+`frames/main/render.rs:242-248, 300-358` intentionally keeps the chat list
+mounted under the chat pane while the slide runs, so the reveal does not show a
+blank frame. That doubles layout and paint during the exact 200 ms the user is
+watching. A cheap
 alternative is to draw a filled `chat_list` rectangle behind the sliding pane
 and keep the list unmounted; the animation is short enough that the lack of
 detail is invisible, and the cost halves. Discuss before changing behaviour.
@@ -400,23 +428,27 @@ detail is invisible, and the cost halves. Discuss before changing behaviour.
 ### 5.4 Window background alpha 0
 
 `themes/Tamuco_Dark.json:4` has `"window_background": "#31333800"` and
-`main.rs:3305` paints it over the whole window. On desktop that is a blur
-experiment; on Android there is no blur, so the window is transparent. Besides
-the visual bug, the full-screen quad is blended instead of replacing. Android
-should ignore the alpha channel of `window_background` (or fall back to
-`colors.chat`).
+`frames/main/render.rs:360-366` paints it over the whole window on everything
+but Android. On desktop that is a blur experiment; on Android there is no blur,
+so the window is transparent. Besides the visual bug, the full-screen quad is
+blended instead of replacing. Android should ignore the alpha channel of
+`window_background` (or fall back to `colors.chat`).
 
 ### 5.5 Startup and configuration
 
 - Themes/config are loaded once (`src/client/app.rs:64-91`); not a per-frame
   problem.
 - The theme editor writes the theme file on every edit
-  (`src/client/frames/settings.rs:141-149`) and calls `cx.set_global` +
-  `cx.notify`. That is an edit-time cost, not animation.
+  (`src/client/frames/main/settings_actions.rs:188-207`, `apply_theme_edit`;
+  editor state in `frames/settings/theme.rs`) and calls `cx.set_global` +
+  `cx.notify`. That is an edit-time cost, not animation. The per-frame part of
+  the editor was reduced in §7.22 (C2): `ColorRow` precomputes its label and
+  field id and the swatch re-parses only when the row text changes.
 - `open_main_window` passes `window_background` from the config
   (`app.rs:117`), but the Android backend ignores it (always opaque). Hide the
-  control on Android is already done (`settings.rs:249-251`); also make the
-  Android startup force the opaque background.
+  control on Android is already done
+  (`frames/settings/appearance.rs:40-42`, desktop-gated `window_background_section`);
+  also make the Android startup force the opaque background.
 
 ### 5.6 Unconditional 500 ms full refresh
 
@@ -659,9 +691,10 @@ transparent background, so `border_r_1()` on a full-height panel costs a
 panel-sized quad for a 2.5-device-pixel line. The measured layers:
 
 - root background, 2.475M on every screen, always covered by the top bar and
-  the mounted pane (`main.rs:3392-3398`); **gone** (§7.3);
+  the mounted pane (`frames/main/render.rs:360-366` before the fix);
+  **gone** (§7.3);
 - chat rows repaint the panel colour under themselves, 19 × 1080 × 115 ≈ 2.36M
-  (`chatlist.rs:115-119`); **gone** (§7.3);
+  (`chatlist.rs`); **gone** (§7.3);
 - panel and drawer edges as full-element border quads, 2.1-2.3M each; **cut to
   their ring** by `prepare_quads` (border-only quads, §7.4 renderer) and the
   drawer edge is a 1 px child line (§7.3);
@@ -674,7 +707,7 @@ panel-sized quad for a 2.5-device-pixel line. The measured layers:
   the scrim is an absolute child painted under the opaque panel, so the covered
   part is overdrawn but never visible (§8 regression note);
 - on mobile, both panes stay mounted for the 200 ms slide, adding a whole chat
-  screen (`main.rs:3277,3355-3366`); **still open** (P3).
+  screen (`frames/main/render.rs:242-248`); **still open** (P3).
 
 `.occlude()` does not help: `div.rs:763-769` sets `HitboxBehavior::BlockMouse`,
 which feeds `hit_test` only (`window.rs:1172-1182`). And `content_mask` is a
@@ -717,16 +750,17 @@ area-independent part has to shrink for the theme screen to reach 60 fps.
 
 ### 7.3 Changes made from this data
 
-- The Android root background is gone (`main.rs:3392-3403`): the top bar and
+- The Android root background is gone (`frames/main/render.rs:360-366`, desktop
+  only now): the top bar and
   the mounted pane paint every pixel of the window, so the root quad was
   2.475M pixels of pure overdraw on every screen.
-- Chat rows paint a background only when selected (`chatlist.rs:115-121`); the
-  panel behind them already does.
+- Chat rows paint a background only when selected (`chatlist.rs`); the panel
+  behind them already does.
 - The chat-list and drawer edges are 1 px child lines instead of
-  `border_r_1()` (`chatlist.rs:163-183`, `menu.rs:143-166`), removing two
+  `border_r_1()` (`chatlist.rs:180-185`, `menu/drawer.rs:50-53`), removing two
   full-height border quads.
-- The drawer scrim starts at the panel's right edge (`menu.rs:176-196`), so it
-  no longer darkens the 908 device pixels the opaque panel covers.
+- The drawer scrim starts at the panel's right edge (`menu/drawer.rs:77-86`), so
+  it no longer darkens the 908 device pixels the opaque panel covers.
 - Every dialog and the settings page now dim only the strip outside their
   opaque centered panel (inset by the corner radius), matching the drawer
   (`settings/page.rs`, `servers.rs`, `account_dialog.rs`,
@@ -1578,6 +1612,169 @@ src/frame_pacer.rs` (17 tests).
 
 ---
 
+### 7.22 Round twenty: renderer fast path and client caches (December 2026)
+
+One batch across the vendored renderer and the client hot path. Neither half
+changes what is on screen: the renderer work is a new pipeline plus exact CPU
+cleanup, the client work removes per-frame allocations, per-frame re-layouts
+and repeated formatting. **No device measurement is attached to this round yet**
+(see the limits at the end); the next step is the same `probe_gpu` / `tick`
+round as §7.20-7.21.
+
+#### a) Renderer (`vendor/gpui-pre-wgpu`)
+
+Full diff notes live in `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md`
+("Rounded solid pipeline and per-frame CPU cleanup"). Summary:
+
+- **`quads_rounded` pipeline.** New `QuadRoundedVarying`, `vs_quad_rounded`
+  and `fs_quad_rounded` (`src/shaders.wgsl`), used by
+  `QuadKind::RoundedSolid`. `prepare_quads` routes `QuadClass::Rounded` here
+  when the quad has a solid background, **all border widths zero**, at least
+  one non-zero corner radius and any alpha (translucent boards and the AA ramp
+  still blend through the normal blend state). The fragment stage is the
+  zero-border reduction of `fs_quad`: same `outer_sdf`, same inner SDF cases,
+  same `border_sdf < 0.5` mix, the dash branch omitted because it is provably a
+  no-op for zero border widths. Bordered and gradient/pattern quads stay
+  `General`.
+- **Batching consequence.** `RoundedSolid` and `General` are different
+  pipelines, so interleaved rounded-solid and general quads sharing a scissor
+  now form separate draw runs instead of one `fs_quad` run. `PassState` still
+  dedupes the pipeline/bind groups where consecutive runs share them.
+- **Interior fast path only for large quads.** `fs_quad_rounded` clips first,
+  then returns the interior colour when the fragment is `max_corner_radius + 1`
+  inside every edge. The test can only hold for a quad larger than
+  `2 * (max_corner_radius + 1)` in both axes, so small pills and buttons
+  (height ≤ 2r + 2) correctly take the general corner SDF; they are not
+  accelerated by the shortcut, only by the cheaper pipeline.
+- **`quad_sdf_impl` without `sqrt` on interior points.** The
+  `corner_radius == 0` case and an interior point (both components inside the
+  inset quad) now return `max(p) - radius` directly. This also applies to the
+  sprites and shadows that share `quad_sdf_impl`.
+- **Sampling.** `fs_mono_sprite` clips against `clip_distances` before sampling
+  and uses `textureSampleLevel(..., 0.0)`; `fs_path` samples its single-mip
+  intermediate with `textureSampleLevel(..., 0.0)` as well (level 0 is what the
+  implicit sample chose; no derivatives in non-uniform control flow).
+- **Per-frame CPU cleanup** (`src/wgpu_renderer.rs`):
+  - `FrameScratch` on `WgpuRendererCore` reuses the working arrays, cover
+    vectors, quad/sprite masks and path vertices across frames;
+    `WgpuRendererCore::recycle` returns the frame's buffers from
+    `InstanceBindings`.
+  - `subtract` returns `SmallVec<[Bounds<ScaledPixels>; 4]>` (four bands at
+    most), removing the per-quad `Vec` allocation (`wgpu_renderer.rs:4020-4024`).
+  - `scene.batches()` is collected once per frame into a
+    `SmallVec<[PrimitiveBatch; 16]>` shared by bind-group preparation, the
+    batch loop and the root-fill test.
+  - `PassState` skips repeated `set_pipeline` / `set_bind_group` calls inside a
+    render pass and holds `Arc<wgpu::BindGroup>` per slot compared with
+    `Arc::ptr_eq`, so a transient bind group (a path batch's vertex binding or
+    the path intermediate texture) stays alive until replaced and a cached
+    address can never be reused for a different group.
+  - `draw_sprites` walks scissor runs inline (no `Vec` per sprite batch).
+  - `render_frame` compares `GlobalParams`/`GammaParams` bytes with the last
+    written ones and skips the three `queue.write_buffer` calls when viewport,
+    alpha mode and gamma are unchanged.
+  - `empty_instance_bind_group` is created lazily and dropped when the
+    instance buffer grows, so it never pins a replaced 2 MiB buffer.
+
+Tests: crate suite `cargo test --features test-support` in the vendored crate —
+62 passed on a Windows host. New tests
+`prepare_quads_routes_rounded_solids_to_the_rounded_pipeline` and
+`rounded_solid_bands_keep_their_original_bounds`; the existing naga validation
+tests compile the new entry points. The headless pixel-equivalence tests are
+`cfg(target_os = "linux")` and did **not** run here — a follow-up on Linux
+should compare a `RoundedSolid` scene against the same scene forced to
+`General` (alpha 1.0 and 0.5, a partial content mask, an overlapping later
+opaque quad, and a small pill that takes the general SDF path). Probe stays
+opt-in: `GPUI_FRAME_PROBE=once|repeat[:N]`, same counters (`qcr`/`qcb`/`qcg`,
+`qf`, `sq`, `probe_gpu`).
+
+#### b) Client (`src/client`)
+
+281 library tests pass; `cargo check --all-features` with `-D warnings` exits 0.
+Fourteen new unit tests cover the caches and invariants below.
+
+- **C3 — value caching in hot widgets.** `HexColor` (`theme.rs:292-330`) keeps
+  the hex text and the parsed `Rgba` side by side (`as_str` / `is_valid` /
+  `rgba`), so painting never re-parses a colour; serde still reads and writes a
+  plain hex string (`#[serde(from = "String", into = "String")]`).
+  `TextField` holds a `Copy` `FieldStyle` of six `Rgba` values
+  (`widgets/text_input/field.rs:80-104`) instead of cloning the `Theme` per
+  field per frame, and builds a caret element id only when the field is focused
+  (`field.rs:564-592`, `text_input/layout.rs:56-69`).
+- **C2 — theme editor rows.** `ColorRow` precomputes its `label` and
+  `field_id` (`frames/settings/theme.rs:31-36`); the swatch colour is cached
+  per row and re-parsed only when the row text changes
+  (`theme.rs:79-90`, test `swatch_cache_follows_the_row_text`).
+- **C1 — appear animations no longer tween the panel width.** Animating the
+  width changed `wrap_width` on every frame and missed the `LineLayoutCache`
+  for all text inside the panel. The panels now keep a constant width and
+  animate opacity plus a 14 px translate: `frames/settings/page.rs:44-71`,
+  `frames/chat_info.rs:117-144`, `frames/account_dialog.rs:48-73`,
+  `frames/account_transfer.rs:102-130`, `frames/chat_dialog.rs:101-264`,
+  `frames/recovery_dialog.rs:27-35`, `frames/server_dialog/render.rs:22-30`,
+  `frames/servers.rs:24-32` (`settings_overlay`). All nine use the same shape:
+  `let panel_width = (...)`, fixed `.w(px(panel_width))`, `.opacity(appear)`
+  and `.mt(px((1.0 - appear) * 14.0))`, with the panel width computed outside
+  the tween. Verification: `grep` over `src/client` finds no remaining
+  `0.92 + 0.08 * appear` (or any other width scaling by `appear`); library
+  tests 281 passed and `cargo check --all-features` under `-D warnings` exits 0
+  (reported for the follow-up; not re-run by the docs pass).
+- **C6 — top bar keeps a constant height during the mobile slide.** The bar is
+  no longer shrunk with the tween; it is dropped only once `chat_slide >= 1.0`
+  (`frames/main/render.rs:406-422`). Final state is identical to before; the
+  body is not re-laid out on intermediate frames (approved visual trade-off:
+  the bar disappears at the end of the slide instead of shrinking smoothly).
+- **C4/C7 — message list per-frame allocations.** The row closure takes `Arc`
+  snapshots of the pending queue, chats and audio state (`message_list`,
+  `frames/chat/messages.rs:51-90`), so cloning a handle replaces copying the
+  vectors per row (the pending snapshot itself is still one
+  `pending_messages` copy plus filter/collect per frame). `WrappedWidthCache`
+  is bucketed by a hash of the identity and lookup takes borrowed fields, so a
+  cache hit allocates no `SharedString` (`messages.rs:380-540`); the run list
+  fingerprint is computed once when the runs are built (`runs_fingerprint`,
+  `messages.rs:534`); row element ids (fade, text, spinner) are memoized in a
+  256-entry thread-local cache (`row_element_id`, `messages.rs:254-290`);
+  `message_time_label` is memoized per `sent_at` with a fixed system time zone
+  (`messages.rs:893-935`); one `SharedString` text payload is shared by the
+  styled text, the copy payload and the selection element (`messages.rs:1387`).
+- **C5 — chat-list subtitle and account identity.**
+  `NetState::chat_subtitle(Option<usize>, Uuid) -> Arc<str>`
+  (`net/chats.rs:801-840`) memoizes `author: preview` in a 4096-entry
+  thread-local cache (`SUBTITLE_CACHE`, cleared when full) keyed by server
+  index and chat; an entry is reused only while its source message still
+  matches (same `uuid`/`sent_at` and `Arc::ptr_eq` on author, content and
+  attachments), and `None` (no server) short-circuits to «Нет сообщений».
+  `chatlist.rs` memoizes the account identity and falls back to the shared
+  `config.profile` when no servers are configured (`account_identity`,
+  `chatlist.rs:388-418`, tests
+  `account_identity_falls_back_to_the_shared_profile_without_servers`,
+  `account_identity_prefers_the_server_profile_override`).
+  Test: `chat_subtitle_is_reused_until_the_preview_changes` (`net/tests.rs`).
+- **C8 — upload animation probe order.** `sync_upload_animations`
+  (`frames/chat/composer.rs:103-124`) checks `net.upload_progress` first with a
+  single lock and only then `is_uploaded` / `upload_error`; the invariant is
+  that progress, uploaded and error are mutually exclusive, so a queued upload
+  (the common animating case) costs one lock and allocates no key.
+
+New tests worth naming: `wrapped_width_cache_reuses_a_key_and_stays_bounded`,
+`wrapped_width_cache_separates_identities_that_share_a_bucket`,
+`wrapped_width_cache_clear_drops_buckets_and_count`,
+`row_element_ids_are_stable_across_frames`,
+`row_element_id_cache_stays_bounded`,
+`message_time_label_is_memoized_consistently` (`frames/chat/tests.rs`).
+
+**Limits of verification.** No device numbers for this batch: the renderer's
+headless pixel tests did not run on Windows and the client caches have no
+per-frame cost measurement on the phone. What is certain by construction is the
+pixel output (the rounded pipeline is the zero-border reduction of `fs_quad`,
+and the CPU changes only reuse or skip work) and the invariant tests. What
+needs a device round: `probe_gpu` and `probe_scene` (`qc`, the `qcr`/`qcb`/`qcg`
+split, `qf`) before and after on the theme page and a dialog, `tick` from §7.20
+during an appear animation and the mobile slide, and `cadence` to confirm the
+animations did not turn idle frames into late ones.
+
+---
+
 ## 8. Prioritized roadmap
 
 **P0 — instrumentation (small, safe).** Section 7.
@@ -1636,6 +1833,11 @@ src/frame_pacer.rs` (17 tests).
   stage. **Next:** split the pipeline by what the fragment stage must do
   (`RoundedSolid`, `BorderSolid`, `Gradient`); the remaining estimate is 3-6 ms
   on the theme page, ~0 on the empty list.
+  **Done (§7.22):** `RoundedSolid` is its own `quads_rounded` pipeline
+  (`vs_quad_rounded` / `fs_quad_rounded`, the zero-border reduction of
+  `fs_quad`), and `quad_sdf_impl` skips the `sqrt` on interior points.
+  `BorderSolid` and `Gradient` stay on `General`; the on-device A/B for them
+  is still `[measure]` (see the verification limits in §7.22).
   **Instrumented:** `GPUI_FRAME_PROBE=repeat` (every 30 frames, or `repeat:N`)
   gives `probe_gpu` a distribution instead of one sample per window, and
   `probe_scene` splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers the
@@ -1670,10 +1872,15 @@ src/frame_pacer.rs` (17 tests).
   one-pixel AA band, so a second pipeline would buy almost nothing (§7.14).
 - **Dropped:** `blend: None` for opaque sprites — only exact with hard-edged
   corners, and chat tiles are rounded.
-- **Still `[measure]`:** lazy pipeline/bind-group rebinding across batches and a
-  dynamic-offset instance binding in place of the seven `create_bind_group`
-  calls per frame (`wgpu_renderer.rs:2636-2707`). Both are driver-side costs on
-  a GPU-fill-bound frame.
+- **Done (§7.22):** pipeline and bind-group state deduped inside a render pass
+  (`PassState`, `Arc<BindGroup>` slots compared by pointer), `FrameScratch`
+  buffer reuse, single `scene.batches()` collection per frame, no per-quad
+  `Vec` in `subtract`, and the `GlobalParams`/`GammaParams` writes skipped when
+  unchanged.
+- **Still `[measure]`:** a dynamic-offset instance binding in place of the
+  seven `create_bind_group` calls per frame
+  (`wgpu_renderer.rs:2636-2707`). This is a driver-side cost on a
+  GPU-fill-bound frame.
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**
 - **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded
@@ -1785,9 +1992,25 @@ src/frame_pacer.rs` (17 tests).
   call `shape_text` up to 4× per visible row per frame; converged widths are
   now memoized in a bounded thread-local cache keyed by
   `(text, font size, wrap width, resolved font)` (`frames/chat/messages.rs`).
-  The text system's own layout cache is per frame and only survives for
-  reused subtrees, so the same strings were re-shaped on every frame of
-  scrolling, typing or animation.
+  The text system's own `LineLayoutCache` is two-generation (current and
+  previous frame), so a rebuilt row misses it on a cycle longer than one frame
+  and a changed wrap width misses it outright; the measured geometry cache is
+  what keeps the same strings from being reshaped on every frame of scrolling,
+  typing or animation. §7.22 (C4) extends the cache lookup so a hit allocates
+  no `SharedString`, and hashes the shaping-relevant run fields once
+  (`runs_fingerprint`) instead of per lookup.
+- **Done (§7.22) — client caches (C1-C8):** appear animations keep a constant
+  panel width (opacity + translate only) in `settings/page.rs`, `chat_info.rs`,
+  `account_dialog.rs`, `account_transfer.rs`, `chat_dialog.rs`,
+  `recovery_dialog.rs`, `server_dialog/render.rs` and `servers.rs`
+  (`settings_overlay`) — no width tween remains in `src/client`; the mobile top
+  bar keeps a constant height and drops at `chat_slide >= 1.0`; `HexColor`
+  caches its parsed `Rgba` and `TextField` copies a `Copy` `FieldStyle`; theme
+  editor rows cache label, field id and swatch; the message list takes `Arc`
+  snapshots and memoizes wrapped widths (borrow lookup, no `SharedString` on a
+  hit), run fingerprints, row element ids (256) and time labels; the chat-list
+  subtitle is memoized per `(server, chat)` behind
+  `NetState::chat_subtitle`; `sync_upload_animations` queries progress first.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
 
@@ -1948,13 +2171,17 @@ src/frame_pacer.rs` (17 tests).
 
 | file | why it matters |
 | --- | --- |
-| `src/client/frames/main.rs` | whole-window render, per-frame clones, transitions |
-| `src/client/frames/chat.rs` | message list, canvases, animation-driven repaints |
-| `src/client/frames/chatlist.rs` | virtualized chat list |
-| `src/client/frames/menu.rs` | drawer + canvas arrow |
-| `src/client/frames/settings.rs` | theme editor, desktop-only background control |
+| `src/client/frames/main.rs`, `main/render.rs` | `MainView::render`: whole-window render, per-frame clones, transitions, constant-height mobile top bar |
+| `src/client/frames/main/state.rs`, `main/settings_actions.rs`, `main/chat_dialog_actions.rs` | server metadata/recovery sync, settings and theme-apply actions, chat dialog sync |
+| `src/client/frames/chat.rs`, `chat/messages.rs`, `chat/composer.rs`, `chat/attachments.rs` | active-chat frame, virtualized message list and caches, composer/upload ring, audio/media tiles |
+| `src/client/frames/chatlist.rs` | virtualized chat list, memoized subtitles and account identity |
+| `src/client/frames/menu.rs`, `menu/drawer.rs` | drawer shell, scrim, canvas arrow in `widgets/icons.rs` |
+| `src/client/frames/settings.rs`, `settings/page.rs`, `settings/theme.rs`, `settings/appearance.rs` | settings page (constant-width appear), theme editor rows and swatch cache, desktop-only background control |
+| `src/client/widgets/icons.rs` | shared hand-drawn `canvas` icons (back, more, pencil) |
+| `src/client/widgets/text_input/field.rs` | `TextField` with `Copy` `FieldStyle`, caret id only when focused |
+| `src/client/theme.rs` | `HexColor` (hex text + cached `Rgba`) |
 | `src/client/animation.rs` | render-driven tween clock |
-| `src/client/net.rs` | per-frame locks, `Arc` snapshots, history growth |
+| `src/client/net.rs`, `net/chats.rs`, `net/state.rs` | per-frame locks, `Arc` snapshots, `chat_subtitle` cache, history growth |
 | `src/client/avatar.rs`, `path_cache.rs` | avatar/file TTL caching |
 | `src/client/net/stream.rs` | loopback Range server for progressive video |
 | `src/client/net/cache.rs` | sharded cache paths, startup scan and the memory tree |
@@ -1969,6 +2196,7 @@ src/frame_pacer.rs` (17 tests).
 | gpui-mobile `src/frame_report.rs` | per-frame tick/gap summary the renderer cannot see |
 | gpui-mobile `src/android/window.rs` | surface creation, Mailbox, draw |
 | gpui-pre-wgpu `src/wgpu_renderer.rs` | MSAA, path pass, bind groups, present |
-| `vendor/gpui-pre-wgpu/src/wgpu_renderer.rs` | vendored renderer with configurable direct paths |
+| `vendor/gpui-pre-wgpu/src/wgpu_renderer.rs` | vendored renderer with configurable direct paths, `FrameScratch`, `PassState` dedupe, rounded pipeline routing |
+| `vendor/gpui-pre-wgpu/src/shaders.wgsl` | `vs_quad_rounded` / `fs_quad_rounded`, `quad_sdf_impl` fast path, `textureSampleLevel(..., 0.0)` |
 | `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` | exact diff against upstream 0.3.12 |
 | gpui-pre `src/text_system/line_layout.rs` | text cache |

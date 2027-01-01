@@ -8,8 +8,9 @@ use super::attachments::{
     media_only,
 };
 use super::messages::{
-    MESSAGE_GROUP_WINDOW_MS, TimePlacement, WRAPPED_WIDTH_CACHE_CAPACITY, WrappedText,
-    WrappedWidthCache, WrappedWidthKey, message_time_label, starts_message_group, time_placement,
+    MESSAGE_GROUP_WINDOW_MS, ROW_ID_CACHE_CAPACITY, RowIdKind, TimePlacement,
+    WRAPPED_WIDTH_CACHE_CAPACITY, WrappedText, WrappedWidthCache, WrappedWidthKey,
+    message_time_label, row_element_id, row_id_cache_len, starts_message_group, time_placement,
 };
 use super::*;
 use crate::protocol::chat::{Attachments, ClientMessage, SizedContent, SizedNickname};
@@ -268,7 +269,7 @@ fn message_time_label_formats_hh_mm() {
 
 #[test]
 fn message_time_label_hides_out_of_range_timestamp() {
-    assert_eq!(message_time_label(u64::MAX), "");
+    assert_eq!(message_time_label(u64::MAX).as_str(), "");
 }
 
 #[test]
@@ -406,5 +407,196 @@ fn time_placement_uses_the_free_tail_of_the_text() {
     assert_eq!(
         time_placement(false, false, false, single, 80.0, 200.0, 8.0, 24.0),
         TimePlacement::None
+    );
+}
+
+fn width_key(text: &str) -> WrappedWidthKey {
+    WrappedWidthKey::new(
+        SharedString::from(text.to_string()),
+        14.0,
+        240.0,
+        FontId(7),
+        0,
+    )
+}
+
+#[test]
+fn wrapped_width_cache_separates_identities_that_share_a_bucket() {
+    let first = WrappedText {
+        widest: 80.0,
+        rows: 1,
+        last_row: 80.0,
+    };
+    let second = WrappedText {
+        widest: 120.0,
+        rows: 2,
+        last_row: 40.0,
+    };
+    let other = WrappedText {
+        widest: 200.0,
+        rows: 3,
+        last_row: 10.0,
+    };
+    let first_key = width_key("hello");
+    let second_key = width_key("world");
+    let third_key = width_key("third");
+
+    // Distinct identities normally land in distinct buckets.
+    let mut split = WrappedWidthCache::default();
+    split.insert(first_key.clone(), first);
+    split.insert(second_key.clone(), second);
+    assert_eq!(split.len(), 2);
+    assert_eq!(split.bucket_count(), 2);
+    assert_eq!(split.get(&first_key), Some(first));
+    assert_eq!(split.get(&second_key), Some(second));
+
+    // Two colliding identities share one bucket. The bucket scan must still
+    // tell them apart by identity, not by hash alone.
+    let mut collisions = WrappedWidthCache::default();
+    collisions.insert(first_key.clone(), first);
+    collisions.push_into_bucket_of(&first_key, second_key.clone(), second);
+    assert_eq!(collisions.len(), 2);
+    assert_eq!(collisions.bucket_count(), 1);
+    assert_eq!(
+        collisions.bucket_get(&first_key, &first_key),
+        Some(first),
+        "a bucket holding two entries lost the first one"
+    );
+    assert_eq!(collisions.bucket_get(&first_key, &second_key), Some(second));
+    assert_eq!(
+        collisions.bucket_get(&first_key, &third_key),
+        None,
+        "a key that is not in the bucket must miss"
+    );
+
+    // Re-inserting a cached identity updates it in place even when a
+    // colliding identity sits in the same bucket.
+    collisions.insert(first_key.clone(), other);
+    assert_eq!(collisions.len(), 2, "an update must not add an entry");
+    assert_eq!(collisions.bucket_count(), 1);
+    assert_eq!(collisions.get(&first_key), Some(other));
+    assert_eq!(collisions.bucket_get(&first_key, &second_key), Some(second));
+}
+
+#[test]
+fn wrapped_width_cache_clear_drops_buckets_and_count() {
+    let mut cache = WrappedWidthCache::default();
+    for index in 0..WRAPPED_WIDTH_CACHE_CAPACITY {
+        cache.insert(
+            width_key(&format!("row {index}")),
+            WrappedText {
+                widest: index as f32,
+                rows: 1,
+                last_row: index as f32,
+            },
+        );
+    }
+    assert_eq!(cache.len(), WRAPPED_WIDTH_CACHE_CAPACITY);
+    assert_eq!(cache.bucket_count(), WRAPPED_WIDTH_CACHE_CAPACITY);
+
+    // One insert past the cap clears every bucket, and the count follows.
+    let fresh = width_key("row fresh");
+    let sample = WrappedText {
+        widest: 7.0,
+        rows: 1,
+        last_row: 7.0,
+    };
+    cache.insert(fresh.clone(), sample);
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.bucket_count(), 1);
+    assert_eq!(
+        cache.get(&width_key("row 0")),
+        None,
+        "cleared buckets still answered"
+    );
+    assert_eq!(cache.get(&fresh), Some(sample));
+}
+
+#[test]
+fn row_element_ids_are_stable_across_frames() {
+    let chat = Uuid::from_u128(0x11);
+    let message = Uuid::from_u128(0x22);
+
+    let first = row_element_id(RowIdKind::MessageFade, chat, message);
+    let second = row_element_id(RowIdKind::MessageFade, chat, message);
+    assert_eq!(first.as_str(), second.as_str());
+    assert_eq!(
+        first.as_ptr(),
+        second.as_ptr(),
+        "a repeated row id must reuse the cached SharedString"
+    );
+    assert_eq!(first.as_str(), format!("message-{chat}-{message}"));
+
+    // Another row, another chat or another kind never shares the name.
+    let other_message = row_element_id(RowIdKind::MessageFade, chat, Uuid::from_u128(0x33));
+    assert_ne!(other_message.as_str(), first.as_str());
+    let other_chat = row_element_id(RowIdKind::MessageFade, Uuid::from_u128(0x44), message);
+    assert_ne!(other_chat.as_str(), first.as_str());
+    let other_kind = row_element_id(RowIdKind::PendingFade, chat, message);
+    assert_eq!(other_kind.as_str(), format!("pending-{chat}-{message}"));
+
+    // The text and spinner names keep the format the selectable text and the
+    // spinner animation were created with.
+    assert_eq!(
+        row_element_id(RowIdKind::MessageText, chat, message).as_str(),
+        format!("message-text-{message}")
+    );
+    assert_eq!(
+        row_element_id(RowIdKind::PendingText, chat, message).as_str(),
+        format!("pending-text-{message}")
+    );
+    assert_eq!(
+        row_element_id(RowIdKind::PendingSpinner, chat, message).as_str(),
+        format!("pending-spinner-{message}")
+    );
+}
+
+#[test]
+fn row_element_id_cache_stays_bounded() {
+    let chat = Uuid::from_u128(0x55);
+    for index in 0..(ROW_ID_CACHE_CAPACITY + 64) {
+        let _ = row_element_id(
+            RowIdKind::MessageText,
+            chat,
+            Uuid::from_u128(index as u128 + 1),
+        );
+    }
+    assert!(
+        row_id_cache_len() <= ROW_ID_CACHE_CAPACITY,
+        "row id cache kept {} entries",
+        row_id_cache_len()
+    );
+
+    // A cleared cache formats the same names again.
+    let message = Uuid::from_u128(7);
+    let before = row_element_id(RowIdKind::MessageText, chat, message);
+    let after = row_element_id(RowIdKind::MessageText, chat, message);
+    assert_eq!(before.as_str(), format!("message-text-{message}"));
+    assert_eq!(before.as_str(), after.as_str());
+}
+
+#[test]
+fn message_time_label_is_memoized_consistently() {
+    let first = message_time_label(1_700_000_000_000);
+    let second = message_time_label(1_700_000_000_000);
+    assert_eq!(first.as_str(), second.as_str());
+    assert_eq!(first.len(), 5, "label was {first:?}");
+
+    // A different timestamp is its own entry, not an alias of the first.
+    let later = message_time_label(1_700_003_600_000);
+    assert_eq!(later.len(), 5, "label was {later:?}");
+    assert_ne!(later.as_str(), first.as_str());
+
+    // Out-of-range timestamps stay hidden across calls.
+    assert_eq!(message_time_label(u64::MAX).as_str(), "");
+    assert_eq!(message_time_label(u64::MAX).as_str(), "");
+
+    // A full cache clear only costs a reformat: the text does not change.
+    for step in 0..300u64 {
+        let _ = message_time_label(1_700_000_000_000 + step * 60_000);
+    }
+    assert_eq!(
+        message_time_label(1_700_000_000_000).as_str(),
+        first.as_str()
     );
 }

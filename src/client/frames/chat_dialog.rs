@@ -102,8 +102,11 @@ pub fn overlay(
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let appear = appear.clamp(0.0, 1.0);
-    let panel_width =
-        (440.0_f32.min((layout.width - 32.0).max(300.0)) * (0.92 + 0.08 * appear)).max(240.0);
+    // The panel width stays fixed during the appear animation: animating it
+    // changed the wrap width of every label inside the panel on every frame,
+    // which missed the line-layout cache for all panel text each frame. The
+    // panel still fades and slides in.
+    let panel_width = (440.0_f32.min((layout.width - 32.0).max(300.0))).max(240.0);
     let backdrop = gpui::Rgba {
         r: 0.0,
         g: 0.0,

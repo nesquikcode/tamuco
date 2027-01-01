@@ -132,6 +132,9 @@ struct WgpuPipelines {
     quads_solid: wgpu::RenderPipeline,
     /// Tamuco: plain translucent quads, the same cheap shader with blending.
     quads_solid_blend: wgpu::RenderPipeline,
+    /// Tamuco: rounded, borderless, solid-colour quads, drawn by a shader that
+    /// has no background switch or border reconstruction.
+    quads_rounded: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_rasterization: wgpu::RenderPipeline,
     paths: wgpu::RenderPipeline,
@@ -145,13 +148,57 @@ struct WgpuPipelines {
 
 /// One frame allocation of instance data, ready to bind.
 struct InstanceBinding {
-    bind_group: wgpu::BindGroup,
+    bind_group: Arc<wgpu::BindGroup>,
     /// Index of the allocation's first instance within the bound data. Always
     /// zero on the storage-buffer path, where the binding offset already
     /// positions the array; on the WebGL texture path the shader indexes the
     /// shared instance texture absolutely, so draws must offset their
     /// instance (or vertex) ranges by this value.
     first_instance: u32,
+}
+
+/// Pipeline and bind groups already bound to the current render pass, so a
+/// run of draws that share them does not repeat `set_pipeline` and
+/// `set_bind_group`.
+///
+/// The state owns a strong reference to every bind group it remembers, so a
+/// cached address can never be reused by a bind group created later in the
+/// same pass: a transient group (a path batch's vertex binding, the path
+/// intermediate texture view) stays alive until it is replaced or the pass
+/// state is dropped, even after the draw helper's local `Arc` is gone. The
+/// pass state is reset whenever a new pass begins. Pipelines are owned by
+/// `WgpuResources` for the whole lifetime of the renderer, so a pipeline
+/// pointer stays valid for the pass.
+#[derive(Default)]
+struct PassState {
+    pipeline: Option<*const wgpu::RenderPipeline>,
+    bind_groups: [Option<Arc<wgpu::BindGroup>>; 3],
+}
+
+impl PassState {
+    fn set_pipeline(&mut self, pass: &mut wgpu::RenderPass<'_>, pipeline: &wgpu::RenderPipeline) {
+        let pointer = pipeline as *const wgpu::RenderPipeline;
+        if self.pipeline != Some(pointer) {
+            pass.set_pipeline(pipeline);
+            self.pipeline = Some(pointer);
+        }
+    }
+
+    fn set_bind_group(
+        &mut self,
+        pass: &mut wgpu::RenderPass<'_>,
+        index: u32,
+        bind_group: &Arc<wgpu::BindGroup>,
+    ) {
+        let slot = &mut self.bind_groups[index as usize];
+        let already_bound = slot
+            .as_ref()
+            .is_some_and(|bound| Arc::ptr_eq(bound, bind_group));
+        if !already_bound {
+            pass.set_bind_group(index, bind_group.as_ref(), &[]);
+            *slot = Some(Arc::clone(bind_group));
+        }
+    }
 }
 
 struct InstanceBindings {
@@ -216,9 +263,13 @@ struct WgpuResources {
     atlas_sampler: wgpu::Sampler,
     atlas_texture_bind_groups: FxHashMap<AtlasTextureId, CachedTextureBindGroup>,
     globals_buffer: wgpu::Buffer,
-    globals_bind_group: wgpu::BindGroup,
-    path_globals_bind_group: wgpu::BindGroup,
+    globals_bind_group: Arc<wgpu::BindGroup>,
+    path_globals_bind_group: Arc<wgpu::BindGroup>,
     instance_data: InstanceData,
+    /// Shared binding for empty primitive arrays, created lazily against the
+    /// current `instance_data` and cleared when it grows, so it never keeps an
+    /// old buffer or texture alive.
+    empty_instance_bind_group: Option<Arc<wgpu::BindGroup>>,
     path_intermediate_texture: Option<wgpu::Texture>,
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
@@ -227,7 +278,7 @@ struct WgpuResources {
 
 struct CachedTextureBindGroup {
     texture_generation: u64,
-    bind_group: wgpu::BindGroup,
+    bind_group: Arc<wgpu::BindGroup>,
 }
 
 impl WgpuResources {
@@ -237,6 +288,35 @@ impl WgpuResources {
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
     }
+}
+
+/// Per-frame scratch reused across frames, so a steady-state frame of quad
+/// classification, polyline covering and instance metadata does not allocate.
+/// Every vector is cleared before it is filled again; a vector that is handed to
+/// [`InstanceBindings`] for the duration of the frame is returned here when the
+/// frame is recorded.
+#[derive(Default)]
+struct FrameScratch {
+    /// Output of [`prepare_quads`]: instance data, kinds and per-scene-quad
+    /// instance ranges. `quads` stays here; `kinds` and `ranges` travel in
+    /// `InstanceBindings` and come back through [`WgpuRendererCore::recycle`].
+    prepared: PreparedQuads,
+    /// The classified, mask-clipped working copies of the scene quads and their
+    /// kinds.
+    work_quads: Vec<Quad>,
+    work_kinds: Vec<QuadKind>,
+    cover_rects: Vec<Option<Bounds<ScaledPixels>>>,
+    quad_covers_after: Vec<Option<Bounds<ScaledPixels>>>,
+    sprite_cover_after: Vec<Option<Bounds<ScaledPixels>>>,
+    /// `SpriteCover` list of the frame.
+    covers: Vec<SpriteCover>,
+    /// Per-instance content masks, in the same order as the instance data.
+    quad_masks: Vec<Bounds<ScaledPixels>>,
+    monochrome_masks: Vec<Bounds<ScaledPixels>>,
+    subpixel_masks: Vec<Bounds<ScaledPixels>>,
+    polychrome_masks: Vec<Bounds<ScaledPixels>>,
+    /// Path rasterization vertices of the batch being drawn.
+    path_vertices: Vec<PathRasterizationVertex>,
 }
 
 struct WgpuRendererCore {
@@ -254,6 +334,11 @@ struct WgpuRendererCore {
     adapter_info: wgpu::AdapterInfo,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
+    /// Reused buffers for the per-frame quad/instance preparation.
+    frame_scratch: FrameScratch,
+    /// The globals and gamma uniforms last written to `globals_buffer`, compared
+    /// byte for byte so an unchanged frame does not rewrite them.
+    last_globals: Option<(GlobalParams, GammaParams)>,
 }
 
 /// GPU resources of a windowed renderer. A surface is only ever configured against the
@@ -414,7 +499,8 @@ impl SceneSummary {
                 summary.polychrome_sprites.1 + visible(&sprite.bounds, &sprite.content_mask.bounds),
             );
         }
-        let covers = sprite_covers(scene, atlas);
+        let mut covers = Vec::new();
+        sprite_covers(scene, atlas, &mut covers);
         summary.sprite_covers = (
             covers.len() as u32,
             covers.iter().map(|cover| on_target(&cover.rect)).sum(),
@@ -519,16 +605,21 @@ const PROBE_REPEAT_FRAMES: u32 = 30;
 
 /// Parses a `GPUI_FRAME_PROBE` value into a probe period in frames.
 ///
-/// `0` is the default: one probe per window, when the first summary is due.
-/// `repeat` probes every [`PROBE_REPEAT_FRAMES`] frames and `repeat:N` every
+/// Probing is disabled unless explicitly enabled with `once`, `repeat` or
+/// `repeat:N`. `once` probes the first summary frame; `repeat` probes every
+/// [`PROBE_REPEAT_FRAMES`] frames and `repeat:N` every
 /// `N` frames, so a run collects a distribution of `probe_gpu` samples instead
 /// of a single frame per launch.
 fn probe_period_from(value: Option<&str>) -> u32 {
     let Some(value) = value else {
+        return u32::MAX;
+    };
+    let value = value.trim();
+    if value == "once" {
         return 0;
     };
-    let Some(rest) = value.trim().strip_prefix("repeat") else {
-        return 0;
+    let Some(rest) = value.strip_prefix("repeat") else {
+        return u32::MAX;
     };
     if rest.is_empty() {
         return PROBE_REPEAT_FRAMES;
@@ -563,9 +654,13 @@ impl FrameStats {
 
     /// Whether this frame should wait for the GPU before presenting, so the
     /// summary can report the real GPU cost of the scene. The wait changes the
-    /// timing of that one frame, which is why the default is once per window;
-    /// `GPUI_FRAME_PROBE=repeat` trades that for a sample every `N` frames.
+    /// timing of that one frame. Probing is opt-in via `GPUI_FRAME_PROBE`;
+    /// `once` samples once, while `repeat` trades every `N` frames for samples.
     fn wants_probe(&mut self) -> bool {
+        let period = probe_period();
+        if period == u32::MAX {
+            return false;
+        }
         if !self
             .window_start
             .is_some_and(|start| start.elapsed() >= Duration::from_secs(2))
@@ -573,7 +668,6 @@ impl FrameStats {
             return false;
         }
 
-        let period = probe_period();
         if period == 0 {
             return self.probe_gpu.is_none();
         }
@@ -1342,6 +1436,23 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        // Tamuco: rounded quads with a solid background and no border. Same
+        // blend state as `quads` because the corner edge and a translucent
+        // background still blend; the shader only drops the gradient switch and
+        // border reconstruction that cannot change the result for this shape.
+        let quads_rounded = create_pipeline(
+            "quads_rounded",
+            "vs_quad_rounded",
+            "fs_quad_rounded",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
         let shadows = create_pipeline(
             "shadows",
             "vs_shadow",
@@ -1479,6 +1590,7 @@ impl WgpuRendererCore {
             quads,
             quads_solid,
             quads_solid_blend,
+            quads_rounded,
             shadows,
             path_rasterization,
             paths,
@@ -1957,6 +2069,8 @@ impl WgpuRendererCore {
             ],
         });
         let max_texture_size = device.limits().max_texture_dimension_2d;
+        let globals_bind_group = Arc::new(globals_bind_group);
+        let path_globals_bind_group = Arc::new(path_globals_bind_group);
 
         Self {
             resources: WgpuResources {
@@ -1970,6 +2084,9 @@ impl WgpuRendererCore {
                 globals_bind_group,
                 path_globals_bind_group,
                 instance_data,
+                // Created lazily on the first empty primitive array, so it
+                // always binds the current instance data allocation.
+                empty_instance_bind_group: None,
                 path_intermediate_texture: None,
                 path_intermediate_view: None,
                 path_msaa_texture: None,
@@ -1988,6 +2105,8 @@ impl WgpuRendererCore {
             adapter_info: context.adapter.get_info(),
             target_format,
             max_texture_size,
+            frame_scratch: FrameScratch::default(),
+            last_globals: None,
         }
     }
 
@@ -2077,21 +2196,31 @@ impl WgpuRendererCore {
             premultiplied_alpha: 0,
             ..globals
         };
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            0,
-            bytemuck::bytes_of(&globals),
-        );
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            self.path_globals_offset,
-            bytemuck::bytes_of(&path_globals),
-        );
-        self.resources.queue.write_buffer(
-            &self.resources.globals_buffer,
-            self.gamma_offset,
-            bytemuck::bytes_of(&gamma_params),
-        );
+        // The three uniform slices only change when the viewport, the alpha
+        // mode or a gamma setting does, so an unchanged frame skips the three
+        // `write_buffer` calls. The comparison is byte-wise so that it can
+        // never consider two different encodings equal.
+        let globals_bytes = bytemuck::bytes_of(&globals);
+        let gamma_bytes = bytemuck::bytes_of(&gamma_params);
+        let uniforms_unchanged = self.last_globals.is_some_and(|(last_globals, last_gamma)| {
+            bytemuck::bytes_of(&last_globals) == globals_bytes
+                && bytemuck::bytes_of(&last_gamma) == gamma_bytes
+        });
+        if !uniforms_unchanged {
+            let resources = &self.resources;
+            resources
+                .queue
+                .write_buffer(&resources.globals_buffer, 0, globals_bytes);
+            resources.queue.write_buffer(
+                &resources.globals_buffer,
+                self.path_globals_offset,
+                bytemuck::bytes_of(&path_globals),
+            );
+            resources
+                .queue
+                .write_buffer(&resources.globals_buffer, self.gamma_offset, gamma_bytes);
+            self.last_globals = Some((globals, gamma_params));
+        }
 
         self.record_frame(scene, target_view, size, clear_color)
             .inspect_err(|_| {
@@ -2108,8 +2237,12 @@ impl WgpuRendererCore {
         clear_color: wgpu::Color,
     ) -> Result<wgpu::SubmissionIndex> {
         let mut instance_offset = 0;
+        // Walk the scene's sorted primitive lists once for the whole frame: the
+        // texture bind groups, the batch loop below and the root-fill test all
+        // read the same batch list.
+        let batches: SmallVec<[PrimitiveBatch; 16]> = scene.batches().collect();
         let instance_bindings = self
-            .write_instances(scene, size, &mut instance_offset)
+            .write_instances(scene, &batches, size, &mut instance_offset)
             .with_context(|| {
                 format!(
                     "scene too large: {} paths, {} shadows, {} quads, {} underlines, {} monochrome sprites, {} subpixel sprites, {} polychrome sprites",
@@ -2122,7 +2255,7 @@ impl WgpuRendererCore {
                     scene.polychrome_sprites.len(),
                 )
             })?;
-        self.prepare_texture_bind_groups(scene);
+        self.prepare_texture_bind_groups(&batches);
 
         // `write_instances` may have turned the bottom-most full-window fill
         // into a clear, which is why the pass does not need that quad's
@@ -2151,8 +2284,12 @@ impl WgpuRendererCore {
                 depth_stencil_attachment: None,
                 ..Default::default()
             });
+            // Pipeline and bind groups already bound to this pass, so a run of
+            // draws that share them does not repeat the calls. A new render
+            // pass starts from a fresh state.
+            let mut state = PassState::default();
 
-            for batch in scene.batches() {
+            for batch in &batches {
                 match batch {
                     PrimitiveBatch::Quads(range) => {
                         if self.rendering_params.skip.quads {
@@ -2174,6 +2311,7 @@ impl WgpuRendererCore {
                             size,
                             instances,
                             &mut pass,
+                            &mut state,
                         );
                         // Only quads carry a scissor; every other batch covers
                         // whatever it covers, as before.
@@ -2186,12 +2324,13 @@ impl WgpuRendererCore {
                         self.draw_instances(
                             &instance_bindings.shadows,
                             &self.resources().pipelines.shadows,
-                            instance_range(range),
+                            instance_range(range.clone()),
                             &mut pass,
+                            &mut state,
                         )
                     }
                     PrimitiveBatch::Paths(range) => {
-                        let paths = &scene.paths[range];
+                        let paths = &scene.paths[range.clone()];
                         if paths.is_empty() || self.rendering_params.skip.paths {
                             continue;
                         }
@@ -2202,7 +2341,12 @@ impl WgpuRendererCore {
                         // and the two extra pass breaks, and is exact
                         // (premultiplied `over` is associative).
                         if self.rendering_params.direct_paths {
-                            self.draw_paths_direct(paths, &mut instance_offset, &mut pass)?;
+                            self.draw_paths_direct(
+                                paths,
+                                &mut instance_offset,
+                                &mut pass,
+                                &mut state,
+                            )?;
                             continue;
                         }
 
@@ -2227,20 +2371,23 @@ impl WgpuRendererCore {
                             depth_stencil_attachment: None,
                             ..Default::default()
                         });
+                        state = PassState::default();
 
                         if rasterized {
                             self.draw_paths_from_intermediate(
                                 paths,
                                 &mut instance_offset,
                                 &mut pass,
+                                &mut state,
                             )?;
                         }
                     }
                     PrimitiveBatch::Underlines(range) => self.draw_instances(
                         &instance_bindings.underlines,
                         &self.resources().pipelines.underlines,
-                        instance_range(range),
+                        instance_range(range.clone()),
                         &mut pass,
+                        &mut state,
                     ),
                     PrimitiveBatch::MonochromeSprites { texture_id, range } => {
                         if self.rendering_params.skip.sprites {
@@ -2249,11 +2396,12 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.monochrome_sprites,
                             &instance_bindings.monochrome_masks,
-                            texture_id,
+                            *texture_id,
                             &self.resources().pipelines.mono_sprites,
                             size,
-                            range,
+                            range.clone(),
                             &mut pass,
+                            &mut state,
                         )?;
                     }
                     PrimitiveBatch::SubpixelSprites { texture_id, range } => {
@@ -2264,15 +2412,16 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.subpixel_sprites,
                             &instance_bindings.subpixel_masks,
-                            texture_id,
+                            *texture_id,
                             resources
                                 .pipelines
                                 .subpixel_sprites
                                 .as_ref()
                                 .unwrap_or(&resources.pipelines.mono_sprites),
                             size,
-                            range,
+                            range.clone(),
                             &mut pass,
+                            &mut state,
                         )?;
                     }
                     PrimitiveBatch::PolychromeSprites { texture_id, range } => {
@@ -2282,11 +2431,12 @@ impl WgpuRendererCore {
                         self.draw_sprites(
                             &instance_bindings.polychrome_sprites,
                             &instance_bindings.polychrome_masks,
-                            texture_id,
+                            *texture_id,
                             &self.resources().pipelines.poly_sprites,
                             size,
-                            range,
+                            range.clone(),
                             &mut pass,
+                            &mut state,
                         )?;
                     }
                     // Surfaces are macOS-only for video playback and are not
@@ -2300,6 +2450,7 @@ impl WgpuRendererCore {
             .resources()
             .queue
             .submit(std::iter::once(encoder.finish()));
+        self.recycle(instance_bindings);
         Ok(submission)
     }
 
@@ -2320,78 +2471,133 @@ impl WgpuRendererCore {
     fn write_instances(
         &mut self,
         scene: &Scene,
+        batches: &[PrimitiveBatch],
         size: Size<DevicePixels>,
         instance_offset: &mut u64,
     ) -> Result<InstanceBindings> {
-        let mut prepared = {
-            // Skipping sprites also skips their covers: nothing would paint the
-            // rectangles the cut removes, so the diagnostic frame would show
-            // holes instead of a picture without images.
-            let covers = if self.rendering_params.skip.sprites {
-                Vec::new()
-            } else {
-                sprite_covers(scene, &self.atlas)
-            };
-            prepare_quads(scene, &covers)
-        };
+        // The scratch is taken out of `self` for the duration of the call and
+        // put back on both the success and the error path, so a frame that
+        // fails part-way does not throw the reused buffers away.
+        let mut scratch = std::mem::take(&mut self.frame_scratch);
+        let result = self.fill_instances(scene, batches, size, instance_offset, &mut scratch);
+        self.frame_scratch = scratch;
+        result
+    }
+
+    fn fill_instances(
+        &mut self,
+        scene: &Scene,
+        batches: &[PrimitiveBatch],
+        size: Size<DevicePixels>,
+        instance_offset: &mut u64,
+        scratch: &mut FrameScratch,
+    ) -> Result<InstanceBindings> {
+        // Skipping sprites also skips their covers: nothing would paint the
+        // rectangles the cut removes, so the diagnostic frame would show
+        // holes instead of a picture without images.
+        if self.rendering_params.skip.sprites {
+            scratch.covers.clear();
+        } else {
+            sprite_covers(scene, &self.atlas, &mut scratch.covers);
+        }
+        let covers = std::mem::take(&mut scratch.covers);
+        prepare_quads_into(scene, &covers, scratch);
+        scratch.covers = covers;
+
         // The bottom-most full-target fill becomes the pass clear, so it is not
         // drawn at all: the same pixels, one fill cheaper. It may have expanded
         // into several bands (the cover cut) or none at all (a later full-window
         // fill covers it); clearing paints the same pixels in either case.
-        let clear = root_fill(scene, size, self.clear_can_replace_root_fill()).map(|solid| {
-            drop_first_quad(&mut prepared);
+        let clear = root_fill_in_batch(
+            scene,
+            batches.first(),
+            size,
+            self.clear_can_replace_root_fill(),
+        )
+        .map(|solid| {
+            drop_first_quad(&mut scratch.prepared);
             clear_color(solid)
         });
-        let quad_masks = prepared
-            .quads
-            .iter()
-            .map(|quad| quad.content_mask.bounds)
-            .collect();
-        Ok(InstanceBindings {
+
+        scratch.quad_masks.clear();
+        scratch.quad_masks.extend(
+            scratch
+                .prepared
+                .quads
+                .iter()
+                .map(|quad| quad.content_mask.bounds),
+        );
+
+        let quads = self.write_instance_binding(
+            "quads_bind_group",
+            instance_offset,
+            &scratch.prepared.quads,
+        )?;
+        let shadows =
+            self.write_instance_binding("shadows_bind_group", instance_offset, &scene.shadows)?;
+        let underlines = self.write_instance_binding(
+            "underlines_bind_group",
+            instance_offset,
+            &scene.underlines,
+        )?;
+        let monochrome_sprites = self.write_instance_binding(
+            "monochrome_sprites_bind_group",
+            instance_offset,
+            &scene.monochrome_sprites,
+        )?;
+        let subpixel_sprites = self.write_instance_binding(
+            "subpixel_sprites_bind_group",
+            instance_offset,
+            &scene.subpixel_sprites,
+        )?;
+        let polychrome_sprites = self.write_instance_binding(
+            "polychrome_sprites_bind_group",
+            instance_offset,
+            &scene.polychrome_sprites,
+        )?;
+        sprite_masks(
+            &scene.monochrome_sprites,
+            |sprite| sprite.content_mask.bounds,
+            &mut scratch.monochrome_masks,
+        );
+        sprite_masks(
+            &scene.subpixel_sprites,
+            |sprite| sprite.content_mask.bounds,
+            &mut scratch.subpixel_masks,
+        );
+        sprite_masks(
+            &scene.polychrome_sprites,
+            |sprite| sprite.content_mask.bounds,
+            &mut scratch.polychrome_masks,
+        );
+
+        let bindings = InstanceBindings {
             clear,
-            quads: self.write_instance_binding(
-                "quads_bind_group",
-                instance_offset,
-                &prepared.quads,
-            )?,
-            quad_kinds: prepared.kinds,
-            quad_masks,
-            quad_ranges: prepared.ranges,
-            shadows: self.write_instance_binding(
-                "shadows_bind_group",
-                instance_offset,
-                &scene.shadows,
-            )?,
-            underlines: self.write_instance_binding(
-                "underlines_bind_group",
-                instance_offset,
-                &scene.underlines,
-            )?,
-            monochrome_sprites: self.write_instance_binding(
-                "monochrome_sprites_bind_group",
-                instance_offset,
-                &scene.monochrome_sprites,
-            )?,
-            subpixel_sprites: self.write_instance_binding(
-                "subpixel_sprites_bind_group",
-                instance_offset,
-                &scene.subpixel_sprites,
-            )?,
-            polychrome_sprites: self.write_instance_binding(
-                "polychrome_sprites_bind_group",
-                instance_offset,
-                &scene.polychrome_sprites,
-            )?,
-            monochrome_masks: sprite_masks(&scene.monochrome_sprites, |sprite| {
-                sprite.content_mask.bounds
-            }),
-            subpixel_masks: sprite_masks(&scene.subpixel_sprites, |sprite| {
-                sprite.content_mask.bounds
-            }),
-            polychrome_masks: sprite_masks(&scene.polychrome_sprites, |sprite| {
-                sprite.content_mask.bounds
-            }),
-        })
+            quads,
+            quad_kinds: std::mem::take(&mut scratch.prepared.kinds),
+            quad_masks: std::mem::take(&mut scratch.quad_masks),
+            quad_ranges: std::mem::take(&mut scratch.prepared.ranges),
+            shadows,
+            underlines,
+            monochrome_sprites,
+            subpixel_sprites,
+            polychrome_sprites,
+            monochrome_masks: std::mem::take(&mut scratch.monochrome_masks),
+            subpixel_masks: std::mem::take(&mut scratch.subpixel_masks),
+            polychrome_masks: std::mem::take(&mut scratch.polychrome_masks),
+        };
+        Ok(bindings)
+    }
+
+    /// Gives the vectors of a finished frame's bindings back to the scratch, so
+    /// the next frame reuses their capacity instead of allocating them again.
+    fn recycle(&mut self, bindings: InstanceBindings) {
+        self.frame_scratch.prepared.kinds = bindings.quad_kinds;
+        self.frame_scratch.prepared.ranges = bindings.quad_ranges;
+        self.frame_scratch.quad_masks = bindings.quad_masks;
+        self.frame_scratch.monochrome_masks = bindings.monochrome_masks;
+        self.frame_scratch.subpixel_masks = bindings.subpixel_masks;
+        self.frame_scratch.polychrome_masks = bindings.polychrome_masks;
     }
 
     fn create_texture_bind_group(
@@ -2418,13 +2624,13 @@ impl WgpuRendererCore {
             })
     }
 
-    fn prepare_texture_bind_groups(&mut self, scene: &Scene) {
+    fn prepare_texture_bind_groups(&mut self, batches: &[PrimitiveBatch]) {
         let mut texture_ids = SmallVec::<[AtlasTextureId; 8]>::new();
-        for batch in scene.batches() {
+        for batch in batches {
             let texture_id = match batch {
                 PrimitiveBatch::MonochromeSprites { texture_id, .. }
                 | PrimitiveBatch::SubpixelSprites { texture_id, .. }
-                | PrimitiveBatch::PolychromeSprites { texture_id, .. } => texture_id,
+                | PrimitiveBatch::PolychromeSprites { texture_id, .. } => *texture_id,
                 _ => continue,
             };
             if !texture_ids.contains(&texture_id) {
@@ -2452,8 +2658,9 @@ impl WgpuRendererCore {
                 continue;
             }
 
-            let bind_group =
-                self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view);
+            let bind_group = Arc::new(
+                self.create_texture_bind_group("atlas_texture_bind_group", &texture_info.view),
+            );
             self.resources_mut().atlas_texture_bind_groups.insert(
                 texture_id,
                 CachedTextureBindGroup {
@@ -2470,13 +2677,15 @@ impl WgpuRendererCore {
         pipeline: &wgpu::RenderPipeline,
         range: Range<u32>,
         pass: &mut wgpu::RenderPass<'_>,
+        state: &mut PassState,
     ) {
         if range.is_empty() {
             return;
         }
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
-        pass.set_bind_group(1, &instances.bind_group, &[]);
+        let resources = self.resources();
+        state.set_pipeline(pass, pipeline);
+        state.set_bind_group(pass, 0, &resources.globals_bind_group);
+        state.set_bind_group(pass, 1, &instances.bind_group);
         pass.draw(
             0..4,
             instances.first_instance + range.start..instances.first_instance + range.end,
@@ -2495,7 +2704,11 @@ impl WgpuRendererCore {
         target: Size<DevicePixels>,
         range: Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
+        state: &mut PassState,
     ) {
+        if range.is_empty() {
+            return;
+        }
         let kind_at = |index: usize| kinds.get(index).copied().unwrap_or(QuadKind::General);
         let scissor_at = |index: usize| masks.get(index).and_then(|mask| scissor_for(mask, target));
         let mut run: Option<(QuadKind, Option<[u32; 4]>, usize)> = None;
@@ -2505,14 +2718,28 @@ impl WgpuRendererCore {
             match run {
                 Some((run_kind, run_scissor, _)) if run_kind == kind && run_scissor == scissor => {}
                 Some((run_kind, run_scissor, run_start)) => {
-                    self.draw_quad_run(instances, run_kind, run_scissor, run_start..index, pass);
+                    self.draw_quad_run(
+                        instances,
+                        run_kind,
+                        run_scissor,
+                        run_start..index,
+                        pass,
+                        state,
+                    );
                     run = Some((kind, scissor, index));
                 }
                 None => run = Some((kind, scissor, index)),
             }
         }
         if let Some((run_kind, run_scissor, run_start)) = run {
-            self.draw_quad_run(instances, run_kind, run_scissor, run_start..range.end, pass);
+            self.draw_quad_run(
+                instances,
+                run_kind,
+                run_scissor,
+                run_start..range.end,
+                pass,
+                state,
+            );
         }
     }
 
@@ -2523,6 +2750,7 @@ impl WgpuRendererCore {
         scissor: Option<[u32; 4]>,
         range: Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
+        state: &mut PassState,
     ) {
         let pipeline = match kind {
             // A quad whose visible area is empty, or which a later opaque quad
@@ -2532,6 +2760,7 @@ impl WgpuRendererCore {
             QuadKind::General => &self.resources().pipelines.quads,
             QuadKind::Solid => &self.resources().pipelines.quads_solid,
             QuadKind::SolidBlended => &self.resources().pipelines.quads_solid_blend,
+            QuadKind::RoundedSolid => &self.resources().pipelines.quads_rounded,
         };
         // Every pixel of the run is outside its content mask, so the fragment
         // stage would discard all of them.
@@ -2539,7 +2768,9 @@ impl WgpuRendererCore {
             return;
         };
         pass.set_scissor_rect(x, y, width, height);
-        self.draw_instances(instances, pipeline, instance_range(range), pass);
+        // Consecutive runs of one quad batch share the pipeline and the bound
+        // instance buffer, so `PassState` only sets what actually changed.
+        self.draw_instances(instances, pipeline, instance_range(range), pass, state);
     }
 
     fn draw_sprites(
@@ -2551,6 +2782,7 @@ impl WgpuRendererCore {
         target: Size<DevicePixels>,
         range: Range<usize>,
         pass: &mut wgpu::RenderPass<'_>,
+        state: &mut PassState,
     ) -> Result<()> {
         if range.is_empty() {
             return Ok(());
@@ -2561,24 +2793,45 @@ impl WgpuRendererCore {
         let Some(texture) = resources.atlas_texture_bind_groups.get(&texture_id) else {
             return Ok(());
         };
-        pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
-        pass.set_bind_group(1, &sprite_instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture.bind_group, &[]);
+        state.set_pipeline(pass, pipeline);
+        state.set_bind_group(pass, 0, &resources.globals_bind_group);
+        state.set_bind_group(pass, 1, &sprite_instances.bind_group);
+        state.set_bind_group(pass, 2, &texture.bind_group);
         // The fragment stage discards every pixel outside the instance's content
         // mask, so clipping the rasterizer to the same rectangle cannot change a
         // pixel (`scissor_for`); it only stops a photo that is scrolled out of
         // its viewport, or under another pane, from being sampled at all. Sprites
         // of one batch usually share the mask, so this is normally one draw.
-        for (scissor, run) in scissor_runs(sprite_masks, range, target) {
-            let Some([x, y, width, height]) = scissor else {
+        // The runs are walked inline instead of building a `Vec` per batch.
+        let scissor_at = |index: usize| {
+            sprite_masks
+                .get(index)
+                .and_then(|mask| scissor_for(mask, target))
+        };
+        let mut run_scissor = scissor_at(range.start);
+        let mut run_start = range.start;
+        for index in range.start + 1..range.end {
+            let scissor = scissor_at(index);
+            if scissor == run_scissor {
                 continue;
-            };
+            }
+            if let Some([x, y, width, height]) = run_scissor {
+                pass.set_scissor_rect(x, y, width, height);
+                pass.draw(
+                    0..4,
+                    sprite_instances.first_instance + run_start as u32
+                        ..sprite_instances.first_instance + index as u32,
+                );
+            }
+            run_scissor = scissor;
+            run_start = index;
+        }
+        if let Some([x, y, width, height]) = run_scissor {
             pass.set_scissor_rect(x, y, width, height);
             pass.draw(
                 0..4,
-                sprite_instances.first_instance + run.start as u32
-                    ..sprite_instances.first_instance + run.end as u32,
+                sprite_instances.first_instance + run_start as u32
+                    ..sprite_instances.first_instance + range.end as u32,
             );
         }
         // The batches after the sprite pass assume the whole target.
@@ -2600,6 +2853,7 @@ impl WgpuRendererCore {
         paths: &[Path<ScaledPixels>],
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
+        state: &mut PassState,
     ) -> Result<()> {
         let first_path = &paths[0];
         let sprites: Vec<PathSprite> = if paths.last().map(|p| &p.order) == Some(&first_path.order)
@@ -2623,15 +2877,15 @@ impl WgpuRendererCore {
         };
         let instances =
             self.write_instance_binding("path_sprites_bind_group", instance_offset, &sprites)?;
-        let texture = self.create_texture_bind_group(
+        let texture = Arc::new(self.create_texture_bind_group(
             "path_intermediate_texture_bind_group",
             &path_intermediate_view,
-        );
+        ));
         let resources = self.resources();
-        pass.set_pipeline(&resources.pipelines.paths);
-        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
-        pass.set_bind_group(1, &instances.bind_group, &[]);
-        pass.set_bind_group(2, &texture, &[]);
+        state.set_pipeline(pass, &resources.pipelines.paths);
+        state.set_bind_group(pass, 0, &resources.globals_bind_group);
+        state.set_bind_group(pass, 1, &instances.bind_group);
+        state.set_bind_group(pass, 2, &texture);
         pass.draw(
             0..4,
             instances.first_instance..instances.first_instance + sprites.len() as u32,
@@ -2639,8 +2893,11 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn path_rasterization_vertices(paths: &[Path<ScaledPixels>]) -> Vec<PathRasterizationVertex> {
-        let mut vertices = Vec::new();
+    fn path_rasterization_vertices(
+        paths: &[Path<ScaledPixels>],
+        vertices: &mut Vec<PathRasterizationVertex>,
+    ) {
+        vertices.clear();
         for path in paths {
             let bounds = path.clipped_bounds();
             vertices.extend(path.vertices.iter().map(|v| PathRasterizationVertex {
@@ -2650,7 +2907,6 @@ impl WgpuRendererCore {
                 bounds,
             }));
         }
-        vertices
     }
 
     /// Tamuco patch: rasterize paths into the already-open main pass.
@@ -2665,28 +2921,38 @@ impl WgpuRendererCore {
         paths: &[Path<ScaledPixels>],
         instance_offset: &mut u64,
         pass: &mut wgpu::RenderPass<'_>,
+        state: &mut PassState,
     ) -> Result<()> {
-        let vertices = Self::path_rasterization_vertices(paths);
+        let mut vertices = std::mem::take(&mut self.frame_scratch.path_vertices);
+        Self::path_rasterization_vertices(paths, &mut vertices);
         if vertices.is_empty() {
+            self.frame_scratch.path_vertices = vertices;
             return Ok(());
         }
 
-        let vertex_binding = self.write_instance_binding(
+        let vertex_binding = match self.write_instance_binding(
             "path_rasterization_bind_group",
             instance_offset,
             &vertices,
-        )?;
+        ) {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.frame_scratch.path_vertices = vertices;
+                return Err(error);
+            }
+        };
 
         let resources = self.resources();
-        pass.set_pipeline(&resources.pipelines.path_rasterization);
-        pass.set_bind_group(0, &resources.path_globals_bind_group, &[]);
-        pass.set_bind_group(1, &vertex_binding.bind_group, &[]);
+        state.set_pipeline(pass, &resources.pipelines.path_rasterization);
+        state.set_bind_group(pass, 0, &resources.path_globals_bind_group);
+        state.set_bind_group(pass, 1, &vertex_binding.bind_group);
         // The path rasterization shader loads records by vertex index rather
         // than instance index, so the allocation's base shifts the vertex range.
         pass.draw(
             vertex_binding.first_instance..vertex_binding.first_instance + vertices.len() as u32,
             0..1,
         );
+        self.frame_scratch.path_vertices = vertices;
         Ok(())
     }
 
@@ -2696,20 +2962,39 @@ impl WgpuRendererCore {
         paths: &[Path<ScaledPixels>],
         instance_offset: &mut u64,
     ) -> Result<bool> {
-        let vertices = Self::path_rasterization_vertices(paths);
+        let mut vertices = std::mem::take(&mut self.frame_scratch.path_vertices);
+        Self::path_rasterization_vertices(paths, &mut vertices);
 
         if vertices.is_empty() {
+            self.frame_scratch.path_vertices = vertices;
             return Ok(false);
         }
 
-        let vertex_binding = self.write_instance_binding(
+        // Check for the intermediate target before allocating anything, and
+        // always hand the vertex buffer back to the scratch on the way out.
+        if self.resources().path_intermediate_view.is_none() {
+            self.frame_scratch.path_vertices = vertices;
+            return Ok(false);
+        }
+
+        let vertex_binding = match self.write_instance_binding(
             "path_rasterization_bind_group",
             instance_offset,
             &vertices,
-        )?;
+        ) {
+            Ok(binding) => binding,
+            Err(error) => {
+                self.frame_scratch.path_vertices = vertices;
+                return Err(error);
+            }
+        };
 
         let resources = self.resources();
         let Some(path_intermediate_view) = resources.path_intermediate_view.as_ref() else {
+            // Dropped between the check above and here only if the frame was
+            // cancelled concurrently, which this single-threaded path cannot
+            // do; keep the defensive branch and restore the buffer anyway.
+            self.frame_scratch.path_vertices = vertices;
             return Ok(false);
         };
 
@@ -2736,8 +3021,8 @@ impl WgpuRendererCore {
             });
 
             pass.set_pipeline(&resources.pipelines.path_rasterization);
-            pass.set_bind_group(0, &resources.path_globals_bind_group, &[]);
-            pass.set_bind_group(1, &vertex_binding.bind_group, &[]);
+            pass.set_bind_group(0, resources.path_globals_bind_group.as_ref(), &[]);
+            pass.set_bind_group(1, vertex_binding.bind_group.as_ref(), &[]);
             // The path rasterization shader loads records by vertex index
             // rather than instance index, so the allocation's base shifts the
             // vertex range here.
@@ -2748,6 +3033,7 @@ impl WgpuRendererCore {
             );
         }
 
+        self.frame_scratch.path_vertices = vertices;
         Ok(true)
     }
 
@@ -2758,6 +3044,12 @@ impl WgpuRendererCore {
         instances: &[T],
     ) -> Result<InstanceBinding> {
         let data = unsafe { Self::instance_bytes(instances) };
+        if data.is_empty() {
+            return Ok(InstanceBinding {
+                bind_group: self.empty_instance_bind_group(),
+                first_instance: 0,
+            });
+        }
         // wgpu rejects zero-sized bindings, so empty primitive arrays still
         // reserve the 16-byte minimum.
         let size = (data.len() as u64).max(16);
@@ -2789,39 +3081,74 @@ impl WgpuRendererCore {
         };
 
         let resources = self.resources();
-        if !data.is_empty() {
-            match &resources.instance_data {
-                InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
-                InstanceData::Texture { .. } => {
-                    Self::write_instance_texture(resources, offset, data)
-                }
-            }
+        match &resources.instance_data {
+            InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
+            InstanceData::Texture { .. } => Self::write_instance_texture(resources, offset, data),
         }
-        let bind_group = resources
-            .device
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(label),
-                layout: &resources.bind_group_layouts.instances,
-                entries: &[wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: match &resources.instance_data {
-                        InstanceData::Storage(buffer) => {
-                            wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                buffer,
-                                offset,
-                                size: NonZeroU64::new(size),
-                            })
-                        }
-                        InstanceData::Texture { view, .. } => {
-                            wgpu::BindingResource::TextureView(view)
-                        }
-                    },
-                }],
-            });
+        let bind_group = Arc::new(
+            resources
+                .device
+                .create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &resources.bind_group_layouts.instances,
+                    entries: &[wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: match &resources.instance_data {
+                            InstanceData::Storage(buffer) => {
+                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                    buffer,
+                                    offset,
+                                    size: NonZeroU64::new(size),
+                                })
+                            }
+                            InstanceData::Texture { view, .. } => {
+                                wgpu::BindingResource::TextureView(view)
+                            }
+                        },
+                    }],
+                }),
+        );
         Ok(InstanceBinding {
             bind_group,
             first_instance,
         })
+    }
+
+    /// Shared bind group for empty primitive arrays, created lazily against the
+    /// current instance data allocation. `grow_instance_data` clears it, so it
+    /// never keeps a replaced buffer or texture alive.
+    fn empty_instance_bind_group(&mut self) -> Arc<wgpu::BindGroup> {
+        if let Some(bind_group) = &self.resources().empty_instance_bind_group {
+            return Arc::clone(bind_group);
+        }
+        let bind_group = {
+            let resources = self.resources();
+            Arc::new(
+                resources
+                    .device
+                    .create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("empty_instance_bind_group"),
+                        layout: &resources.bind_group_layouts.instances,
+                        entries: &[wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: match &resources.instance_data {
+                                InstanceData::Storage(buffer) => {
+                                    wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                        buffer,
+                                        offset: 0,
+                                        size: NonZeroU64::new(16),
+                                    })
+                                }
+                                InstanceData::Texture { view, .. } => {
+                                    wgpu::BindingResource::TextureView(view)
+                                }
+                            },
+                        }],
+                    }),
+            )
+        };
+        self.resources_mut().empty_instance_bind_group = Some(Arc::clone(&bind_group));
+        bind_group
     }
 
     fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
@@ -2937,6 +3264,8 @@ impl WgpuRendererCore {
             let (instance_data, actual_capacity) =
                 Self::create_instance_texture(&resources.device, capacity, max_texture_dimension);
             resources.instance_data = instance_data;
+            // The cached empty binding referenced the old allocation.
+            resources.empty_instance_bind_group = None;
             self.instance_data_capacity = actual_capacity;
         } else {
             resources.instance_data =
@@ -2946,6 +3275,8 @@ impl WgpuRendererCore {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
+            // The cached empty binding referenced the old allocation.
+            resources.empty_instance_bind_group = None;
             self.instance_data_capacity = capacity;
         }
         Ok(())
@@ -3400,7 +3731,7 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 }
 
 /// How one quad of the frame is drawn, decided once on the CPU.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuadKind {
     /// Rounded, bordered, gradient or patterned: the general shader, with its
     /// per-pixel instance read and the corner/border branches.
@@ -3414,6 +3745,11 @@ enum QuadKind {
     /// the same cheap shader with blending enabled; for a flat colour the
     /// general shader reduces to exactly that.
     SolidBlended,
+    /// A rounded quad with a solid background and no border widths. It is drawn
+    /// by the rounded solid shader, which is the general shader's borderless
+    /// path without the background switch, but it keeps the geometry-preserving
+    /// cover cut of `General` because its rounded edge is part of what it paints.
+    RoundedSolid,
     /// Nothing of it is drawn: it falls outside its content mask, or a later
     /// opaque quad covers all of it.
     Hidden,
@@ -3501,6 +3837,7 @@ fn scissor_for(mask: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> Optio
 /// the instance range each *scene* quad was expanded into. A flat quad can
 /// become up to four instances when a later opaque quad or sprite covers part
 /// of it, and none at all when nothing of it can reach the target.
+#[derive(Default)]
 struct PreparedQuads {
     quads: Vec<Quad>,
     kinds: Vec<QuadKind>,
@@ -3647,8 +3984,8 @@ fn sprite_interior(
 
 /// The covers of every sprite of the scene whose atlas tile is fully opaque,
 /// sorted by draw order.
-fn sprite_covers(scene: &Scene, atlas: &WgpuAtlas) -> Vec<SpriteCover> {
-    let mut covers = Vec::new();
+fn sprite_covers(scene: &Scene, atlas: &WgpuAtlas, covers: &mut Vec<SpriteCover>) {
+    covers.clear();
     for sprite in &scene.polychrome_sprites {
         if !atlas.tile_is_opaque(sprite.tile) {
             continue;
@@ -3666,7 +4003,6 @@ fn sprite_covers(scene: &Scene, atlas: &WgpuAtlas) -> Vec<SpriteCover> {
             rect,
         });
     }
-    covers
 }
 
 /// Whether the two rectangles share any area.
@@ -3684,7 +4020,7 @@ fn overlaps(a: &Bounds<ScaledPixels>, b: &Bounds<ScaledPixels>) -> bool {
 fn subtract(
     bounds: &Bounds<ScaledPixels>,
     cover: &Bounds<ScaledPixels>,
-) -> Vec<Bounds<ScaledPixels>> {
+) -> SmallVec<[Bounds<ScaledPixels>; 4]> {
     let x0 = bounds.origin.x.0;
     let y0 = bounds.origin.y.0;
     let x1 = x0 + bounds.size.width.0;
@@ -3696,10 +4032,13 @@ fn subtract(
     // Only the part of the cover inside the quad can be cut away.
     let (kx0, ky0, kx1, ky1) = (cx0.max(x0), cy0.max(y0), cx1.min(x1), cy1.min(y1));
     if kx1 <= kx0 || ky1 <= ky0 {
-        return vec![*bounds];
+        let mut pieces = SmallVec::new();
+        pieces.push(*bounds);
+        return pieces;
     }
 
-    let mut pieces = Vec::with_capacity(4);
+    // Four bands at most, so they stay inline instead of allocating.
+    let mut pieces = SmallVec::<[Bounds<ScaledPixels>; 4]>::new();
     let mut push = |px0: f32, py0: f32, px1: f32, py1: f32| {
         if px1 > px0 && py1 > py0 {
             pieces.push(Bounds {
@@ -3791,17 +4130,23 @@ fn border_hole(quad: &Quad) -> Option<Bounds<ScaledPixels>> {
 
 /// Classifies every quad of `scene`, clips the plain ones to their content
 /// mask, cuts them around the later opaque quads and opaque sprites that cover
-/// part of them and drops the parts that cannot change a pixel. Returns the
-/// instance data to upload plus the instance range of every scene quad, so the
-/// draw loop can map a batch of scene quads onto its instances.
-fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads {
-    let mut quads = Vec::with_capacity(scene.quads.len());
-    let mut kinds = Vec::with_capacity(scene.quads.len());
+/// part of them and drops the parts that cannot change a pixel. Writes the
+/// instance data to upload plus the instance range of every scene quad into
+/// `scratch.prepared`, so the draw loop can map a batch of scene quads onto its
+/// instances. Every intermediate vector lives in `scratch` and is reused.
+fn prepare_quads_into(scene: &Scene, sprite_covers: &[SpriteCover], scratch: &mut FrameScratch) {
+    let quads = &mut scratch.work_quads;
+    quads.clear();
+    let kinds = &mut scratch.work_kinds;
+    kinds.clear();
     for quad in &scene.quads {
         let class = quad_class(quad);
         if class.is_complex() {
             quads.push(*quad);
-            kinds.push(QuadKind::General);
+            kinds.push(match class {
+                QuadClass::Rounded => QuadKind::RoundedSolid,
+                _ => QuadKind::General,
+            });
             continue;
         }
 
@@ -3826,7 +4171,9 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
 
     // What each quad fills completely, in draw order: only such a rect can
     // make an earlier quad's pixels dead, and only a rect that comes later can.
-    let cover_rects: Vec<Option<Bounds<ScaledPixels>>> = quads.iter().map(opaque_rect).collect();
+    let cover_rects = &mut scratch.cover_rects;
+    cover_rects.clear();
+    cover_rects.extend(quads.iter().map(opaque_rect));
 
     // The biggest cover *after* each quad, built in one reverse pass. Following
     // only the biggest one bounds both the work per quad and the number of
@@ -3841,8 +4188,12 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
     // colour and, for the largest photo, the chat background, one full tile
     // each per frame. The cut is invisible because it lies inside the sprite's
     // own opaque interior, which is painted after the quad.
-    let mut quad_covers_after: Vec<Option<Bounds<ScaledPixels>>> = vec![None; quads.len()];
-    let mut sprite_cover_after: Vec<Option<Bounds<ScaledPixels>>> = vec![None; quads.len()];
+    let quad_covers_after = &mut scratch.quad_covers_after;
+    quad_covers_after.clear();
+    quad_covers_after.resize(quads.len(), None);
+    let sprite_cover_after = &mut scratch.sprite_cover_after;
+    sprite_cover_after.clear();
+    sprite_cover_after.resize(quads.len(), None);
     let mut largest_quad: Option<Bounds<ScaledPixels>> = None;
     let mut largest_sprite: Option<Bounds<ScaledPixels>> = None;
     // `quads` and `scene.polychrome_sprites` are both sorted by draw order, so
@@ -3867,11 +4218,13 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
         }
     }
 
-    let mut prepared = PreparedQuads {
-        quads: Vec::with_capacity(quads.len()),
-        kinds: Vec::with_capacity(quads.len()),
-        ranges: Vec::with_capacity(quads.len()),
-    };
+    let prepared = &mut scratch.prepared;
+    prepared.quads.clear();
+    prepared.kinds.clear();
+    prepared.ranges.clear();
+    prepared.quads.reserve(quads.len());
+    prepared.kinds.reserve(quads.len());
+    prepared.ranges.reserve(quads.len());
     for index in 0..quads.len() {
         let kind = kinds[index];
         let start = prepared.quads.len() as u32;
@@ -3893,7 +4246,9 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
         // which makes the shader compute the same signed distances. Only the
         // content mask changes, and the existing mask→scissor path turns it
         // into one scissor per band.
-        if kind == QuadKind::General {
+        // A rounded solid shares this branch: its rounded edge is part of what
+        // it paints, so its bounds must stay whole like a bordered quad's.
+        if matches!(kind, QuadKind::General | QuadKind::RoundedSolid) {
             // A border-only quad paints only the ring around its edge, so its
             // interior is dead on its own: every band keeps the original
             // bounds, radii and border widths, so the shader computes the same
@@ -3903,7 +4258,11 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
             let hole = border_hole(&instance);
             let pieces = match hole {
                 Some(hole) => subtract(&bounds, &hole),
-                None => vec![bounds],
+                None => {
+                    let mut pieces = SmallVec::new();
+                    pieces.push(bounds);
+                    pieces
+                }
             };
             // The same "larger of the two covers" rule as a flat quad keeps
             // the band count bounded.
@@ -3912,7 +4271,11 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
                 let visible = piece.intersect(&instance.content_mask.bounds);
                 let bands = match cover {
                     Some(cover) if overlaps(&visible, &cover) => subtract(&visible, &cover),
-                    _ => vec![visible],
+                    _ => {
+                        let mut bands = SmallVec::new();
+                        bands.push(visible);
+                        bands
+                    }
                 };
                 for band in bands {
                     if band.size.width.0 <= 0.0 || band.size.height.0 <= 0.0 {
@@ -3937,7 +4300,11 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
         let cover = bigger_cover(quad_covers_after[index], sprite_cover);
         let pieces = match cover {
             Some(cover) if overlaps(&bounds, &cover) => subtract(&bounds, &cover),
-            _ => vec![bounds],
+            _ => {
+                let mut pieces = SmallVec::new();
+                pieces.push(bounds);
+                pieces
+            }
         };
 
         for piece in pieces {
@@ -3947,7 +4314,15 @@ fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads 
         }
         prepared.ranges.push(start..prepared.quads.len() as u32);
     }
-    prepared
+}
+
+/// Test-only shorthand: prepare a scene into fresh scratch and return the
+/// prepared quads.
+#[cfg(test)]
+fn prepare_quads(scene: &Scene, sprite_covers: &[SpriteCover]) -> PreparedQuads {
+    let mut scratch = FrameScratch::default();
+    prepare_quads_into(scene, sprite_covers, &mut scratch);
+    scratch.prepared
 }
 
 /// The instances a batch of scene quads expanded into. Batches are ranges over
@@ -3968,8 +4343,10 @@ fn instance_range(range: Range<usize>) -> Range<u32> {
 fn sprite_masks<T>(
     sprites: &[T],
     mask: impl Fn(&T) -> Bounds<ScaledPixels>,
-) -> Vec<Bounds<ScaledPixels>> {
-    sprites.iter().map(|sprite| mask(sprite)).collect()
+    masks: &mut Vec<Bounds<ScaledPixels>>,
+) {
+    masks.clear();
+    masks.extend(sprites.iter().map(|sprite| mask(sprite)));
 }
 
 /// The contiguous runs of instances that share one scissor rectangle, with the
@@ -4013,10 +4390,21 @@ fn covers_target(bounds: &Bounds<ScaledPixels>, target: Size<DevicePixels>) -> b
 /// batches are ranges over the matching array, so a first `Quads(0..n)` batch
 /// means `scene.quads[0]` is the first draw of the frame.
 fn root_fill(scene: &Scene, target: Size<DevicePixels>, allow: bool) -> Option<Hsla> {
+    root_fill_in_batch(scene, scene.batches().next().as_ref(), target, allow)
+}
+
+/// [`root_fill`] with the scene's first batch already computed, so the frame
+/// loop does not walk the batch iterator a second time.
+fn root_fill_in_batch(
+    scene: &Scene,
+    first_batch: Option<&PrimitiveBatch>,
+    target: Size<DevicePixels>,
+    allow: bool,
+) -> Option<Hsla> {
     if !allow {
         return None;
     }
-    match scene.batches().next() {
+    match first_batch {
         Some(PrimitiveBatch::Quads(range)) if range.start == 0 => {}
         _ => return None,
     }
@@ -4724,7 +5112,10 @@ mod tests {
         assert!(subtract(&full, &full).is_empty());
 
         // A cover that misses the quad leaves it whole.
-        assert_eq!(subtract(&full, &bounds(200.0, 0.0, 10.0, 10.0)), vec![full]);
+        assert_eq!(
+            subtract(&full, &bounds(200.0, 0.0, 10.0, 10.0)).as_slice(),
+            &[full]
+        );
 
         // A cover in the middle leaves a ring, split into four rectangles.
         let pieces = subtract(&full, &bounds(20.0, 30.0, 40.0, 20.0));
@@ -5716,11 +6107,104 @@ mod tests {
     }
 
     #[test]
+    fn prepare_quads_routes_rounded_solids_to_the_rounded_pipeline() {
+        let solid = gpui::red().into();
+        let translucent = gpui::Hsla {
+            a: 0.5,
+            ..gpui::red()
+        }
+        .into();
+        let gradient = linear_gradient(
+            0.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        );
+
+        let mut scene = Scene::default();
+        // Side by side so no quad covers another and every one is classified
+        // and drawn on its own.
+        for (index, (radius, border, background)) in [
+            (8.0, 0.0, solid),
+            (8.0, 1.0, solid),
+            (0.0, 0.0, gradient),
+            (12.0, 0.0, translucent),
+            (0.0, 0.0, solid),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut quad = quad_with(radius, border, background);
+            quad.order = index as u32;
+            quad.bounds.origin.x = (index as f32 * 150.0).into();
+            quad.content_mask.bounds = quad.bounds;
+            scene.quads.push(quad);
+        }
+        scene.finish();
+
+        let prepared = prepare_quads(&scene, &[]);
+        assert_eq!(
+            prepared.kinds,
+            vec![
+                QuadKind::RoundedSolid,
+                QuadKind::General,
+                QuadKind::General,
+                QuadKind::RoundedSolid,
+                QuadKind::Solid,
+            ]
+        );
+        // A rounded solid keeps its full bounds: the corner radii are relative
+        // to them, so the shader must see the original rectangle.
+        for (quad, kind) in prepared.quads.iter().zip(&prepared.kinds) {
+            if *kind == QuadKind::RoundedSolid {
+                assert_eq!(quad.bounds.size.width.0, 100.0);
+                assert_eq!(quad.bounds.size.height.0, 100.0);
+            }
+        }
+    }
+
+    #[test]
+    fn rounded_solid_bands_keep_their_original_bounds() {
+        let mut rounded = quad_with(8.0, 0.0, gpui::red().into());
+        rounded.order = 0;
+        let mut cover = quad_with(0.0, 0.0, gpui::white().into());
+        cover.order = 10;
+        cover.bounds.origin.x = 20.0.into();
+        cover.bounds.origin.y = 20.0.into();
+        cover.bounds.size.width = 20.0.into();
+        cover.bounds.size.height = 20.0.into();
+        cover.content_mask.bounds = cover.bounds;
+
+        let mut scene = Scene::default();
+        scene.quads.push(rounded);
+        scene.quads.push(cover);
+        scene.finish();
+
+        let prepared = prepare_quads(&scene, &[]);
+        let bands: Vec<_> = prepared
+            .quads
+            .iter()
+            .zip(&prepared.kinds)
+            .filter(|(_, kind)| **kind == QuadKind::RoundedSolid)
+            .map(|(quad, _)| *quad)
+            .collect();
+        // The later opaque quad covers the middle, so the rounded quad splits
+        // into the four bands around it instead of being cut into flat pieces.
+        assert_eq!(bands.len(), 4);
+        for band in &bands {
+            assert_eq!(band.bounds, rounded.bounds);
+            assert_eq!(band.corner_radii, rounded.corner_radii);
+            // The band's content mask is the only thing that shrinks.
+            assert!(band.content_mask.bounds != rounded.content_mask.bounds);
+        }
+    }
+
+    #[test]
     fn probe_period_parses_repeat_modes() {
-        // The default: one probe per window.
-        assert_eq!(probe_period_from(None), 0);
-        assert_eq!(probe_period_from(Some("")), 0);
-        assert_eq!(probe_period_from(Some("skip")), 0);
+        // Probes synchronize the GPU and must be explicitly requested.
+        assert_eq!(probe_period_from(None), u32::MAX);
+        assert_eq!(probe_period_from(Some("")), u32::MAX);
+        assert_eq!(probe_period_from(Some("skip")), u32::MAX);
+        assert_eq!(probe_period_from(Some("once")), 0);
 
         assert_eq!(probe_period_from(Some("repeat")), PROBE_REPEAT_FRAMES);
         assert_eq!(probe_period_from(Some(" repeat ")), PROBE_REPEAT_FRAMES);

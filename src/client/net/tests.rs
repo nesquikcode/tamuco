@@ -9,7 +9,7 @@ use crate::protocol::chat::{ChatPreview, SizedNickname};
 use super::chats::chat_file_hashes;
 use super::files::should_auto_download;
 
-fn test_net() -> NetState {
+pub(crate) fn test_net() -> NetState {
     let cache_dir = std::env::temp_dir().join(format!("tamuco-test-cache-{}", Uuid::new_v4()));
     NetState {
         runtimes: Mutex::new(Vec::new()),
@@ -56,6 +56,18 @@ pub(super) fn test_net_with_cache(cache_dir: PathBuf) -> NetState {
         cache_dir,
         ..test_net()
     }
+}
+
+/// Acknowledges upload chunks the way the session loop does, for tests that
+/// live outside the `net` module.
+pub(crate) fn advance_upload(net: &NetState, server_index: usize, sha256: &str, sent: u64) {
+    net.advance_upload(server_index, sha256, sent);
+}
+
+/// Fails a queued upload the way the session loop does, for tests that live
+/// outside the `net` module.
+pub(crate) fn fail_upload(net: &NetState, server_index: usize, sha256: &str, reason: &str) {
+    net.fail_upload(server_index, sha256, reason.to_string());
 }
 
 /// Whether any staging file is left under the cache root, including the
@@ -882,4 +894,122 @@ fn failed_chat_update_keeps_the_reason_until_cleared() {
     );
     net.clear_chat_update_error(0, chat);
     assert!(net.chat_update_error(0, chat).is_none());
+}
+
+#[test]
+fn chat_subtitle_is_reused_until_the_preview_changes() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+
+    // A chat without a preview message shows the empty subtitle.
+    let empty = net.chat_subtitle(Some(0), chat);
+    assert_eq!(&*empty, "Нет сообщений");
+
+    // Without a server index the preview is not consulted at all, so the
+    // server-0 preview cached below must not leak into that answer.
+    net.store_preview(0, message(chat, 100));
+    let no_server = net.chat_subtitle(None, chat);
+    assert_eq!(&*no_server, "Нет сообщений");
+    assert!(
+        Arc::ptr_eq(&no_server, &empty),
+        "the empty subtitle must be shared, not rebuilt"
+    );
+
+    // With a preview the subtitle is `author: preview`.
+    let text = net.chat_subtitle(Some(0), chat);
+    assert_eq!(&*text, "tester: hello");
+
+    // Asking again with the same stored preview reuses the cached text.
+    let cached = net.chat_subtitle(Some(0), chat);
+    assert_eq!(&*cached, "tester: hello");
+    assert!(
+        Arc::ptr_eq(&text, &cached),
+        "an unchanged preview rebuilt the subtitle"
+    );
+
+    // Another server index has no preview of its own.
+    assert_eq!(&*net.chat_subtitle(Some(1), chat), "Нет сообщений");
+
+    // Replacing the stored message with an equal but freshly allocated copy
+    // recomputes the text, so a new `Arc` never reuses the stale string.
+    net.store_preview(0, message(chat, 100));
+    let recomputed = net.chat_subtitle(Some(0), chat);
+    assert_eq!(&*recomputed, "tester: hello");
+    assert!(
+        !Arc::ptr_eq(&text, &recomputed),
+        "a replaced message reused the stale subtitle"
+    );
+
+    // A newer preview changes the subtitle.
+    let mut newer = message(chat, 200);
+    newer.content = Arc::new(SizedContent {
+        text: "second".to_string(),
+    });
+    net.store_preview(0, newer);
+    let updated = net.chat_subtitle(Some(0), chat);
+    assert_eq!(&*updated, "tester: second");
+    assert!(!Arc::ptr_eq(&recomputed, &updated));
+
+    // A chat listed without messages drops back to the empty subtitle.
+    net.store_previews(
+        0,
+        vec![ChatPreview {
+            chat,
+            message: None,
+        }],
+    );
+    let cleared = net.chat_subtitle(Some(0), chat);
+    assert_eq!(&*cleared, "Нет сообщений");
+    assert!(Arc::ptr_eq(&cleared, &empty));
+}
+
+#[test]
+fn upload_states_are_exclusive_across_the_animation_inputs() {
+    // `sync_upload_animations` reads progress first, then the stored flag,
+    // then the error. That order is only safe while at most one of the three
+    // describes a file; this walks each transition to confirm it.
+    let path = std::env::temp_dir().join(format!("tamuco-upload-state-{}", Uuid::new_v4()));
+    let size = FILE_CHUNK_SIZE + 5;
+    std::fs::write(&path, vec![4u8; size]).unwrap();
+    let sha256 = "d".repeat(SHA256_HEX_LEN);
+    let net = test_net();
+
+    let state = |net: &NetState| {
+        (
+            net.upload_progress(0, &sha256),
+            net.is_uploaded(0, &sha256),
+            net.upload_error(0, &sha256),
+        )
+    };
+
+    // Never queued: no progress, not stored, no error.
+    assert_eq!(state(&net), (None, false, None));
+
+    // Queued: progress exists and nothing else claims the file.
+    assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+    assert_eq!(state(&net), (Some(0.0), false, None));
+    assert_eq!(
+        net.upload_progress(1, &sha256),
+        None,
+        "progress leaked across servers"
+    );
+
+    // Failed: the job is gone, the error stays, the digest is not stored.
+    fail_upload(&net, 0, &sha256, "denied");
+    assert_eq!(state(&net), (None, false, Some("denied".to_string())));
+    assert_eq!(net.upload_error(1, &sha256), None);
+
+    // Re-queuing clears the error and starts over at zero.
+    assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+    assert_eq!(state(&net), (Some(0.0), false, None));
+
+    // Stored: the job is gone and the digest is flagged as uploaded.
+    net.advance_upload(0, &sha256, size as u64);
+    assert_eq!(state(&net), (None, true, None));
+
+    // A stored digest is not queued again.
+    assert!(net.queue_upload(0, path.clone(), sha256.clone()));
+    assert_eq!(state(&net), (None, true, None));
+
+    let _ = std::fs::remove_file(path);
 }

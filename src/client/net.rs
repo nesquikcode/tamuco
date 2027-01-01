@@ -41,7 +41,7 @@ mod transport;
 pub use cache::{CacheAnalysis, CacheGroup, CacheKind, CachedBlob, DeletedCache};
 pub use stream::StreamSession;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// How often a retry pass over disconnected servers starts. Retries are
 /// sequential: one connection attempt at a time, in config order.

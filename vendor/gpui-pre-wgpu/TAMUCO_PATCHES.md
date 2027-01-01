@@ -706,3 +706,111 @@ tests) were dropped, and the cosmic-text font fixtures referenced
   `assets/fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf` are restored from the
   same zed revision (`d2a4fb6`) the crate is snapshot from, so the
   `include_bytes!` paths in `cosmic_text_system.rs` resolve again.
+
+## Rounded solid pipeline and per-frame CPU cleanup
+
+`probe_scene` showed that rounded solid quads (`qcr`, panels, bubbles, dialogs)
+were going through the general `fs_quad`, which runs the background switch and
+the full border/dash reconstruction on every covered pixel even though the
+background is a single colour and all border widths are zero.
+
+Shader (`src/shaders.wgsl`):
+
+- New `QuadRoundedVarying`, `vs_quad_rounded` and `fs_quad_rounded`. The
+  vertex stage forwards `color` (already `hsla_to_rgba`), flat `border_color`,
+  `clip_distances`, flat `bounds` and flat `corner_radii`; the fragment stage
+  never reads the instance record. It clips first, then takes an interior fast
+  path (`max_corner_radius + 1` inside every edge, which is a subset of the
+  general `is_within_inner_straight_border && !is_near_rounded_corner` test and
+  returns `blend_color(color, 1.0)`), then evaluates the general zero-border
+  reduction verbatim (`reduced_border = (-0.5, -0.5)`): the same `outer_sdf`,
+  the same three `inner_sdf` cases, the same `border_sdf < 0.5` mix (a
+  zero-width border still blurs `border_color` into the antialiasing ramp of a
+  rounded corner) and the same final `blend_color(color, saturate(0.5 -
+  outer_sdf))`. The dash branch is provably a no-op for zero border widths
+  (`dv_* = 0`, `max_t = 0 < 1.0`, `unrounded = false`), so it is omitted.
+- `quad_sdf_impl` merges the `corner_radius == 0.0` case with a point inside
+  the inset quad (`both components <= 0`): both return `max(p) - radius` with
+  no `sqrt`; for radius 0 that is bit-identical to `max(p)`. This removes the
+  `sqrt` from every interior fragment of every rounded quad (both `fs_quad` and
+  the sprites/shadows sharing `quad_sdf_impl`), not only the new pipeline.
+- `fs_quad_rounded` interior fast path only triggers when the quad is larger
+  than `2 * (max_corner_radius + 1)` in both axes (the `point >= margin` and
+  `point <= size - margin` test cannot hold otherwise). Small pills and buttons
+  (height <= 2r + 2) therefore take the general corner SDF path; that is
+  correct, just not accelerated by the interior shortcut.
+- `fs_mono_sprite` clips on `clip_distances` before sampling and uses
+  `textureSampleLevel(..., 0.0)` (atlas has one mip level, so level 0 is what
+  the implicit sample chose, and no derivatives are needed in non-uniform
+  control flow any more).
+- `fs_path` samples the single-mip path intermediate with
+  `textureSampleLevel(..., 0.0)` as well.
+
+Renderer (`src/wgpu_renderer.rs`):
+
+- `WgpuPipelines::quads_rounded` (entry points `vs_quad_rounded` /
+  `fs_quad_rounded`, normal blending so translucent backgrounds and the AA ramp
+  still blend, same layouts and vertex layout as `quads`).
+- `QuadKind::RoundedSolid`. `prepare_quads` routes `QuadClass::Rounded` (solid
+  `background.as_solid()`, all border widths zero, at least one non-zero corner
+  radius, any alpha) to it; bordered and gradient/pattern quads stay
+  `General`. `RoundedSolid` uses the geometry-preserving band branch of
+  `General` (original bounds, radii and border widths are kept; only
+  `content_mask.bounds` shrinks per band) because the rounded edge depends on
+  the original rectangle; `border_hole` returns `None` for it (zero borders).
+  `QuadClass` and the probe counters are unchanged.
+  Batching consequence: `RoundedSolid` and `General` are different pipelines,
+  so interleaved rounded-solid and general quads with the same scissor now form
+  separate draw runs instead of one shared `fs_quad` run. The per-draw state is
+  still deduped by `PassState` where consecutive runs share it.
+- `FrameScratch` on `WgpuRendererCore`: working quads/kinds, cover vectors,
+  `PreparedQuads` outputs, `quad_masks`, three sprite mask vectors and path
+  rasterization vertices are cleared and reused across frames.
+  `InstanceBindings`'s quad kinds/ranges and mask vectors are returned to the
+  scratch by `WgpuRendererCore::recycle` after the frame is submitted.
+  `write_instances` puts the scratch back on both success and error paths
+  (`fill_instances` does the work); the path draw helpers hand `path_vertices`
+  back before their early returns and on `write_instance_binding` errors (and
+  `draw_paths_to_intermediate` checks for the intermediate view before
+  allocating anything).
+- `subtract` returns `SmallVec<[Bounds<ScaledPixels>; 4]>` (four bands at most),
+  removing the per-quad `Vec` allocation.
+- `scene.batches()` is collected once per frame into a `SmallVec<[PrimitiveBatch;
+  16]>` shared by `prepare_texture_bind_groups`, the batch loop and the
+  root-fill test (`root_fill_in_batch`); `root_fill` keeps its signature for
+  the probe and tests.
+- `PassState` skips repeated `set_pipeline` / `set_bind_group` calls within a
+  render pass. It stores an `Arc<wgpu::BindGroup>` clone per slot and compares
+  with `Arc::ptr_eq`, so the state owns a strong reference to every remembered
+  group: a transient group (a path batch's vertex binding or the path
+  intermediate texture bind group) stays alive until it is replaced or the
+  pass state is dropped, and a later bind group can never reuse a cached
+  address and be skipped. `globals_bind_group`, `path_globals_bind_group` and
+  `CachedTextureBindGroup::bind_group` are `Arc<wgpu::BindGroup>` for this.
+  Pipelines stay raw pointers because `WgpuResources` owns them for the whole
+  renderer lifetime. The state is reset when a new pass starts. Bind groups
+  0/1 still dedupe across consecutive quad runs that only differ in scissor.
+- `empty_instance_bind_group` is created lazily against the current
+  `instance_data` and cleared by `grow_instance_data`, so it never keeps a
+  replaced 2 MiB buffer (or texture) alive; the dead inner `data.is_empty()`
+  check in `write_instance_binding` is removed (the early return handles it).
+- `draw_sprites` walks scissor runs inline instead of building a `Vec` per
+  sprite batch (`scissor_runs` stays for its unit test).
+- `render_frame` compares the `GlobalParams`/`GammaParams` bytes with the last
+  written ones and skips the three `queue.write_buffer` calls when the viewport,
+  alpha mode and gamma settings are unchanged.
+
+Tests: `prepare_quads_routes_rounded_solids_to_the_rounded_pipeline` and
+`rounded_solid_bands_keep_their_original_bounds` added; the existing naga
+validation tests compile the new entry points. `cargo test --features
+test-support` in this crate: 62 passed (Windows host; the headless pixel tests
+are `cfg(target_os = "linux")` and did not run here).
+
+Recommended follow-up on Linux (not run here): a headless pixel-equivalence
+test that renders a `RoundedSolid` scene and the same scene with every quad
+forced to `QuadKind::General` (e.g. by a test-only switch in `prepare_quads`)
+and asserts the frames are byte-identical. Cover alpha 1.0 and 0.5 backgrounds,
+a content mask that clips part of a rounded edge, a later opaque quad that
+overlaps part of the rounded quad (the band cut), and a small pill
+(height <= 2 * (radius + 1)) that exercises the general SDF path inside
+`fs_quad_rounded` instead of the interior shortcut.
