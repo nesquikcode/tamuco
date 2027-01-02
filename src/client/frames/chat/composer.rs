@@ -21,8 +21,9 @@ use crate::client::frames::main::{
     EditTarget, MainView, field_activate, field_context, field_drag, field_long_press,
 };
 use crate::client::net::NetState;
-use crate::client::theme::Theme;
+use crate::client::theme::{Theme, fade, mix};
 use crate::client::thumbnail;
+use crate::client::widgets::icons::{Icon, icon};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::{TextField, TextScroll};
 use crate::protocol::chat::Attachments;
@@ -249,8 +250,8 @@ pub(super) fn input_area(
         .flex_shrink_0()
         .w_full()
         .border_t_1()
-        .border_color(theme.colors.divider.rgba())
-        .bg(theme.colors.chat_list.rgba());
+        .border_color(theme.border())
+        .bg(theme.panel_bg());
 
     if !attachments.is_empty() {
         let mut chips = div()
@@ -292,7 +293,7 @@ pub(super) fn input_area(
     // line; the send button is the only filled one.
     let icon_color = theme.colors.text_secondary.rgba();
     let send_icon_color = if can_send {
-        theme.colors.text_primary.rgba()
+        theme.colors.on_accent.rgba()
     } else {
         theme.colors.text_muted.rgba()
     };
@@ -315,7 +316,7 @@ pub(super) fn input_area(
                     .cursor_pointer()
                     .hover(|style| style.bg(theme.colors.hover.rgba()))
                     .on_click(cx.listener(MainView::attach_message_file))
-                    .child(attach_icon(icon_color, metrics.icon_size)),
+                    .child(icon(Icon::Attach, icon_color, metrics.icon_size)),
             )
             .child(
                 TextField::new("message-input", theme, draft.to_string(), "Сообщение...")
@@ -358,89 +359,15 @@ pub(super) fn input_area(
                     .justify_center()
                     .size(px(metrics.control_height))
                     .rounded_full()
-                    .bg(if can_send {
-                        theme.colors.accent.rgba()
-                    } else {
-                        rgba(0x00000000)
-                    })
                     .cursor_pointer()
                     .when(can_send, |this| {
-                        this.hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+                        this.bg(theme.colors.accent.rgba())
+                            .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
                     })
                     .on_click(cx.listener(MainView::send_message))
-                    .child(send_icon(send_icon_color, metrics.icon_size)),
+                    .child(icon(Icon::Send, send_icon_color, metrics.icon_size)),
             ),
     )
-}
-
-/// Hand-drawn send affordance: a right-pointing paper plane. Painted from the
-/// canvas bounds instead of a text glyph, because the bundled Android font has
-/// no arrow characters.
-fn send_icon(color: Rgba, size: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| paint_send_icon(bounds, color, window),
-    )
-    .size(px(size))
-}
-
-fn paint_send_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let left = f32::from(bounds.left());
-    let top = f32::from(bounds.top());
-    let at = |x: f32, y: f32| point(px(left + width * x), px(top + height * y));
-
-    // Nose on the right, two swept wings and a notched tail.
-    let mut plane = PathBuilder::fill();
-    plane.move_to(at(0.94, 0.50));
-    plane.line_to(at(0.08, 0.10));
-    plane.line_to(at(0.36, 0.50));
-    plane.line_to(at(0.08, 0.90));
-    plane.close();
-    if let Ok(path) = plane.build() {
-        window.paint_path(path, color);
-    }
-}
-
-/// Hand-drawn paperclip for the file picker: one continuous wire with a wide
-/// bottom turn, a narrow top turn and an inner hook.
-fn attach_icon(color: Rgba, size: f32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| paint_attach_icon(bounds, color, window),
-    )
-    .size(px(size))
-}
-
-fn paint_attach_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let left = f32::from(bounds.left());
-    let top = f32::from(bounds.top());
-    let at = |x: f32, y: f32| point(px(left + width * x), px(top + height * y));
-    let radii = |r: f32| point(px(width * r), px(height * r));
-    let thickness = px((width * 0.11).max(1.4));
-
-    // The wire turns the same way at every bend, so one stroke reads as a clip.
-    let mut clip = PathBuilder::stroke(thickness);
-    clip.move_to(at(0.72, 0.20));
-    clip.line_to(at(0.72, 0.62));
-    clip.arc_to(radii(0.23), px(0.0), false, true, at(0.28, 0.62));
-    clip.line_to(at(0.28, 0.28));
-    clip.arc_to(radii(0.16), px(0.0), false, true, at(0.58, 0.28));
-    clip.line_to(at(0.58, 0.54));
-    clip.arc_to(radii(0.10), px(0.0), false, true, at(0.40, 0.54));
-    clip.line_to(at(0.40, 0.34));
-    if let Ok(path) = clip.build() {
-        window.paint_path(path, color);
-    }
 }
 
 /// Family of the bundled monospace face used for `Mono` spans.
@@ -522,16 +449,16 @@ fn attachment_chip(
     let mut tile = div()
         .relative()
         .size(px(ATTACHMENT_THUMBNAIL_SIZE))
-        .rounded(px(theme.metrics.corner_radius))
+        .rounded(px(theme.radius()))
         .overflow_hidden()
-        .bg(theme.colors.input.rgba());
+        .bg(theme.colors.surface_alt.rgba());
 
     tile = match &attachment.thumbnail {
         AttachmentThumbnail::Image(image) => tile.child(
             img(Arc::clone(image))
                 .object_fit(ObjectFit::Fill)
                 .size_full()
-                .rounded(px(theme.metrics.corner_radius)),
+                .rounded(px(theme.radius())),
         ),
         AttachmentThumbnail::Extension(label) => tile
             .flex()
@@ -543,7 +470,7 @@ fn attachment_chip(
     };
 
     if failed {
-        tile = tile.child(attachment_status_overlay(theme, "!", true));
+        tile = tile.child(attachment_status_overlay(theme));
     } else if !uploaded {
         tile = tile.child(upload_progress_overlay(theme, progress, animating));
     }
@@ -558,20 +485,22 @@ fn attachment_chip(
     }
 
     tile.child(
-        remove_attachment_button(index, cx)
+        remove_attachment_button(index, media_ink(theme, 0.55), cx)
             .absolute()
             .top(px(2.0))
             .right(px(2.0))
             .size(px(16.0))
             .rounded_full()
-            .bg(with_alpha(gpui::black().into(), 0.55))
-            .text_size(px(10.0))
-            .text_color(theme.colors.text_primary.rgba())
+            .bg(media_scrim(theme, 0.55))
             .hover(|style| style.bg(theme.colors.danger.rgba())),
     )
 }
 
-fn remove_attachment_button(index: usize, cx: &mut Context<MainView>) -> gpui::Stateful<Div> {
+fn remove_attachment_button(
+    index: usize,
+    color: Rgba,
+    cx: &mut Context<MainView>,
+) -> gpui::Stateful<Div> {
     div()
         .id(("remove-attachment", index))
         .flex()
@@ -581,10 +510,12 @@ fn remove_attachment_button(index: usize, cx: &mut Context<MainView>) -> gpui::S
         .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
             view.remove_message_attachment(index, cx);
         }))
-        .child("×")
+        .child(icon(Icon::Close, color, 10.0))
 }
 
-fn attachment_status_overlay(theme: &Theme, glyph: &str, danger: bool) -> Div {
+/// Overlay shown over a failed attachment upload: a warning triangle in the
+/// danger colour, sized with the title font like the old "!" text glyph was.
+fn attachment_status_overlay(theme: &Theme) -> Div {
     div()
         .absolute()
         .top(px(0.0))
@@ -593,23 +524,21 @@ fn attachment_status_overlay(theme: &Theme, glyph: &str, danger: bool) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(with_alpha(gpui::black().into(), 0.55))
-        .text_size(px(theme.metrics.title_font_size))
-        .text_color(if danger {
-            theme.colors.danger.rgba()
-        } else {
-            theme.colors.text_primary.rgba()
-        })
-        .child(glyph.to_string())
+        .rounded(px(theme.radius()))
+        .bg(media_scrim(theme, 0.55))
+        .child(icon(
+            Icon::Alert,
+            mix(theme.colors.danger.rgba(), media_ink(theme, 0.55), 0.35),
+            theme.metrics.title_font_size,
+        ))
 }
 
 fn upload_progress_overlay(theme: &Theme, progress: f32, animating: bool) -> Div {
     let progress = progress.clamp(0.0, 1.0);
     let percent = (progress * 100.0).round() as u32;
-    let track = with_alpha(theme.colors.text_primary.rgba(), 0.28);
+    let track = fade(media_ink(theme, 0.45), 0.3);
     let fill = theme.colors.accent.rgba();
-    let text_color = theme.colors.text_primary.rgba();
+    let text_color = media_ink(theme, 0.45);
 
     div()
         .absolute()
@@ -619,8 +548,8 @@ fn upload_progress_overlay(theme: &Theme, progress: f32, animating: bool) -> Div
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(with_alpha(gpui::black().into(), 0.45))
+        .rounded(px(theme.radius()))
+        .bg(media_scrim(theme, 0.45))
         .child(
             div()
                 .relative()

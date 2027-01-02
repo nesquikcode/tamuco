@@ -1,9 +1,12 @@
 # Tamuco
 
-End-to-end encrypted messenger: a Rust client (Windows desktop, Android
-mobile) and a Rust server. All traffic is authenticated Noise
+A Rust messenger: a GPUI client (Windows desktop, Android mobile) and a Rust
+server. All traffic is authenticated Noise
 (`Noise_XX_25519_ChaChaPoly_BLAKE2s`) over TCP, with a proof-of-work
-challenge guarding the handshake.
+challenge guarding the handshake. Server persistence is encrypted at rest with
+a server-held master key; message bodies are **not** end-to-end encrypted — the
+running server and its plugins see plaintext (see
+[`docs/ENCRYPTION.md`](docs/ENCRYPTION.md)).
 
 ## Components
 
@@ -131,13 +134,31 @@ fields get defaults. Highlights:
 - `window.*` — initial size/position, resizable.
 - `layout.*` — server rail / chat list widths, compact breakpoint.
 - `compact.*` — the compact overlay window (desktop).
-- `appearance.theme` / `appearance.themes_dir` — theme name and folder.
+- `appearance.theme` / `appearance.themes_dir` — theme name and folder. Theme
+  files are v2: a `style` (`calm` / `glass` / `compact`), 32 colour tokens
+  (19 legacy names plus 13 semantic ones) and 12 metrics. The Appearance page
+  offers five presets, seven accent palettes and live colour/radius/density/font
+  editing; older theme files load unchanged and the stock legacy default is
+  migrated once (see [`docs/UI_KIT.md`](docs/UI_KIT.md)).
 - `appearance.ui_scale` — UI scale (0.5..3.0; Android defaults to 1.35,
   desktop to 1.0).
 - `profile.*` — default nickname/avatar; `servers[].profile` overrides
   per server.
 - `servers[]` — name, host, port, username, client UUID, pinned server
   key, auto-connect.
+
+## Documentation
+
+- [`docs/ENCRYPTION.md`](docs/ENCRYPTION.md) — at-rest envelope, master key and
+  what the encryption does not cover.
+- [`docs/PLUGINS.md`](docs/PLUGINS.md) — plugin API, ABI, capabilities and wire
+  reservation.
+- [`docs/UI_KIT.md`](docs/UI_KIT.md) — client theme v2, UI kit components and
+  the vector icon set.
+- [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) — client/renderer performance
+  audit, measurement plan and roadmap.
+- [`docs/DEBUG_OVERLAY.md`](docs/DEBUG_OVERLAY.md) — dev-builds-only frame
+  metrics overlay.
 
 ## Protocol docs
 

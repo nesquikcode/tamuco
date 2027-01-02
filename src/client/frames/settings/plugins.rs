@@ -13,6 +13,7 @@ use crate::client::config::PluginsConfig;
 use crate::client::frames::main::MainView;
 use crate::client::plugins::{PluginHost, SettingsRow};
 use crate::client::theme::Theme;
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant, KitStyle};
 use crate::protocol::plugin::PluginManifest;
 
 /// Standalone Plugins page: the same blocks the appearance page used to show,
@@ -24,6 +25,7 @@ pub(super) fn plugins_body(
     theme: &Theme,
     cx: &mut Context<MainView>,
 ) -> Div {
+    let kit = KitStyle::from_theme(theme);
     div()
         .flex()
         .flex_col()
@@ -31,9 +33,9 @@ pub(super) fn plugins_body(
         .child(note(
             "Плагины загружаются при запуске клиента. Включение и каталог задаются в файле конфигурации."
                 .to_string(),
-            theme,
+            kit,
         ))
-        .child(plugins_section(plugins, host, config_path, theme, cx))
+        .child(plugins_section(plugins, host, config_path, kit, cx))
 }
 
 /// One block per loaded plugin plus whatever settings sections the plugin
@@ -42,16 +44,16 @@ pub(super) fn plugins_section(
     plugins: &PluginsConfig,
     host: &PluginHost,
     config_path: &Path,
-    theme: &Theme,
+    kit: KitStyle,
     cx: &mut Context<MainView>,
 ) -> Div {
     let mut section = div().flex().flex_col().gap(px(2.0));
 
     if !plugins.enabled {
-        return section.child(note(disabled_hint(config_path), theme));
+        return section.child(note(disabled_hint(config_path), kit));
     }
     if host.is_empty() {
-        return section.child(note(empty_hint(&plugins.directory), theme));
+        return section.child(note(empty_hint(&plugins.directory), kit));
     }
 
     for manifest in host.manifests() {
@@ -60,14 +62,14 @@ pub(super) fn plugins_section(
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
-                .pt(px(theme.metrics.small_spacing))
+                .pt(px(kit.small_spacing))
                 .child(
                     div()
-                        .text_size(px(theme.metrics.font_size))
-                        .text_color(theme.colors.text_primary.rgba())
+                        .text_size(px(kit.font_size))
+                        .text_color(kit.text_primary)
                         .child(manifest.name.clone()),
                 )
-                .child(note(plugin_caption(manifest), theme)),
+                .child(note(plugin_caption(manifest), kit)),
         );
     }
 
@@ -76,36 +78,32 @@ pub(super) fn plugins_section(
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .pt(px(theme.metrics.small_spacing))
+            .pt(px(kit.small_spacing))
             .child(
                 div()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_secondary.rgba())
+                    .text_size(px(kit.small_font_size))
+                    .text_color(kit.text_secondary)
                     .child(block.title),
             );
 
         for (row_index, row) in block.rows.into_iter().enumerate() {
             rows = match row {
-                SettingsRow::Text(text) => rows.child(note(text, theme)),
-                SettingsRow::Button { label, command } => {
-                    let hover = theme.colors.accent_hover.rgba();
-                    rows.child(
-                        div()
-                            .id(("plugin-command", section_index * 1000 + row_index))
-                            .px(px(theme.metrics.spacing + 2.0))
-                            .py(px(5.0))
-                            .rounded(px(4.0))
-                            .bg(theme.colors.accent.rgba())
-                            .text_size(px(theme.metrics.small_font_size))
-                            .text_color(theme.colors.text_primary.rgba())
-                            .hover(move |style| style.bg(hover))
-                            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
-                                view.apply_plugin_command(command.clone(), window, cx);
-                                cx.notify();
-                            }))
-                            .child(label),
+                SettingsRow::Text(text) => rows.child(note(text, kit)),
+                SettingsRow::Button { label, command } => rows.child(
+                    Button::from_kit_variant(
+                        ("plugin-command", section_index * 1000 + row_index),
+                        kit,
+                        label,
+                        ButtonVariant::Primary,
                     )
-                }
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(
+                        move |view, _: &gpui::ClickEvent, window, cx| {
+                            view.apply_plugin_command(command.clone(), window, cx);
+                            cx.notify();
+                        },
+                    )),
+                ),
             };
         }
 
@@ -116,10 +114,10 @@ pub(super) fn plugins_section(
 }
 
 /// Muted explanatory line inside the section.
-fn note(text: String, theme: &Theme) -> Div {
+fn note(text: String, kit: KitStyle) -> Div {
     div()
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_muted.rgba())
+        .text_size(px(kit.small_font_size))
+        .text_color(kit.text_muted)
         .child(text)
 }
 

@@ -8,10 +8,11 @@ use crate::client::frames::main::{
 };
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant, KitStyle, Modal};
 use crate::client::widgets::text_input::TextField;
 
 use super::draft::{DialogField, ServerDialogDraft};
-use super::widgets::{DialogChoice, action_button, chevron, choice_button, label, reuse_button};
+use super::widgets::{DialogChoice, chevron, choice_chip, label, reuse_button};
 
 /// Full-window dimming overlay with the centered dialog panel.
 pub fn overlay(
@@ -28,23 +29,19 @@ pub fn overlay(
     // which missed the line-layout cache for all panel text each frame. The
     // panel still fades and slides in.
     let panel_width = (420.0_f32.min((layout.width - 32.0).max(280.0))).max(220.0);
-    let backdrop = gpui::Rgba {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.5 * appear,
-    };
+    let kit = KitStyle::from_theme(theme);
 
     let mut uuid_choices = div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap(px(theme.metrics.small_spacing))
+        .gap(px(kit.small_spacing))
         .child(
-            choice_button(
+            choice_chip(
                 ElementId::named_usize("uuid-source", 0),
                 "New UUID",
                 draft.uuid_reuse.is_none(),
-                theme,
+                kit,
             )
             .on_click(cx.listener(MainView::dialog_uuid_new)),
         );
@@ -56,21 +53,22 @@ pub fn overlay(
             draft.uuid_reuse == Some(index),
             index,
             DialogChoice::Uuid,
-            theme,
+            kit,
             cx,
         ));
     }
 
     let mut key_choices = div()
         .flex()
+        .flex_wrap()
         .items_center()
-        .gap(px(theme.metrics.small_spacing))
+        .gap(px(kit.small_spacing))
         .child(
-            choice_button(
+            choice_chip(
                 ElementId::named_usize("key-source", 0),
                 "New key",
                 draft.key_pin.is_none(),
-                theme,
+                kit,
             )
             .on_click(cx.listener(MainView::dialog_key_new)),
         );
@@ -85,7 +83,7 @@ pub fn overlay(
             draft.key_pin == Some(index),
             index,
             DialogChoice::Key,
-            theme,
+            kit,
             cx,
         ));
     }
@@ -108,107 +106,122 @@ pub fn overlay(
             .unwrap_or_else(|| path.display().to_string())
     });
 
-    let mut panel = div()
-        .w(px(panel_width))
-        .opacity(appear)
-        .mt(px((1.0 - appear) * 14.0))
-        .flex()
-        .flex_col()
-        .gap(px(theme.metrics.spacing))
-        .p(px(theme.metrics.spacing + 4.0))
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.chat_list.rgba())
-        .border_1()
-        .border_color(theme.colors.divider.rgba())
-        .child(
-            div()
-                .text_size(px(theme.metrics.title_font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .child(title),
-        )
-        .child(label("Name", theme))
-        .child(
-            TextField::new("dialog-name", theme, draft.name.clone(), "My server")
-                .focused(name_focused)
-                .editing(draft.edit)
-                .on_activate(field_activate(cx, EditTarget::Server(DialogField::Name)))
-                .on_drag(field_drag(cx, EditTarget::Server(DialogField::Name)))
-                .on_context(field_context(cx, EditTarget::Server(DialogField::Name))),
-        )
-        .child(label("Address", theme))
-        .child(
-            TextField::new(
-                "dialog-address",
-                theme,
-                draft.host_port.clone(),
-                "127.0.0.1:8080",
-            )
-            .focused(host_focused)
+    let mut modal = Modal::with_kit(
+        "server-dialog-scroll",
+        "server-dialog-close",
+        kit,
+        panel_width,
+        appear,
+    )
+    .title(title)
+    .on_backdrop(cx.listener(MainView::dismiss_text_input))
+    .child(label("Name", kit))
+    .child(
+        TextField::new("dialog-name", theme, draft.name.clone(), "My server")
+            .focused(name_focused)
             .editing(draft.edit)
-            .on_activate(field_activate(cx, EditTarget::Server(DialogField::Address)))
-            .on_drag(field_drag(cx, EditTarget::Server(DialogField::Address)))
-            .on_context(field_context(cx, EditTarget::Server(DialogField::Address))),
+            .on_activate(field_activate(cx, EditTarget::Server(DialogField::Name)))
+            .on_drag(field_drag(cx, EditTarget::Server(DialogField::Name)))
+            .on_context(field_context(cx, EditTarget::Server(DialogField::Name))),
+    )
+    .child(label("Address", kit))
+    .child(
+        TextField::new(
+            "dialog-address",
+            theme,
+            draft.host_port.clone(),
+            "127.0.0.1:8080",
         )
-        .child(label("Username", theme))
-        .child(
-            TextField::new("dialog-username", theme, draft.username.clone(), "optional")
-                .focused(username_focused)
-                .editing(draft.edit)
-                .on_activate(field_activate(
-                    cx,
-                    EditTarget::Server(DialogField::Username),
-                ))
-                .on_drag(field_drag(cx, EditTarget::Server(DialogField::Username)))
-                .on_context(field_context(cx, EditTarget::Server(DialogField::Username))),
-        )
-        .child(
-            div()
-                .id("dialog-advanced")
-                .flex()
-                .items_center()
-                .justify_between()
-                .h(px(32.0))
-                .px(px(theme.metrics.spacing))
-                .rounded(px(6.0))
-                .bg(theme.colors.input.rgba())
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .on_click(cx.listener(MainView::dialog_toggle_advanced))
-                .child("Advanced")
-                .child(chevron(draft.advanced_open, theme)),
-        );
+        .focused(host_focused)
+        .editing(draft.edit)
+        .on_activate(field_activate(cx, EditTarget::Server(DialogField::Address)))
+        .on_drag(field_drag(cx, EditTarget::Server(DialogField::Address)))
+        .on_context(field_context(cx, EditTarget::Server(DialogField::Address))),
+    )
+    .child(label("Username", kit))
+    .child(
+        TextField::new("dialog-username", theme, draft.username.clone(), "optional")
+            .focused(username_focused)
+            .editing(draft.edit)
+            .on_activate(field_activate(
+                cx,
+                EditTarget::Server(DialogField::Username),
+            ))
+            .on_drag(field_drag(cx, EditTarget::Server(DialogField::Username)))
+            .on_context(field_context(cx, EditTarget::Server(DialogField::Username))),
+    )
+    .child(
+        Button::from_kit_variant("dialog-advanced", kit, "Advanced", ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .full_width()
+            .trailing(chevron(draft.advanced_open, kit))
+            .on_click(cx.listener(MainView::dialog_toggle_advanced)),
+    );
 
     if draft.advanced_open {
-        panel = panel.child(label("Profile", theme)).child(
+        modal = modal.child(label("Profile", kit)).child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme.metrics.small_spacing))
+                .gap(px(kit.small_spacing))
                 .child(
-                    choice_button(
+                    choice_chip(
                         ElementId::Name("dialog-profile-shared".into()),
                         "Shared",
                         !draft.profile_separate,
-                        theme,
+                        kit,
                     )
                     .on_click(cx.listener(MainView::dialog_profile_shared)),
                 )
                 .child(
-                    choice_button(
+                    choice_chip(
                         ElementId::Name("dialog-profile-separate".into()),
                         "Separate",
                         draft.profile_separate,
-                        theme,
+                        kit,
                     )
                     .on_click(cx.listener(MainView::dialog_profile_separate)),
                 ),
         );
 
         if draft.profile_separate {
-            panel = panel
-                .child(label("Nickname", theme))
+            let mut avatar_row = div().flex().items_center().gap(px(kit.small_spacing));
+            if let Some(label) = profile_avatar_label {
+                avatar_row = avatar_row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .truncate()
+                        .text_size(px(kit.small_font_size))
+                        .text_color(kit.text_secondary)
+                        .child(label),
+                );
+            }
+            avatar_row = avatar_row.child(
+                Button::from_kit_variant(
+                    "dialog-avatar-pick",
+                    kit,
+                    "Choose avatar",
+                    ButtonVariant::Secondary,
+                )
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(MainView::dialog_pick_avatar)),
+            );
+            if draft.profile_avatar.is_some() {
+                avatar_row = avatar_row.child(
+                    Button::from_kit_variant(
+                        "dialog-avatar-clear",
+                        kit,
+                        "Remove",
+                        ButtonVariant::Secondary,
+                    )
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(MainView::dialog_clear_avatar)),
+                );
+            }
+
+            modal = modal
+                .child(label("Nickname", kit))
                 .child(
                     TextField::new(
                         "dialog-profile-nickname",
@@ -231,40 +244,14 @@ pub fn overlay(
                         EditTarget::Server(DialogField::ProfileNickname),
                     )),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(theme.metrics.small_spacing))
-                        .when_some(profile_avatar_label, |this, label| {
-                            this.child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.0))
-                                    .truncate()
-                                    .text_size(px(theme.metrics.small_font_size))
-                                    .text_color(theme.colors.text_secondary.rgba())
-                                    .child(label),
-                            )
-                        })
-                        .child(
-                            action_button("dialog-avatar-pick", "Choose avatar", theme, false)
-                                .on_click(cx.listener(MainView::dialog_pick_avatar)),
-                        )
-                        .when(draft.profile_avatar.is_some(), |this| {
-                            this.child(
-                                action_button("dialog-avatar-clear", "Remove", theme, false)
-                                    .on_click(cx.listener(MainView::dialog_clear_avatar)),
-                            )
-                        }),
-                );
+                .child(avatar_row);
         }
 
         if editing.is_none() {
-            panel = panel
-                .child(label("Client UUID", theme))
+            modal = modal
+                .child(label("Client UUID", kit))
                 .child(uuid_choices)
-                .child(label("Server key", theme))
+                .child(label("Server key", kit))
                 .child(key_choices);
         } else {
             let pinned = config
@@ -272,91 +259,53 @@ pub fn overlay(
                 .get(editing.unwrap())
                 .is_some_and(|server| server.pinned_server_key.is_some());
 
-            panel = panel.when(pinned, |this| {
-                this.child(
-                    choice_button(
+            if pinned {
+                modal = modal.child(
+                    choice_chip(
                         ElementId::Name("dialog-clear-pin".into()),
                         "Clear pinned key",
                         draft.clear_pin,
-                        theme,
+                        kit,
                     )
                     .on_click(cx.listener(MainView::dialog_toggle_clear_pin)),
-                )
-            });
+                );
+            }
         }
 
-        panel = panel.child(
-            choice_button(
+        modal = modal.child(
+            choice_chip(
                 ElementId::Name("dialog-auto-connect".into()),
                 "Connect automatically",
                 draft.auto_connect,
-                theme,
+                kit,
             )
             .on_click(cx.listener(MainView::dialog_toggle_auto_connect)),
         );
     }
 
-    panel = panel
-        .when_some(draft.error.clone(), |this, error| {
-            this.child(
-                div()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.danger.rgba())
-                    .child(error),
-            )
-        })
-        .child(
+    if let Some(error) = draft.error.clone() {
+        modal = modal.child(
             div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(theme.metrics.small_spacing))
-                .child(
-                    action_button("dialog-cancel", "Cancel", theme, false)
-                        .on_click(cx.listener(MainView::dialog_cancel)),
-                )
-                .child(
-                    action_button(
-                        "dialog-submit",
-                        if editing.is_some() { "Save" } else { "Add" },
-                        theme,
-                        true,
-                    )
-                    .on_click(cx.listener(MainView::dialog_submit_click)),
-                ),
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.danger)
+                .child(error),
         );
+    }
 
-    div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full()
-        .occlude()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(MainView::dismiss_text_input),
+    modal
+        .footer(
+            Button::from_kit_variant("dialog-cancel", kit, "Cancel", ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(MainView::dialog_cancel)),
         )
-        .child(
-            // Dim the whole backdrop. The panel is opaque and is painted above
-            // this child, so clipping the scrim to the panel strip left the
-            // margins and the area above/below a content-sized panel bright;
-            // one full-window blend while a modal is open is exact.
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
-                .bg(backdrop),
-        )
-        .child(
-            div()
-                .id("server-dialog-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .py(px(theme.metrics.spacing))
-                .child(panel.flex_shrink_0()),
+        .footer(
+            Button::from_kit_variant(
+                "dialog-submit",
+                kit,
+                if editing.is_some() { "Save" } else { "Add" },
+                ButtonVariant::Primary,
+            )
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(MainView::dialog_submit_click)),
         )
 }

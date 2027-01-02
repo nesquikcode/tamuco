@@ -6,10 +6,7 @@
 
 use std::rc::Rc;
 
-use gpui::{
-    Context, Div, IntoElement, PathBuilder, Rgba, SharedString, Stateful, canvas, div, point,
-    prelude::*, px,
-};
+use gpui::{Context, IntoElement, PathBuilder, Rgba, canvas, div, point, prelude::*, px};
 use qrcodegen::{QrCode, QrCodeEcc};
 use uuid::Uuid;
 
@@ -17,6 +14,7 @@ use crate::client::display;
 use crate::client::frames::main::MainView;
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant, KitStyle, Modal};
 
 /// Draft state while the transfer panel is open.
 #[derive(Clone)]
@@ -108,12 +106,7 @@ pub fn overlay(
     // which missed the line-layout cache for all panel text each frame. The
     // panel still fades and slides in.
     let panel_width = (420.0_f32.min((layout.width - 32.0).max(280.0))).max(220.0);
-    let backdrop = Rgba {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.5 * appear,
-    };
+    let kit = KitStyle::from_theme(theme);
 
     let handle = draft
         .username
@@ -122,110 +115,102 @@ pub fn overlay(
 
     let error = draft.error.clone();
     let link = draft.link.clone();
-    let qr_px = (panel_width - 2.0 * (theme.metrics.spacing + 4.0) - 40.0).clamp(120.0, 240.0);
+    let qr_px = (panel_width - 2.0 * (kit.spacing + 4.0) - 40.0).clamp(120.0, 240.0);
 
-    let panel = div()
-        .w(px(panel_width))
-        .opacity(appear)
-        .mt(px((1.0 - appear) * 14.0))
-        .flex()
-        .flex_col()
-        .gap(px(theme.metrics.spacing))
-        .p(px(theme.metrics.spacing + 4.0))
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.chat_list.rgba())
-        .border_1()
-        .border_color(theme.colors.divider.rgba())
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(theme.metrics.title_font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child("Перенос аккаунта"),
-                )
-                .child(
-                    action_button("account-transfer-close-x", "Закрыть", theme, false)
-                        .on_click(cx.listener(MainView::account_transfer_close)),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme.metrics.font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child(draft.server_name.clone()),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_muted.rgba())
-                        .child(draft.address.clone()),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme.metrics.font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child(draft.display_name()),
-                )
-                .when_some(handle, |this, handle| {
-                    this.child(
-                        div()
-                            .truncate()
-                            .text_size(px(theme.metrics.small_font_size))
-                            .text_color(theme.colors.text_secondary.rgba())
-                            .child(handle),
-                    )
-                }),
-        )
-        .when_some(error, |this, error| {
-            this.child(
+    let mut modal = Modal::with_kit(
+        "account-transfer-scroll",
+        "account-transfer-close-x",
+        kit,
+        panel_width,
+        appear,
+    )
+    .title("Перенос аккаунта")
+    .on_close(cx.listener(MainView::account_transfer_close))
+    .on_backdrop(cx.listener(MainView::dismiss_text_input))
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
                 div()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.danger.rgba())
-                    .child(error),
+                    .truncate()
+                    .text_size(px(kit.font_size))
+                    .text_color(kit.text_primary)
+                    .child(draft.server_name.clone()),
             )
-        })
-        .when_some(draft.qr.as_ref(), |this, qr| {
-            this.child(div().flex().justify_center().child(qr.canvas(qr_px, theme)))
-        })
-        .when_some(link, |this, link| {
-            this.child(
+            .child(
                 div()
-                    .w_full()
-                    .min_w(px(0.0))
-                    .p(px(theme.metrics.small_spacing))
-                    .rounded(px(4.0))
-                    .bg(theme.colors.input.rgba())
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(theme.metrics.small_font_size))
-                            .text_color(theme.colors.text_secondary.rgba())
-                            .child(link),
-                    ),
+                    .truncate()
+                    .text_size(px(kit.small_font_size))
+                    .text_color(kit.text_muted)
+                    .child(draft.address.clone()),
+            ),
+    )
+    .child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(kit.font_size))
+                    .text_color(kit.text_primary)
+                    .child(draft.display_name()),
             )
-        })
+            .when_some(handle, |this, handle| {
+                this.child(
+                    div()
+                        .truncate()
+                        .text_size(px(kit.small_font_size))
+                        .text_color(kit.text_secondary)
+                        .child(handle),
+                )
+            }),
+    );
+
+    if let Some(error) = error {
+        modal = modal.child(
+            div()
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.danger)
+                .child(error),
+        );
+    }
+
+    if let Some(qr) = draft.qr.as_ref() {
+        modal = modal.child(
+            div()
+                .flex()
+                .justify_center()
+                .child(qr.canvas(qr_px, kit.border)),
+        );
+    }
+
+    if let Some(link) = link {
+        modal = modal.child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .p(px(kit.small_spacing))
+                .rounded(px(kit.control_radius))
+                .bg(kit.input)
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(kit.small_font_size))
+                        .text_color(kit.text_secondary)
+                        .child(link),
+                ),
+        );
+    }
+
+    modal = modal
         .child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_muted)
                 .child(
                     "Откройте эту ссылку или QR-код на другом устройстве. \
                      Сервер добавится вместе с ключом и UUID аккаунта.",
@@ -233,71 +218,38 @@ pub fn overlay(
         )
         .child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.danger.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.danger)
                 .child("Код содержит ключ доступа — не показывайте его посторонним."),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(theme.metrics.small_spacing))
-                .when(draft.link.is_some(), |this| {
-                    this.child(
-                        action_button(
-                            "account-transfer-copy",
-                            if draft.copied {
-                                "Скопировано"
-                            } else {
-                                "Скопировать ссылку"
-                            },
-                            theme,
-                            true,
-                        )
-                        .on_click(cx.listener(MainView::account_transfer_copy)),
-                    )
-                }),
         );
 
-    div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full()
-        .occlude()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(MainView::dismiss_text_input),
-        )
-        .child(
-            // One full-window scrim: the panel is opaque and is painted above
-            // this child, so partial clipping would leave bright margins.
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
-                .bg(backdrop),
-        )
-        .child(
-            div()
-                .id("account-transfer-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .py(px(theme.metrics.spacing))
-                .child(panel.flex_shrink_0()),
-        )
+    if draft.link.is_some() {
+        modal = modal.footer(
+            Button::from_kit_variant(
+                "account-transfer-copy",
+                kit,
+                if draft.copied {
+                    "Скопировано"
+                } else {
+                    "Скопировать ссылку"
+                },
+                ButtonVariant::Primary,
+            )
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(MainView::account_transfer_copy)),
+        );
+    }
+
+    modal
 }
 
 impl QrGrid {
     /// White framed QR block. The dark modules are one filled path, which keeps
     /// the paint pass to a single GPU path instead of hundreds of quads.
-    fn canvas(self: &Rc<Self>, size: f32, theme: &Theme) -> impl IntoElement {
+    fn canvas(self: &Rc<Self>, size: f32, frame: Rgba) -> impl IntoElement {
         let grid = self.clone();
+        // QR codes are scanned by cameras: the paper module must stay white
+        // and the ink near-black regardless of the theme.
         let paper = Rgba {
             r: 1.0,
             g: 1.0,
@@ -310,7 +262,6 @@ impl QrGrid {
             b: 0.05,
             a: 1.0,
         };
-        let frame = theme.colors.divider.rgba();
 
         div()
             .p(px(20.0))
@@ -360,35 +311,6 @@ impl QrGrid {
                 .size(px(size)),
             )
     }
-}
-
-fn action_button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    theme: &Theme,
-    primary: bool,
-) -> Stateful<Div> {
-    let bg = if primary {
-        theme.colors.accent.rgba()
-    } else {
-        theme.colors.input.rgba()
-    };
-    let hover = if primary {
-        theme.colors.accent_hover.rgba()
-    } else {
-        theme.colors.hover.rgba()
-    };
-
-    div()
-        .id(id)
-        .px(px(theme.metrics.spacing + 2.0))
-        .py(px(5.0))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_primary.rgba())
-        .hover(move |style| style.bg(hover))
-        .child(label.into())
 }
 
 #[cfg(test)]

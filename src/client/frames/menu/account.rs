@@ -9,12 +9,12 @@ use crate::client::avatar;
 use crate::client::config::ClientConfig;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
-use crate::client::theme::Theme;
-use crate::client::widgets::icons::back_icon;
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::{IconButton, KitStyle};
 
 pub(super) fn card(
     config: &ClientConfig,
-    theme: &Theme,
+    kit: KitStyle,
     server_index: Option<usize>,
     cx: &mut Context<MainView>,
 ) -> Div {
@@ -31,12 +31,12 @@ pub(super) fn card(
         .relative()
         .flex()
         .items_center()
-        .gap(px(theme.metrics.spacing))
-        .px(px(theme.metrics.spacing))
-        .py(px(theme.metrics.spacing + 2.0))
-        .pr(px(theme.metrics.spacing + 36.0))
+        .gap(px(kit.spacing))
+        .px(px(kit.spacing))
+        .py(px(kit.spacing + 2.0))
+        .pr(px(kit.spacing + 36.0))
         .border_b_1()
-        .border_color(theme.colors.divider.rgba())
+        .border_color(kit.divider)
         .child(
             div()
                 .flex()
@@ -46,9 +46,9 @@ pub(super) fn card(
                 .flex_shrink_0()
                 .rounded_full()
                 .overflow_hidden()
-                .bg(theme.colors.input.rgba())
-                .text_size(px(theme.metrics.title_font_size))
-                .text_color(theme.colors.text_primary.rgba())
+                .bg(kit.input)
+                .text_size(px(kit.title_font_size))
+                .text_color(kit.text_primary)
                 .when_some(avatar_path, |this, path| this.child(avatar::element(&path)))
                 .when(!has_avatar, |this| this.child(initial)),
         )
@@ -62,33 +62,30 @@ pub(super) fn card(
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(theme.metrics.title_font_size))
+                        .text_size(px(kit.title_font_size))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(theme.colors.text_primary.rgba())
+                        .text_color(kit.text_primary)
                         .child(nickname),
                 )
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_secondary.rgba())
+                        .text_size(px(kit.small_font_size))
+                        .text_color(kit.text_secondary)
                         .opacity(0.55)
                         .child(handle),
                 ),
         )
         .child(
             div()
-                .id("menu-back")
                 .absolute()
-                .top(px(theme.metrics.small_spacing))
-                .right(px(theme.metrics.small_spacing))
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(30.0))
-                .rounded(px(4.0))
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .on_click(cx.listener(MainView::close_menu))
-                .child(back_icon(theme.colors.text_secondary.rgba(), 18.0)),
+                .top(px(kit.small_spacing))
+                .right(px(kit.small_spacing))
+                .child(
+                    IconButton::with_kit("menu-back", kit)
+                        .size(30.0)
+                        .child(icon(Icon::Back, kit.text_secondary, 18.0))
+                        .on_click(cx.listener(MainView::close_menu)),
+                ),
         )
 }

@@ -22,6 +22,11 @@ const MAX_INSTANCE_BUFFER_SIZE: u64 = 256 * 1024 * 1024;
 
 const INSTANCE_TEXTURE_TEXEL_SIZE: u64 = 16;
 
+/// wgpu's `STORAGE_BINDING_SIZE_ALIGNMENT`: the effective size of a storage
+/// buffer binding has to be a multiple of this, or `create_bind_group` fails
+/// with `UnalignedEffectiveBufferBindingSizeForStorage`.
+const STORAGE_BINDING_SIZE_ALIGNMENT: u64 = 4;
+
 /// Shader variant for backends with storage buffer support: the shared shader
 /// logic plus the storage-buffer instance transport.
 const STORAGE_BUFFER_SHADERS: &str = concat!(
@@ -55,6 +60,68 @@ fn least_common_multiple(left: u64, right: u64) -> u64 {
         second = remainder;
     }
     left / first * right
+}
+
+/// Rounds a storage instance data buffer size down to a multiple of
+/// [`STORAGE_BINDING_SIZE_ALIGNMENT`].
+///
+/// The instance data binding covers the whole storage buffer, so its effective
+/// binding size is the buffer size. Device limits (`max_buffer_size`,
+/// `max_storage_buffer_binding_size`) are not guaranteed to be rounded, so a
+/// capacity clamped to such a limit could keep a remainder that wgpu rejects on
+/// bind. Rounding down keeps the capacity inside the limit. Because
+/// `instance_slot` reserves at least 16 bytes per allocation, any limit large
+/// enough for one allocation (>= 16) still holds one after rounding to 4.
+/// Limits below 4 do not occur on real devices (device limits are far above
+/// the 16-byte allocation minimum), but if one did the clamp would yield 0:
+/// initialization would pass that 0 to `create_buffer(size: 0)`
+/// (`initial_capacity = min(2 MiB, max_buffer_size)`) before any grow, and
+/// `grow_instance_data` would report its explicit "above the maximum" error.
+fn clamp_storage_instance_buffer_size(size: u64) -> u64 {
+    size - size % STORAGE_BINDING_SIZE_ALIGNMENT
+}
+
+/// Byte ceiling of the storage instance data buffer for a device: the smaller
+/// of the two buffer limits and [`MAX_INSTANCE_BUFFER_SIZE`], rounded down to a
+/// size the whole-buffer binding accepts (see
+/// [`clamp_storage_instance_buffer_size`]).
+fn storage_instance_buffer_limit(
+    max_buffer_size: u64,
+    max_storage_buffer_binding_size: u64,
+) -> u64 {
+    clamp_storage_instance_buffer_size(
+        max_buffer_size
+            .min(max_storage_buffer_binding_size)
+            .min(MAX_INSTANCE_BUFFER_SIZE),
+    )
+}
+
+/// Placement of one primitive array inside the frame's instance data:
+/// `(byte offset, reserved bytes)`.
+///
+/// The offset is a whole multiple of the record stride as well as of the
+/// transport alignment, so `offset / stride` is the absolute index of the
+/// array's first record and the draw can name its records with
+/// `first_instance` against the single buffer-wide bind group. It is also a
+/// texel multiple on the WebGL path, and the reserved size ends on a texel
+/// boundary there so the zero padding of a final partial texel cannot overlap
+/// the next allocation. Both transports reserve at least 16 bytes, because wgpu
+/// rejects a zero-sized binding.
+fn instance_slot(
+    instance_offset: u64,
+    data_size: u64,
+    stride: u64,
+    alignment: u64,
+    uses_webgl_instance_data: bool,
+) -> (u64, u64) {
+    let size = data_size.max(16);
+    let alignment = least_common_multiple(alignment.max(1), stride.max(1));
+    let allocation_size = if uses_webgl_instance_data {
+        size.next_multiple_of(INSTANCE_TEXTURE_TEXEL_SIZE)
+    } else {
+        size
+    };
+    (instance_offset.next_multiple_of(alignment), allocation_size)
 }
 
 #[repr(C)]
@@ -135,6 +202,9 @@ struct WgpuPipelines {
     /// Tamuco: rounded, borderless, solid-colour quads, drawn by a shader that
     /// has no background switch or border reconstruction.
     quads_rounded: wgpu::RenderPipeline,
+    /// Tamuco: bordered quads with a solid background, drawn by a shader that
+    /// skips the background switch and shares the general border path.
+    quads_bordered: wgpu::RenderPipeline,
     shadows: wgpu::RenderPipeline,
     path_rasterization: wgpu::RenderPipeline,
     paths: wgpu::RenderPipeline,
@@ -149,11 +219,11 @@ struct WgpuPipelines {
 /// One frame allocation of instance data, ready to bind.
 struct InstanceBinding {
     bind_group: Arc<wgpu::BindGroup>,
-    /// Index of the allocation's first instance within the bound data. Always
-    /// zero on the storage-buffer path, where the binding offset already
-    /// positions the array; on the WebGL texture path the shader indexes the
-    /// shared instance texture absolutely, so draws must offset their
-    /// instance (or vertex) ranges by this value.
+    /// Index of the allocation's first record within the bound data
+    /// (`offset / stride`). Both transports bind the whole instance storage
+    /// buffer or the whole WebGL instance texture and the shaders index that
+    /// array absolutely, so every draw must offset its instance (or vertex)
+    /// range by this value.
     first_instance: u32,
 }
 
@@ -266,12 +336,21 @@ struct WgpuResources {
     globals_bind_group: Arc<wgpu::BindGroup>,
     path_globals_bind_group: Arc<wgpu::BindGroup>,
     instance_data: InstanceData,
-    /// Shared binding for empty primitive arrays, created lazily against the
-    /// current `instance_data` and cleared when it grows, so it never keeps an
-    /// old buffer or texture alive.
-    empty_instance_bind_group: Option<Arc<wgpu::BindGroup>>,
+    /// The one binding over the whole current `instance_data` allocation,
+    /// created lazily and cleared when it grows, so it never keeps an old
+    /// buffer or texture alive. Every frame allocation of every primitive kind
+    /// is bound through it: the shaders index the instance array absolutely and
+    /// a draw's `first_instance` positions its records inside it (see
+    /// `write_instance_binding`), so no per-array, per-frame bind group is
+    /// needed and empty primitive arrays reuse the same group.
+    instance_data_bind_group: Option<Arc<wgpu::BindGroup>>,
     path_intermediate_texture: Option<wgpu::Texture>,
     path_intermediate_view: Option<wgpu::TextureView>,
+    /// The texture group over `path_intermediate_view` and the atlas sampler,
+    /// kept next to the view it binds: the view only changes when the target
+    /// size changes, so a frame with canvases reuses one group instead of
+    /// creating a new one per path batch.
+    path_intermediate_bind_group: Option<Arc<wgpu::BindGroup>>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
 }
@@ -285,6 +364,7 @@ impl WgpuResources {
     fn invalidate_intermediate_textures(&mut self) {
         self.path_intermediate_texture = None;
         self.path_intermediate_view = None;
+        self.path_intermediate_bind_group = None;
         self.path_msaa_texture = None;
         self.path_msaa_view = None;
     }
@@ -1453,6 +1533,23 @@ impl WgpuRendererCore {
             &shader_module,
         );
 
+        // Tamuco: solid-background quads with a border. The fragment stage
+        // calls the same shape/border helper as `fs_quad`, so the ring, the
+        // dash pattern and the antialiasing ramp are the same code; only the
+        // per-pixel background switch and its gradient varyings are gone.
+        let quads_bordered = create_pipeline(
+            "quads_bordered",
+            "vs_quad_bordered",
+            "fs_quad_bordered",
+            &layouts.globals,
+            &layouts.instances,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
         let shadows = create_pipeline(
             "shadows",
             "vs_shadow",
@@ -1591,6 +1688,7 @@ impl WgpuRendererCore {
             quads_solid,
             quads_solid_blend,
             quads_rounded,
+            quads_bordered,
             shadows,
             path_rasterization,
             paths,
@@ -2005,11 +2103,12 @@ impl WgpuRendererCore {
                 INSTANCE_TEXTURE_TEXEL_SIZE,
             )
         } else {
-            let max_buffer_size = device
-                .limits()
-                .max_buffer_size
-                .min(device.limits().max_storage_buffer_binding_size)
-                .min(MAX_INSTANCE_BUFFER_SIZE);
+            let max_buffer_size = storage_instance_buffer_limit(
+                device.limits().max_buffer_size,
+                device.limits().max_storage_buffer_binding_size,
+            );
+            // 2 MiB is a multiple of the storage binding size alignment, so the
+            // initial capacity stays aligned when the limit clamps it too.
             let initial_capacity = (2 * 1024 * 1024).min(max_buffer_size);
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("instance_buffer"),
@@ -2084,11 +2183,12 @@ impl WgpuRendererCore {
                 globals_bind_group,
                 path_globals_bind_group,
                 instance_data,
-                // Created lazily on the first empty primitive array, so it
+                // Created lazily on the first allocation of the frame, so it
                 // always binds the current instance data allocation.
-                empty_instance_bind_group: None,
+                instance_data_bind_group: None,
                 path_intermediate_texture: None,
                 path_intermediate_view: None,
+                path_intermediate_bind_group: None,
                 path_msaa_texture: None,
                 path_msaa_view: None,
             },
@@ -2140,6 +2240,8 @@ impl WgpuRendererCore {
             Self::create_path_intermediate(&resources.device, format, width, height);
         resources.path_intermediate_texture = Some(texture);
         resources.path_intermediate_view = Some(view);
+        // The cached group bound the view just replaced.
+        resources.path_intermediate_bind_group = None;
 
         let (path_msaa_texture, path_msaa_view) = Self::create_msaa_if_needed(
             &resources.device,
@@ -2528,33 +2630,15 @@ impl WgpuRendererCore {
                 .map(|quad| quad.content_mask.bounds),
         );
 
-        let quads = self.write_instance_binding(
-            "quads_bind_group",
-            instance_offset,
-            &scratch.prepared.quads,
-        )?;
-        let shadows =
-            self.write_instance_binding("shadows_bind_group", instance_offset, &scene.shadows)?;
-        let underlines = self.write_instance_binding(
-            "underlines_bind_group",
-            instance_offset,
-            &scene.underlines,
-        )?;
-        let monochrome_sprites = self.write_instance_binding(
-            "monochrome_sprites_bind_group",
-            instance_offset,
-            &scene.monochrome_sprites,
-        )?;
-        let subpixel_sprites = self.write_instance_binding(
-            "subpixel_sprites_bind_group",
-            instance_offset,
-            &scene.subpixel_sprites,
-        )?;
-        let polychrome_sprites = self.write_instance_binding(
-            "polychrome_sprites_bind_group",
-            instance_offset,
-            &scene.polychrome_sprites,
-        )?;
+        let quads = self.write_instance_binding(instance_offset, &scratch.prepared.quads)?;
+        let shadows = self.write_instance_binding(instance_offset, &scene.shadows)?;
+        let underlines = self.write_instance_binding(instance_offset, &scene.underlines)?;
+        let monochrome_sprites =
+            self.write_instance_binding(instance_offset, &scene.monochrome_sprites)?;
+        let subpixel_sprites =
+            self.write_instance_binding(instance_offset, &scene.subpixel_sprites)?;
+        let polychrome_sprites =
+            self.write_instance_binding(instance_offset, &scene.polychrome_sprites)?;
         sprite_masks(
             &scene.monochrome_sprites,
             |sprite| sprite.content_mask.bounds,
@@ -2761,6 +2845,7 @@ impl WgpuRendererCore {
             QuadKind::Solid => &self.resources().pipelines.quads_solid,
             QuadKind::SolidBlended => &self.resources().pipelines.quads_solid_blend,
             QuadKind::RoundedSolid => &self.resources().pipelines.quads_rounded,
+            QuadKind::BorderSolid => &self.resources().pipelines.quads_bordered,
         };
         // Every pixel of the run is outside its content mask, so the fragment
         // stage would discard all of them.
@@ -2802,38 +2887,16 @@ impl WgpuRendererCore {
         // pixel (`scissor_for`); it only stops a photo that is scrolled out of
         // its viewport, or under another pane, from being sampled at all. Sprites
         // of one batch usually share the mask, so this is normally one draw.
-        // The runs are walked inline instead of building a `Vec` per batch.
-        let scissor_at = |index: usize| {
-            sprite_masks
-                .get(index)
-                .and_then(|mask| scissor_for(mask, target))
-        };
-        let mut run_scissor = scissor_at(range.start);
-        let mut run_start = range.start;
-        for index in range.start + 1..range.end {
-            let scissor = scissor_at(index);
-            if scissor == run_scissor {
-                continue;
-            }
-            if let Some([x, y, width, height]) = run_scissor {
+        for_each_scissor_run(sprite_masks, range, target, |scissor, run| {
+            if let Some([x, y, width, height]) = scissor {
                 pass.set_scissor_rect(x, y, width, height);
                 pass.draw(
                     0..4,
-                    sprite_instances.first_instance + run_start as u32
-                        ..sprite_instances.first_instance + index as u32,
+                    sprite_instances.first_instance + run.start as u32
+                        ..sprite_instances.first_instance + run.end as u32,
                 );
             }
-            run_scissor = scissor;
-            run_start = index;
-        }
-        if let Some([x, y, width, height]) = run_scissor {
-            pass.set_scissor_rect(x, y, width, height);
-            pass.draw(
-                0..4,
-                sprite_instances.first_instance + run_start as u32
-                    ..sprite_instances.first_instance + range.end as u32,
-            );
-        }
+        });
         // The batches after the sprite pass assume the whole target.
         pass.set_scissor_rect(0, 0, target.width.0 as u32, target.height.0 as u32);
         Ok(())
@@ -2872,15 +2935,10 @@ impl WgpuRendererCore {
             vec![PathSprite { bounds }]
         };
 
-        let Some(path_intermediate_view) = self.resources().path_intermediate_view.clone() else {
+        let Some(texture) = self.path_intermediate_bind_group() else {
             return Ok(());
         };
-        let instances =
-            self.write_instance_binding("path_sprites_bind_group", instance_offset, &sprites)?;
-        let texture = Arc::new(self.create_texture_bind_group(
-            "path_intermediate_texture_bind_group",
-            &path_intermediate_view,
-        ));
+        let instances = self.write_instance_binding(instance_offset, &sprites)?;
         let resources = self.resources();
         state.set_pipeline(pass, &resources.pipelines.paths);
         state.set_bind_group(pass, 0, &resources.globals_bind_group);
@@ -2930,11 +2988,7 @@ impl WgpuRendererCore {
             return Ok(());
         }
 
-        let vertex_binding = match self.write_instance_binding(
-            "path_rasterization_bind_group",
-            instance_offset,
-            &vertices,
-        ) {
+        let vertex_binding = match self.write_instance_binding(instance_offset, &vertices) {
             Ok(binding) => binding,
             Err(error) => {
                 self.frame_scratch.path_vertices = vertices;
@@ -2977,11 +3031,7 @@ impl WgpuRendererCore {
             return Ok(false);
         }
 
-        let vertex_binding = match self.write_instance_binding(
-            "path_rasterization_bind_group",
-            instance_offset,
-            &vertices,
-        ) {
+        let vertex_binding = match self.write_instance_binding(instance_offset, &vertices) {
             Ok(binding) => binding,
             Err(error) => {
                 self.frame_scratch.path_vertices = vertices;
@@ -3039,86 +3089,62 @@ impl WgpuRendererCore {
 
     fn write_instance_binding<T>(
         &mut self,
-        label: &str,
         instance_offset: &mut u64,
         instances: &[T],
     ) -> Result<InstanceBinding> {
         let data = unsafe { Self::instance_bytes(instances) };
         if data.is_empty() {
             return Ok(InstanceBinding {
-                bind_group: self.empty_instance_bind_group(),
+                bind_group: self.instance_data_bind_group(),
                 first_instance: 0,
             });
         }
-        // wgpu rejects zero-sized bindings, so empty primitive arrays still
-        // reserve the 16-byte minimum.
-        let size = (data.len() as u64).max(16);
         let stride = (std::mem::size_of::<T>() as u64).max(1);
-        let (alignment, allocation_size) = if self.uses_webgl_instance_data {
-            // The texture transport has no binding offset: the shader indexes
-            // the instance texture absolutely, so each allocation must start on
-            // a whole instance (a stride multiple) and a whole texel, and must
-            // end on a texel boundary so the zero padding of its final partial
-            // texel cannot overlap the next allocation.
-            (
-                least_common_multiple(self.instance_data_alignment, stride),
-                size.next_multiple_of(INSTANCE_TEXTURE_TEXEL_SIZE),
-            )
-        } else {
-            (self.instance_data_alignment.max(1), size)
-        };
-        let mut offset = (*instance_offset).next_multiple_of(alignment);
+        let (mut offset, allocation_size) = instance_slot(
+            *instance_offset,
+            data.len() as u64,
+            stride,
+            self.instance_data_alignment,
+            self.uses_webgl_instance_data,
+        );
         if offset + allocation_size > self.instance_data_capacity {
             self.grow_instance_data(allocation_size)?;
             offset = 0;
         }
         *instance_offset = offset + allocation_size;
 
-        let first_instance = if self.uses_webgl_instance_data {
-            u32::try_from(offset / stride).context("instance index exceeds u32 range")?
-        } else {
-            0
-        };
+        // Both transports index the bound array absolutely: the storage binding
+        // spans the whole buffer and the WebGL binding the whole texture, so the
+        // draw's instance range (or vertex range, for the path rasterizer, which
+        // loads records by vertex id) has to start at the allocation's first
+        // record. `instance_slot` aligns the offset to a whole stride, so that
+        // index is exact.
+        let first_instance =
+            u32::try_from(offset / stride).context("instance index exceeds u32 range")?;
 
         let resources = self.resources();
         match &resources.instance_data {
             InstanceData::Storage(buffer) => resources.queue.write_buffer(buffer, offset, data),
             InstanceData::Texture { .. } => Self::write_instance_texture(resources, offset, data),
         }
-        let bind_group = Arc::new(
-            resources
-                .device
-                .create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some(label),
-                    layout: &resources.bind_group_layouts.instances,
-                    entries: &[wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: match &resources.instance_data {
-                            InstanceData::Storage(buffer) => {
-                                wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                                    buffer,
-                                    offset,
-                                    size: NonZeroU64::new(size),
-                                })
-                            }
-                            InstanceData::Texture { view, .. } => {
-                                wgpu::BindingResource::TextureView(view)
-                            }
-                        },
-                    }],
-                }),
-        );
         Ok(InstanceBinding {
-            bind_group,
+            bind_group: self.instance_data_bind_group(),
             first_instance,
         })
     }
 
-    /// Shared bind group for empty primitive arrays, created lazily against the
-    /// current instance data allocation. `grow_instance_data` clears it, so it
-    /// never keeps a replaced buffer or texture alive.
-    fn empty_instance_bind_group(&mut self) -> Arc<wgpu::BindGroup> {
-        if let Some(bind_group) = &self.resources().empty_instance_bind_group {
+    /// The single bind group over the whole current instance data allocation.
+    ///
+    /// Every allocation of a frame lives in the same storage buffer (or the
+    /// same WebGL instance texture) and the shaders index that array by absolute
+    /// record number, so one group serves every draw of every primitive kind and
+    /// empty primitive arrays reuse it too. It is created lazily and
+    /// `grow_instance_data` clears it, so it never keeps a replaced buffer or
+    /// texture alive; an allocation made before a grow keeps its own `Arc` (and
+    /// with it the old buffer), which is what keeps the writes already staged in
+    /// that buffer valid for the rest of the frame.
+    fn instance_data_bind_group(&mut self) -> Arc<wgpu::BindGroup> {
+        if let Some(bind_group) = &self.resources().instance_data_bind_group {
             return Arc::clone(bind_group);
         }
         let bind_group = {
@@ -3127,7 +3153,7 @@ impl WgpuRendererCore {
                 resources
                     .device
                     .create_bind_group(&wgpu::BindGroupDescriptor {
-                        label: Some("empty_instance_bind_group"),
+                        label: Some("instance_data_bind_group"),
                         layout: &resources.bind_group_layouts.instances,
                         entries: &[wgpu::BindGroupEntry {
                             binding: 0,
@@ -3136,7 +3162,12 @@ impl WgpuRendererCore {
                                     wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                                         buffer,
                                         offset: 0,
-                                        size: NonZeroU64::new(16),
+                                        // The whole buffer. A dynamic offset
+                                        // cannot be used here: the binding size
+                                        // would have to fit after every offset,
+                                        // so each draw names its records with
+                                        // `first_instance` instead.
+                                        size: NonZeroU64::new(buffer.size()),
                                     })
                                 }
                                 InstanceData::Texture { view, .. } => {
@@ -3147,8 +3178,22 @@ impl WgpuRendererCore {
                     }),
             )
         };
-        self.resources_mut().empty_instance_bind_group = Some(Arc::clone(&bind_group));
+        self.resources_mut().instance_data_bind_group = Some(Arc::clone(&bind_group));
         bind_group
+    }
+
+    /// The bind group over the path intermediate texture and the atlas sampler,
+    /// cached until that view is replaced: every path batch of a frame samples
+    /// the same intermediate, so one group per intermediate suffices.
+    fn path_intermediate_bind_group(&mut self) -> Option<Arc<wgpu::BindGroup>> {
+        if let Some(bind_group) = &self.resources().path_intermediate_bind_group {
+            return Some(Arc::clone(bind_group));
+        }
+        let view = self.resources().path_intermediate_view.clone()?;
+        let bind_group =
+            Arc::new(self.create_texture_bind_group("path_intermediate_texture_bind_group", &view));
+        self.resources_mut().path_intermediate_bind_group = Some(Arc::clone(&bind_group));
+        Some(bind_group)
     }
 
     fn write_instance_texture(resources: &WgpuResources, offset: u64, data: &[u8]) {
@@ -3237,9 +3282,17 @@ impl WgpuRendererCore {
     }
 
     fn grow_instance_data(&mut self, required: u64) -> Result<()> {
-        let capacity = (self.instance_data_capacity * 2)
+        let uses_webgl_instance_data = self.uses_webgl_instance_data;
+        let mut capacity = (self.instance_data_capacity * 2)
             .max(required.next_power_of_two())
             .min(self.max_instance_data_size);
+        if !uses_webgl_instance_data {
+            // The storage binding spans the whole buffer, so its size has to
+            // stay a multiple of the storage binding size alignment even when
+            // the capacity is clamped to the device limit (the WebGL texture
+            // capacity is a whole number of 16-byte texels instead).
+            capacity = clamp_storage_instance_buffer_size(capacity);
+        }
         anyhow::ensure!(
             capacity >= required,
             "instance data needs {required} bytes, above the maximum of {}",
@@ -3254,18 +3307,18 @@ impl WgpuRendererCore {
             "instance data grown from {} to {capacity}",
             self.instance_data_capacity
         );
-        // Bind groups created earlier in the frame keep the previous buffer or
-        // texture alive, so allocations written before the grow remain valid;
-        // only subsequent writes land in the new allocation.
-        let uses_webgl_instance_data = self.uses_webgl_instance_data;
+        // Each allocation's `InstanceBinding` holds the bind group it was
+        // written under, and that group holds the previous buffer or texture
+        // alive, so allocations written before the grow remain valid; only
+        // subsequent writes land in the new allocation.
         let resources = self.resources_mut();
         if uses_webgl_instance_data {
             let max_texture_dimension = resources.device.limits().max_texture_dimension_2d;
             let (instance_data, actual_capacity) =
                 Self::create_instance_texture(&resources.device, capacity, max_texture_dimension);
             resources.instance_data = instance_data;
-            // The cached empty binding referenced the old allocation.
-            resources.empty_instance_bind_group = None;
+            // The cached binding referenced the old allocation.
+            resources.instance_data_bind_group = None;
             self.instance_data_capacity = actual_capacity;
         } else {
             resources.instance_data =
@@ -3275,8 +3328,8 @@ impl WgpuRendererCore {
                     usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 }));
-            // The cached empty binding referenced the old allocation.
-            resources.empty_instance_bind_group = None;
+            // The cached binding referenced the old allocation.
+            resources.instance_data_bind_group = None;
             self.instance_data_capacity = capacity;
         }
         Ok(())
@@ -3733,8 +3786,8 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 /// How one quad of the frame is drawn, decided once on the CPU.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum QuadKind {
-    /// Rounded, bordered, gradient or patterned: the general shader, with its
-    /// per-pixel instance read and the corner/border branches.
+    /// Gradient or patterned background (with or without a border or radius):
+    /// the general shader, which evaluates the background switch per pixel.
     General,
     /// A flat opaque fill with no border and no corner radius. Its bounds are
     /// replaced with `bounds ∩ content_mask`, so only the visible part is
@@ -3750,6 +3803,13 @@ enum QuadKind {
     /// path without the background switch, but it keeps the geometry-preserving
     /// cover cut of `General` because its rounded edge is part of what it paints.
     RoundedSolid,
+    /// A quad with a solid background and at least one non-zero border width
+    /// (with or without corner radii). It is drawn by the bordered shader,
+    /// which takes the solid background as one varying and runs the same
+    /// border/dash shape code as `General` without the background switch. Its
+    /// geometry is kept whole like `RoundedSolid`'s, because the ring, the
+    /// rounded edge and the border-only cut all depend on the original bounds.
+    BorderSolid,
     /// Nothing of it is drawn: it falls outside its content mask, or a later
     /// opaque quad covers all of it.
     Hidden,
@@ -3764,7 +3824,9 @@ enum QuadClass {
     Translucent,
     /// Flat solid colour with rounded corners and no border.
     Rounded,
-    /// At least one non-zero border width.
+    /// At least one non-zero border width. Decided after the background check,
+    /// so a `Bordered` quad always has a solid background (a bordered gradient
+    /// is classified as `Gradient`).
     Bordered,
     /// Gradient or pattern fill: the colour varies inside the quad.
     Gradient,
@@ -4145,6 +4207,7 @@ fn prepare_quads_into(scene: &Scene, sprite_covers: &[SpriteCover], scratch: &mu
             quads.push(*quad);
             kinds.push(match class {
                 QuadClass::Rounded => QuadKind::RoundedSolid,
+                QuadClass::Bordered => QuadKind::BorderSolid,
                 _ => QuadKind::General,
             });
             continue;
@@ -4246,9 +4309,13 @@ fn prepare_quads_into(scene: &Scene, sprite_covers: &[SpriteCover], scratch: &mu
         // which makes the shader compute the same signed distances. Only the
         // content mask changes, and the existing mask→scissor path turns it
         // into one scissor per band.
-        // A rounded solid shares this branch: its rounded edge is part of what
-        // it paints, so its bounds must stay whole like a bordered quad's.
-        if matches!(kind, QuadKind::General | QuadKind::RoundedSolid) {
+        // A rounded or bordered solid shares this branch: its edge (and its
+        // border ring) is part of what it paints, so its bounds must stay whole
+        // like a gradient quad's.
+        if matches!(
+            kind,
+            QuadKind::General | QuadKind::RoundedSolid | QuadKind::BorderSolid
+        ) {
             // A border-only quad paints only the ring around its edge, so its
             // interior is dead on its own: every band keeps the original
             // bounds, radii and border widths, so the shader computes the same
@@ -4349,23 +4416,36 @@ fn sprite_masks<T>(
     masks.extend(sprites.iter().map(|sprite| mask(sprite)));
 }
 
-/// The contiguous runs of instances that share one scissor rectangle, with the
-/// range of instance indices each run covers. `None` means the mask misses the
-/// target, so the whole run has nothing to draw.
-fn scissor_runs(
+/// Calls `draw` for each contiguous run of instances that share one scissor
+/// rectangle, with the range of instance indices the run covers. `None` means
+/// the mask misses the target, so the whole run has nothing to draw.
+///
+/// The runs are reported through a callback rather than collected, so the
+/// sprite batch loop draws them without allocating per batch; the split rule
+/// still lives here only, and the test exercises the function the renderer
+/// calls.
+fn for_each_scissor_run(
     masks: &[Bounds<ScaledPixels>],
     range: Range<usize>,
     target: Size<DevicePixels>,
-) -> Vec<(Option<[u32; 4]>, Range<usize>)> {
-    let mut runs: Vec<(Option<[u32; 4]>, Range<usize>)> = Vec::new();
-    for index in range.clone() {
-        let scissor = masks.get(index).and_then(|mask| scissor_for(mask, target));
-        match runs.last_mut() {
-            Some((run_scissor, run)) if *run_scissor == scissor => run.end = index + 1,
-            _ => runs.push((scissor, index..index + 1)),
-        }
+    mut draw: impl FnMut(Option<[u32; 4]>, Range<usize>),
+) {
+    let scissor_at = |index: usize| masks.get(index).and_then(|mask| scissor_for(mask, target));
+    if range.is_empty() {
+        return;
     }
-    runs
+    let mut run_scissor = scissor_at(range.start);
+    let mut run_start = range.start;
+    for index in range.start + 1..range.end {
+        let scissor = scissor_at(index);
+        if scissor == run_scissor {
+            continue;
+        }
+        draw(run_scissor, run_start..index);
+        run_scissor = scissor;
+        run_start = index;
+    }
+    draw(run_scissor, run_start..range.end);
 }
 
 /// Whether `bounds` contains the whole render target, whose origin is zero.
@@ -5048,7 +5128,8 @@ mod tests {
     }
 
     /// A sprite batch is one draw per scissor, so the runs have to cover the
-    /// instances exactly once and keep their order.
+    /// instances exactly once and keep their order. This is the function
+    /// `draw_sprites` drives its draws with.
     #[test]
     fn sprite_runs_split_on_the_shared_scissor() {
         let target = Size {
@@ -5065,6 +5146,13 @@ mod tests {
                 height: height.into(),
             },
         };
+        let runs = |masks: &[Bounds<ScaledPixels>], range: Range<usize>| {
+            let mut runs: Vec<(Option<[u32; 4]>, Range<usize>)> = Vec::new();
+            for_each_scissor_run(masks, range, target, |scissor, run| {
+                runs.push((scissor, run));
+            });
+            runs
+        };
         // Photos of one scroll view share a mask; a photo in a different pane
         // does not, and a fully clipped one draws nothing.
         let masks = [
@@ -5075,7 +5163,7 @@ mod tests {
             mask(20.0, 80.0),
         ];
         assert_eq!(
-            scissor_runs(&masks, 0..5, target),
+            runs(&masks, 0..5),
             vec![
                 (Some([0, 0, 100, 50]), 0..2),
                 (Some([0, 10, 100, 50]), 2..3),
@@ -5085,9 +5173,13 @@ mod tests {
         );
         // A subrange only covers its own instances.
         assert_eq!(
-            scissor_runs(&masks, 2..4, target),
+            runs(&masks, 2..4),
             vec![(Some([0, 10, 100, 50]), 2..3), (None, 3..4)]
         );
+        // An empty range reports no run at all, so an empty batch never draws.
+        assert!(runs(&masks, 3..3).is_empty());
+        // A single instance is one run covering just it.
+        assert_eq!(runs(&masks, 1..2), vec![(Some([0, 0, 100, 50]), 1..2)]);
     }
 
     /// Cutting a quad around a later opaque fill must keep exactly the area the
@@ -6146,7 +6238,7 @@ mod tests {
             prepared.kinds,
             vec![
                 QuadKind::RoundedSolid,
-                QuadKind::General,
+                QuadKind::BorderSolid,
                 QuadKind::General,
                 QuadKind::RoundedSolid,
                 QuadKind::Solid,
@@ -6196,6 +6288,272 @@ mod tests {
             // The band's content mask is the only thing that shrinks.
             assert!(band.content_mask.bounds != rounded.content_mask.bounds);
         }
+    }
+
+    #[test]
+    fn prepare_quads_routes_solid_borders_to_the_bordered_pipeline() {
+        let solid = gpui::red().into();
+        let gradient = linear_gradient(
+            0.0,
+            linear_color_stop(gpui::red(), 0.0),
+            linear_color_stop(gpui::blue(), 1.0),
+        );
+
+        let mut scene = Scene::default();
+        // Side by side so no quad covers another and every one is classified
+        // and drawn on its own.
+        for (index, (radius, border, background)) in [
+            (0.0, 1.0, solid),
+            (8.0, 1.0, solid),
+            (0.0, 1.0, gradient),
+            (0.0, 0.0, gradient),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut quad = quad_with(radius, border, background);
+            quad.order = index as u32;
+            quad.bounds.origin.x = (index as f32 * 150.0).into();
+            quad.content_mask.bounds = quad.bounds;
+            scene.quads.push(quad);
+        }
+        scene.finish();
+
+        let prepared = prepare_quads(&scene, &[]);
+        // A solid background with a border is the bordered shader, rounded or
+        // not. A gradient keeps the general shader even when it has a border:
+        // the per-pixel background switch is what that pipeline exists for.
+        assert_eq!(
+            prepared.kinds,
+            vec![
+                QuadKind::BorderSolid,
+                QuadKind::BorderSolid,
+                QuadKind::General,
+                QuadKind::General,
+            ]
+        );
+        // Both bordered solids keep their full geometry: the ring SDF, the
+        // dash layout and the corner radii are all relative to the original
+        // rectangle.
+        for (quad, kind) in prepared.quads.iter().zip(&prepared.kinds) {
+            if *kind == QuadKind::BorderSolid {
+                assert_eq!(quad.bounds.size.width.0, 100.0);
+                assert_eq!(quad.bounds.size.height.0, 100.0);
+                assert!(quad.border_widths.top.0 > 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn border_solid_bands_keep_their_original_geometry() {
+        // Background alpha exactly zero and a positive border: the quad paints
+        // only its ring, so `border_hole` cuts it into bands. Each band is
+        // still a `BorderSolid` and keeps the bounds, radii and border widths
+        // its SDF is computed from.
+        let mut ring_quad = quad_with(
+            8.0,
+            1.0,
+            gpui::Hsla {
+                a: 0.0,
+                ..gpui::red()
+            }
+            .into(),
+        );
+        ring_quad.order = 0;
+        let mut scene = Scene::default();
+        scene.quads.push(ring_quad);
+        scene.finish();
+
+        let prepared = prepare_quads(&scene, &[]);
+        assert!(!prepared.quads.is_empty());
+        assert!(
+            prepared
+                .kinds
+                .iter()
+                .all(|kind| *kind == QuadKind::BorderSolid)
+        );
+        let mut band_area = 0.0;
+        for band in &prepared.quads {
+            assert_eq!(band.bounds, ring_quad.bounds);
+            assert_eq!(band.corner_radii, ring_quad.corner_radii);
+            assert_eq!(band.border_widths, ring_quad.border_widths);
+            assert_ne!(band.content_mask.bounds, ring_quad.content_mask.bounds);
+            band_area += quad_area(&band.content_mask.bounds);
+        }
+        // The hole is not rasterized any more.
+        assert!(band_area < quad_area(&ring_quad.bounds));
+    }
+
+    /// The draw's `first_instance` names a record inside a binding that spans
+    /// the whole instance buffer, so the shader's array stride must be exactly
+    /// the Rust record size the offset is divided by.
+    #[test]
+    fn shader_record_strides_match_rust_record_sizes() {
+        let mut layouter = naga::proc::Layouter::default();
+        let storage = naga::front::wgsl::parse_str(STORAGE_BUFFER_SHADERS)
+            .expect("storage shader should parse");
+        layouter
+            .update(storage.to_ctx())
+            .expect("storage shader types should lay out");
+        for (name, size) in [
+            ("Quad", std::mem::size_of::<Quad>()),
+            ("Shadow", std::mem::size_of::<Shadow>()),
+            (
+                "PathRasterizationVertex",
+                std::mem::size_of::<PathRasterizationVertex>(),
+            ),
+            ("PathSprite", std::mem::size_of::<PathSprite>()),
+            ("Underline", std::mem::size_of::<Underline>()),
+            ("MonochromeSprite", std::mem::size_of::<MonochromeSprite>()),
+            ("PolychromeSprite", std::mem::size_of::<PolychromeSprite>()),
+        ] {
+            let (handle, _) = storage
+                .types
+                .iter()
+                .find(|(_, ty)| ty.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("{name} should be declared in the storage shader"));
+            assert_eq!(
+                layouter[handle].to_stride() as usize,
+                size,
+                "{name}: shader array stride must equal its Rust record size"
+            );
+        }
+
+        layouter.clear();
+        let subpixel =
+            naga::front::wgsl::parse_str(SUBPIXEL_SHADERS).expect("subpixel shader should parse");
+        layouter
+            .update(subpixel.to_ctx())
+            .expect("subpixel shader types should lay out");
+        let (handle, _) = subpixel
+            .types
+            .iter()
+            .find(|(_, ty)| ty.name.as_deref() == Some("SubpixelSprite"))
+            .expect("SubpixelSprite should be declared in the subpixel shader");
+        assert_eq!(
+            layouter[handle].to_stride() as usize,
+            std::mem::size_of::<SubpixelSprite>(),
+            "SubpixelSprite: shader array stride must equal its Rust record size"
+        );
+    }
+
+    /// Every allocation of a frame shares one buffer-wide binding, so its
+    /// offset has to be a whole number of records and the allocations must not
+    /// overlap in either transport.
+    #[test]
+    fn instance_slots_are_stride_aligned_and_disjoint() {
+        let strides = [
+            std::mem::size_of::<Quad>() as u64,
+            std::mem::size_of::<Shadow>() as u64,
+            std::mem::size_of::<PathRasterizationVertex>() as u64,
+            std::mem::size_of::<PathSprite>() as u64,
+            std::mem::size_of::<Underline>() as u64,
+            std::mem::size_of::<MonochromeSprite>() as u64,
+            std::mem::size_of::<PolychromeSprite>() as u64,
+            std::mem::size_of::<SubpixelSprite>() as u64,
+        ];
+        for uses_webgl_instance_data in [false, true] {
+            for alignment in [16, 256] {
+                let mut cursor = 0u64;
+                let mut end = 0u64;
+                for (index, stride) in strides.iter().cycle().take(24).enumerate() {
+                    // Sizes that are not multiples of the stride, so the
+                    // rounding is exercised.
+                    let size = ((index as u64 % 7) + 1) * stride - index as u64 % 3;
+                    let (offset, reserved) =
+                        instance_slot(cursor, size, *stride, alignment, uses_webgl_instance_data);
+                    assert_eq!(
+                        offset % stride,
+                        0,
+                        "offset {offset} is not a whole number of {stride}-byte records"
+                    );
+                    assert_eq!(
+                        offset / stride * stride,
+                        offset,
+                        "first_instance * stride must be the byte offset"
+                    );
+                    assert!(
+                        offset >= end,
+                        "allocation at {offset} overlaps the previous end {end}"
+                    );
+                    assert!(reserved >= size.max(16));
+                    if uses_webgl_instance_data {
+                        assert_eq!(offset % 16, 0);
+                        assert_eq!(reserved % 16, 0);
+                    }
+                    end = offset + reserved;
+                    cursor = end;
+                }
+            }
+        }
+        // An empty array still reserves the binding minimum.
+        assert_eq!(instance_slot(0, 0, 160, 256, false), (0, 16));
+        assert_eq!(instance_slot(0, 0, 160, 16, true), (0, 16));
+    }
+
+    /// The instance data binding spans the whole storage buffer, so its
+    /// effective size is the buffer size, which wgpu rejects unless it is a
+    /// multiple of 4 (`UnalignedEffectiveBufferBindingSizeForStorage`). Device
+    /// limits do not have to be rounded, so the clamp must round down.
+    #[test]
+    fn storage_instance_buffer_limit_rounds_down_to_binding_alignment() {
+        for limit in [
+            0u64,
+            1,
+            3,
+            4,
+            5,
+            15,
+            16,
+            17,
+            (16 << 20) + 3,
+            (128 << 20) - 1,
+            MAX_INSTANCE_BUFFER_SIZE - 1,
+            u64::MAX,
+        ] {
+            let clamped = clamp_storage_instance_buffer_size(limit);
+            assert!(clamped <= limit, "{limit} clamped up to {clamped}");
+            assert_eq!(
+                clamped % STORAGE_BINDING_SIZE_ALIGNMENT,
+                0,
+                "{limit} clamped to {clamped}, not binding-size aligned"
+            );
+            assert!(
+                limit - clamped < STORAGE_BINDING_SIZE_ALIGNMENT,
+                "{limit} clamped to {clamped} lost more than the alignment"
+            );
+            // Any limit that holds the 16-byte minimum allocation still does
+            // after rounding down.
+            assert_eq!(
+                clamped >= 16,
+                limit >= 16,
+                "{limit} clamped to {clamped} changed the slot capacity"
+            );
+        }
+
+        // The smaller device limit wins and is rounded down before use.
+        assert_eq!(
+            storage_instance_buffer_limit(300 << 20, (100 << 20) + 3),
+            100 << 20
+        );
+        assert_eq!(
+            storage_instance_buffer_limit(u64::MAX, u64::MAX),
+            MAX_INSTANCE_BUFFER_SIZE
+        );
+        assert_eq!(
+            storage_instance_buffer_limit(MAX_INSTANCE_BUFFER_SIZE - 1, u64::MAX),
+            MAX_INSTANCE_BUFFER_SIZE - 4
+        );
+        // The 2 MiB initial capacity is already aligned, so a usual device
+        // limit leaves the whole clamp chain unchanged.
+        assert_eq!(
+            storage_instance_buffer_limit(256 << 20, 128 << 20),
+            128 << 20
+        );
+        assert_eq!(
+            clamp_storage_instance_buffer_size((2 << 20).min(128 << 20)),
+            2 << 20
+        );
     }
 
     #[test]

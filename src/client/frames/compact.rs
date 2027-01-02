@@ -7,6 +7,7 @@ use gpui::{
 };
 
 use crate::client::theme::Theme;
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant, KitStyle};
 
 pub struct CompactView {
     main_window: AnyWindowHandle,
@@ -28,30 +29,28 @@ impl CompactView {
 impl Render for CompactView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
+        let kit = KitStyle::from_theme(&theme);
 
-        // Semi-transparent backdrop so the desktop shows through.
+        // Translucent scrim over the desktop: the theme's window background
+        // with a fixed alpha so the overlay stays see-through.
         let mut backdrop = theme.colors.window_background.rgba();
         backdrop.a = 0.82;
-
-        let accent = theme.colors.accent.rgba();
-        let accent_hover = theme.colors.accent_hover.rgba();
-        let input_bg = theme.colors.input.rgba();
 
         div()
             .flex()
             .flex_col()
             .size_full()
             .bg(backdrop)
-            .text_color(theme.colors.text_primary.rgba())
-            .text_size(px(theme.metrics.font_size))
+            .text_color(kit.text_primary)
+            .text_size(px(kit.font_size))
             // Message list (empty for now).
             .child(
                 div()
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_muted.rgba())
+                    .text_size(px(kit.small_font_size))
+                    .text_color(kit.text_muted)
                     .child("No chat selected"),
             )
             // Input row with the back button tucked next to the field.
@@ -59,31 +58,29 @@ impl Render for CompactView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(theme.metrics.small_spacing))
-                    .p(px(theme.metrics.small_spacing))
+                    .gap(px(kit.small_spacing))
+                    .p(px(kit.small_spacing))
                     .child(
                         div()
                             .id("compact-input")
                             .flex_1()
                             .h(px(theme.metrics.message_input_height))
-                            .px(px(theme.metrics.spacing))
-                            .rounded(px(theme.metrics.corner_radius))
-                            .bg(input_bg)
-                            .text_size(px(theme.metrics.small_font_size))
-                            .text_color(theme.colors.text_muted.rgba())
+                            .px(px(kit.spacing))
+                            .rounded(px(kit.radius))
+                            .bg(kit.input)
+                            .text_size(px(kit.small_font_size))
+                            .text_color(kit.text_muted)
                             .child("Message… (next step)"),
                     )
                     .child(
-                        div()
-                            .id("compact-back")
-                            .px(px(theme.metrics.spacing))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(accent)
-                            .hover(|style| style.bg(accent_hover))
-                            .text_size(px(theme.metrics.small_font_size))
-                            .on_click(cx.listener(CompactView::back_to_main))
-                            .child("Full"),
+                        Button::from_kit_variant(
+                            "compact-back",
+                            kit,
+                            "Full",
+                            ButtonVariant::Primary,
+                        )
+                        .size(ButtonSize::Sm)
+                        .on_click(cx.listener(CompactView::back_to_main)),
                     ),
             )
     }

@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui::{
-    Context, Div, ElementId, Image, ObjectFit, PathBuilder, Rgba, Stateful, StyledImage, canvas,
-    div, img, point, prelude::*, px,
+    Context, Div, ElementId, Image, IntoElement, ObjectFit, Stateful, StyledImage, div, img,
+    prelude::*, px,
 };
 
 use crate::client::config::ClientConfig;
@@ -19,6 +19,8 @@ use crate::client::frames::main::MainView;
 use crate::client::net::{CacheAnalysis, CacheGroup, CacheKind, CachedBlob, NetGlobal, NetState};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant, Chip, KitStyle, ListRow};
 
 /// Read-only view of the cache browser state owned by [`MainView`].
 #[derive(Clone, Copy)]
@@ -56,42 +58,26 @@ pub(super) fn memory_body(
 ) -> Div {
     const PRESETS: [u32; 7] = [0, 1, 5, 10, 25, 50, 100];
     let current = config.memory.auto_download_max_mb;
+    let kit = KitStyle::from_theme(theme);
 
-    let mut presets = div()
-        .flex()
-        .flex_wrap()
-        .gap(px(theme.metrics.small_spacing));
+    let mut presets = div().flex().flex_wrap().gap(px(kit.small_spacing));
 
     for mb in PRESETS {
         let selected_preset = current == mb;
-        let bg = if selected_preset {
-            theme.colors.accent.rgba()
-        } else {
-            theme.colors.input.rgba()
-        };
-        let hover = if selected_preset {
-            theme.colors.accent_hover.rgba()
-        } else {
-            theme.colors.hover.rgba()
-        };
         presets = presets.child(
-            div()
-                .id(("auto-download-preset", mb as usize))
-                .px(px(theme.metrics.spacing))
-                .py(px(5.0))
-                .rounded(px(4.0))
-                .bg(bg)
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .hover(move |style| style.bg(hover))
-                .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
-                    view.set_auto_download_max_mb(mb, window, cx);
-                }))
-                .child(if mb == 0 {
+            Chip::with_kit(
+                ("auto-download-preset", mb as usize),
+                kit,
+                if mb == 0 {
                     "Off".to_string()
                 } else {
                     format!("{mb} MB")
-                }),
+                },
+            )
+            .selected(selected_preset)
+            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+                view.set_auto_download_max_mb(mb, window, cx);
+            })),
         );
     }
 
@@ -99,30 +85,30 @@ pub(super) fn memory_body(
     let body = div()
         .flex()
         .flex_col()
-        .gap(px(theme.metrics.small_spacing))
+        .gap(px(kit.small_spacing))
         .child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_secondary)
                 .child("Automatic downloads"),
         )
         .child(presets)
         .child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_muted)
                 .child(
                     "Attachments up to this size download in the background. \
                      Off downloads nothing until you tap it.",
                 ),
         )
-        .child(cache_section(theme, analysis, cache, cx));
+        .child(cache_section(kit, analysis, cache, cx));
 
     match error {
         Some(error) => body.child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.danger.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.danger)
                 .child(error.to_string()),
         ),
         None => body,
@@ -130,35 +116,31 @@ pub(super) fn memory_body(
 }
 
 fn cache_section(
-    theme: &Theme,
+    kit: KitStyle,
     analysis: Option<Arc<CacheAnalysis>>,
     cache: CacheView<'_>,
     cx: &mut Context<MainView>,
 ) -> Div {
-    let mut section = div()
-        .flex()
-        .flex_col()
-        .gap(px(theme.metrics.small_spacing))
-        .child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
-                .child("Cached files"),
-        );
+    let mut section = div().flex().flex_col().gap(px(kit.small_spacing)).child(
+        div()
+            .text_size(px(kit.small_font_size))
+            .text_color(kit.text_secondary)
+            .child("Cached files"),
+    );
 
     let Some(analysis) = analysis else {
         return section.child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_muted)
                 .child("Scanning the cache…"),
         );
     };
     if analysis.is_empty() {
         return section.child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_muted)
                 .child("No cached files."),
         );
     }
@@ -179,17 +161,17 @@ fn cache_section(
         div()
             .flex()
             .items_center()
-            .gap(px(theme.metrics.small_spacing))
+            .gap(px(kit.small_spacing))
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_muted.rgba())
+                    .text_size(px(kit.small_font_size))
+                    .text_color(kit.text_muted)
                     .child(summary),
             )
             .child(delete_button(
-                theme,
+                kit,
                 !cache.selected.is_empty(),
                 cache.selected.len(),
                 cx,
@@ -204,8 +186,8 @@ fn cache_section(
         .unwrap_or(&analysis.groups[0]);
 
     section = section
-        .child(server_selector(theme, &analysis, group, cache, cx))
-        .child(kind_filter(theme, group, cache, cx));
+        .child(server_selector(kit, &analysis, group, cache, cx))
+        .child(kind_filter(kit, group, cache, cx));
 
     let visible = group
         .blobs
@@ -216,8 +198,8 @@ fn cache_section(
     if visible.is_empty() {
         return section.child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_muted)
                 .child("No files of this type."),
         );
     }
@@ -242,12 +224,12 @@ fn cache_section(
                     .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
                         view.toggle_cache_selection(hashes_for_check.clone(), cx);
                     }))
-                    .child(checkbox(theme, state)),
+                    .child(checkbox(kit, state)),
             )
             .child(
                 div()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_muted.rgba())
+                    .text_size(px(kit.small_font_size))
+                    .text_color(kit.text_muted)
                     .child(format!(
                         "Select all · {} files · {}",
                         visible.len(),
@@ -260,7 +242,7 @@ fn cache_section(
         .preview
         .and_then(|sha256| visible.iter().copied().find(|blob| blob.sha256 == sha256))
     {
-        section = section.child(preview_card(theme, &net, blob, cx));
+        section = section.child(preview_card(kit, &net, blob, cx));
     }
 
     let page_end = visible.len().min(cache.limit.max(1));
@@ -277,7 +259,7 @@ fn cache_section(
         } else {
             None
         };
-        grid = grid.child(tile(theme, blob, image, cache, cx));
+        grid = grid.child(tile(kit, blob, image, cache, cx));
     }
     section = section.child(grid);
 
@@ -287,30 +269,25 @@ fn cache_section(
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme.metrics.small_spacing))
+                .gap(px(kit.small_spacing))
                 .child(
-                    div()
-                        .id("cache-show-more")
-                        .px(px(theme.metrics.small_spacing))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(theme.colors.input.rgba())
-                        .hover(|style| style.bg(theme.colors.hover.rgba()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|view, _: &gpui::ClickEvent, _window, cx| {
+                    Button::from_kit_variant(
+                        "cache-show-more",
+                        kit,
+                        "Show more",
+                        ButtonVariant::Secondary,
+                    )
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(
+                        |view, _: &gpui::ClickEvent, _window, cx| {
                             view.show_more_cache(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(theme.metrics.small_font_size))
-                                .text_color(theme.colors.text_primary.rgba())
-                                .child("Show more"),
-                        ),
+                        },
+                    )),
                 )
                 .child(
                     div()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_muted.rgba())
+                        .text_size(px(kit.small_font_size))
+                        .text_color(kit.text_muted)
                         .child(format!(
                             "{page_end} of {} shown · {remaining} more",
                             visible.len()
@@ -323,7 +300,7 @@ fn cache_section(
 }
 
 fn server_selector(
-    theme: &Theme,
+    kit: KitStyle,
     analysis: &CacheAnalysis,
     group: &CacheGroup,
     cache: CacheView<'_>,
@@ -333,12 +310,12 @@ fn server_selector(
         .id("cache-server-selector")
         .flex()
         .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .px(px(theme.metrics.small_spacing))
+        .gap(px(kit.small_spacing))
+        .px(px(kit.small_spacing))
         .py(px(6.0))
-        .rounded(px(6.0))
-        .bg(theme.colors.input.rgba())
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
+        .rounded(px(kit.radius))
+        .bg(kit.input)
+        .hover(move |style| style.bg(kit.hover))
         .cursor_pointer()
         .on_click(cx.listener(|view, _: &gpui::ClickEvent, _window, cx| {
             view.toggle_cache_menu(cx);
@@ -348,22 +325,22 @@ fn server_selector(
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .text_size(px(theme.metrics.font_size))
-                .text_color(theme.colors.text_primary.rgba())
+                .text_size(px(kit.font_size))
+                .text_color(kit.text_primary)
                 .child(group.label.clone()),
         )
         .child(
             div()
                 .flex_shrink_0()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_muted)
                 .child(format!(
                     "{} files · {}",
                     group.blobs.len(),
                     format_size(group.total_size())
                 )),
         )
-        .child(chevron(theme, cache.menu_open));
+        .child(chevron(kit, cache.menu_open));
 
     let mut block = div().flex().flex_col().gap(px(4.0)).child(header);
     if cache.menu_open {
@@ -371,44 +348,32 @@ fn server_selector(
         let mut list = div()
             .flex()
             .flex_col()
-            .rounded(px(6.0))
+            .p(px(2.0))
+            .rounded(px(kit.radius))
             .border_1()
-            .border_color(theme.colors.divider.rgba())
-            .bg(theme.colors.input.rgba())
+            .border_color(kit.border)
+            .bg(kit.input)
             .overflow_hidden();
         for entry in &analysis.groups {
             let key = entry.key();
             let chosen = key == current;
             let listener_key = key.clone();
-            let row = div()
-                .id(ElementId::Name(format!("cache-server-{key}").into()))
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .px(px(theme.metrics.small_spacing))
-                .py(px(6.0))
-                .when(chosen, |row| row.bg(theme.colors.selected.rgba()))
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
-                    view.select_cache_server(listener_key.clone(), cx);
-                }))
-                .child(div().w(px(12.0)).child(if chosen {
-                    mark(theme.colors.accent.rgba(), true).into_any_element()
-                } else {
-                    div().into_any_element()
-                }))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.0))
-                        .truncate()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child(entry.label.clone()),
-                )
-                .child(size_label(theme, entry.total_size()));
-            list = list.child(row);
+            let list_row = ListRow::with_kit(
+                ElementId::Name(format!("cache-server-{key}").into()),
+                kit,
+                entry.label.clone(),
+            )
+            .leading(div().w(px(12.0)).child(if chosen {
+                mark(kit.on_accent, true).into_any_element()
+            } else {
+                div().into_any_element()
+            }))
+            .trailing(size_label(kit, entry.total_size()))
+            .selected(chosen)
+            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
+                view.select_cache_server(listener_key.clone(), cx);
+            }));
+            list = list.child(list_row);
         }
         block = block.child(list);
     }
@@ -416,7 +381,7 @@ fn server_selector(
 }
 
 fn kind_filter(
-    theme: &Theme,
+    kit: KitStyle,
     group: &CacheGroup,
     cache: CacheView<'_>,
     cx: &mut Context<MainView>,
@@ -437,56 +402,29 @@ fn kind_filter(
             None => "All".to_string(),
             Some(kind) => kind.label().to_string(),
         };
-        let bg = if active {
-            theme.colors.accent.rgba()
-        } else {
-            theme.colors.input.rgba()
-        };
-        let hover = if active {
-            theme.colors.accent_hover.rgba()
-        } else {
-            theme.colors.hover.rgba()
-        };
         row = row.child(
-            div()
-                .id(ElementId::Name(
+            Chip::with_kit(
+                ElementId::Name(
                     format!(
                         "cache-filter-{}",
                         filter.map(CacheKind::label).unwrap_or("all")
                     )
                     .into(),
-                ))
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .px(px(theme.metrics.small_spacing))
-                .py(px(3.0))
-                .rounded(px(5.0))
-                .bg(bg)
-                .hover(move |style| style.bg(hover))
-                .cursor_pointer()
-                .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
-                    view.set_cache_kind(letfilter, cx);
-                }))
-                .child(
-                    div()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child(label),
-                )
-                .child(
-                    div()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_muted.rgba())
-                        .child(count.to_string()),
                 ),
+                kit,
+                format!("{label} {count}"),
+            )
+            .selected(active)
+            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
+                view.set_cache_kind(letfilter, cx);
+            })),
         );
     }
     row
 }
 
 fn preview_card(
-    theme: &Theme,
+    kit: KitStyle,
     net: &NetState,
     blob: &CachedBlob,
     cx: &mut Context<MainView>,
@@ -498,15 +436,15 @@ fn preview_card(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.0))
+        .rounded(px(kit.radius))
         .overflow_hidden()
-        .bg(gpui::black());
+        .bg(kit.overlay);
     if let Some(image) = image {
         body = body.child(img(image).object_fit(ObjectFit::Contain).size_full());
     } else {
         body = body
-            .text_size(px(theme.metrics.title_font_size))
-            .text_color(theme.colors.text_secondary.rgba())
+            .text_size(px(kit.title_font_size))
+            .text_color(kit.text_secondary)
             .child(thumbnail::extension_label(&blob.name));
     }
 
@@ -524,36 +462,31 @@ fn preview_card(
                         .flex_1()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_primary.rgba())
+                        .text_size(px(kit.small_font_size))
+                        .text_color(kit.text_primary)
                         .child(blob.name.clone()),
                 )
-                .child(size_label(theme, blob.size))
+                .child(size_label(kit, blob.size))
                 .child(
-                    div()
-                        .id("cache-preview-close")
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(theme.colors.input.rgba())
-                        .hover(|style| style.bg(theme.colors.hover.rgba()))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|view, _: &gpui::ClickEvent, _window, cx| {
+                    Button::from_kit_variant(
+                        "cache-preview-close",
+                        kit,
+                        "Close",
+                        ButtonVariant::Secondary,
+                    )
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(
+                        |view, _: &gpui::ClickEvent, _window, cx| {
                             view.close_cache_preview(cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(px(theme.metrics.small_font_size))
-                                .text_color(theme.colors.text_secondary.rgba())
-                                .child("Close"),
-                        ),
+                        },
+                    )),
                 ),
         )
         .child(body)
 }
 
 fn tile(
-    theme: &Theme,
+    kit: KitStyle,
     blob: &CachedBlob,
     image: Option<Arc<Image>>,
     cache: CacheView<'_>,
@@ -565,20 +498,20 @@ fn tile(
     let sha_for_check = blob.sha256.clone();
     let id = ElementId::Name(format!("cache-tile-{}", blob.sha256).into());
     let border = if checked || previewed {
-        theme.colors.accent.rgba()
+        kit.accent
     } else {
-        theme.colors.divider.rgba()
+        kit.border
     };
 
     let mut tile = div()
         .id(id)
         .relative()
         .size(px(TILE))
-        .rounded(px(6.0))
+        .rounded(px(kit.radius))
         .border_2()
         .border_color(border)
         .overflow_hidden()
-        .bg(theme.colors.input.rgba())
+        .bg(kit.input)
         .cursor_pointer()
         .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
             view.open_cache_preview(sha_for_open.clone(), cx);
@@ -589,8 +522,8 @@ fn tile(
     } else {
         tile = tile.flex().items_center().justify_center().child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_secondary)
                 .child(thumbnail::extension_label(&blob.name)),
         );
     }
@@ -609,13 +542,13 @@ fn tile(
             .top(px(5.0))
             .left(px(5.0))
             .p(px(2.0))
-            .rounded(px(5.0))
-            .bg(with_alpha(gpui::black().into(), 0.45))
+            .rounded(px(kit.control_radius))
+            .bg(kit.overlay)
             .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
                 cx.stop_propagation();
                 view.toggle_cache_selection(vec![sha_for_check.clone()], cx);
             }))
-            .child(checkbox(theme, state)),
+            .child(checkbox(kit, state)),
     )
     .child(
         div()
@@ -625,9 +558,9 @@ fn tile(
             .px(px(3.0))
             .py(px(1.0))
             .rounded(px(3.0))
-            .bg(with_alpha(gpui::black().into(), 0.62))
+            .bg(kit.overlay)
             .text_size(px(9.0))
-            .text_color(gpui::white())
+            .text_color(kit.text_primary)
             .child(format_size(blob.size)),
     )
 }
@@ -642,51 +575,28 @@ fn blob_image(net: &NetState, blob: &CachedBlob) -> Option<Arc<Image>> {
     }
 }
 
-fn size_label(theme: &Theme, bytes: u64) -> Div {
+fn size_label(kit: KitStyle, bytes: u64) -> Div {
     div()
         .flex_shrink_0()
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_muted.rgba())
+        .text_size(px(kit.small_font_size))
+        .text_color(kit.text_muted)
         .child(format_size(bytes))
 }
 
-fn delete_button(
-    theme: &Theme,
-    enabled: bool,
-    count: usize,
-    cx: &mut Context<MainView>,
-) -> Stateful<Div> {
-    let bg = if enabled {
-        theme.colors.danger.rgba()
-    } else {
-        theme.colors.input.rgba()
-    };
-    let hover = if enabled {
-        theme.colors.danger.rgba()
-    } else {
-        theme.colors.input.rgba()
-    };
-    let color = if enabled {
-        theme.colors.text_primary.rgba()
-    } else {
-        theme.colors.text_muted.rgba()
-    };
-
-    div()
-        .id("cache-delete")
-        .px(px(theme.metrics.spacing))
-        .py(px(5.0))
-        .rounded(px(6.0))
-        .bg(bg)
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(color)
-        .hover(move |style| style.bg(hover))
-        .on_click(cx.listener(MainView::delete_cache_selection))
-        .child(if count == 0 {
+fn delete_button(kit: KitStyle, enabled: bool, count: usize, cx: &mut Context<MainView>) -> Button {
+    Button::from_kit_variant(
+        "cache-delete",
+        kit,
+        if count == 0 {
             "Delete".to_string()
         } else {
             format!("Delete ({count})")
-        })
+        },
+        ButtonVariant::Danger,
+    )
+    .size(ButtonSize::Sm)
+    .disabled(!enabled)
+    .on_click(cx.listener(MainView::delete_cache_selection))
 }
 
 /// Checkbox state of one selection group: all, some or none checked.
@@ -711,16 +621,16 @@ fn check_state(hashes: &[String], selected: &HashSet<String>) -> CheckState {
     }
 }
 
-fn checkbox(theme: &Theme, state: CheckState) -> Div {
+fn checkbox(kit: KitStyle, state: CheckState) -> Div {
     let border = if state == CheckState::Off {
-        theme.colors.divider.rgba()
+        kit.border
     } else {
-        theme.colors.accent.rgba()
+        kit.accent
     };
     let background = if state == CheckState::Off {
-        theme.colors.input.rgba()
+        kit.input
     } else {
-        theme.colors.accent.rgba()
+        kit.accent
     };
     let mut checkbox = div()
         .size(px(20.0))
@@ -732,73 +642,27 @@ fn checkbox(theme: &Theme, state: CheckState) -> Div {
         .flex()
         .items_center()
         .justify_center();
-    let color = theme.colors.text_primary.rgba();
     checkbox = match state {
         CheckState::Off => checkbox,
-        CheckState::On => checkbox.child(mark(color, true)),
-        CheckState::Partial => checkbox.child(mark(color, false)),
+        CheckState::On => checkbox.child(mark(kit.on_accent, true)),
+        CheckState::Partial => checkbox.child(mark(kit.on_accent, false)),
     };
     checkbox
 }
 
-/// Hand-drawn tick (or a dash for a partially selected group).
-fn mark(color: Rgba, tick: bool) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let left = f32::from(bounds.left());
-            let top = f32::from(bounds.top());
-            let thickness = px((width * 0.20).max(1.2));
-
-            let mut path = PathBuilder::stroke(thickness);
-            if tick {
-                path.move_to(point(px(left + width * 0.18), px(top + height * 0.52)));
-                path.line_to(point(px(left + width * 0.42), px(top + height * 0.78)));
-                path.line_to(point(px(left + width * 0.84), px(top + height * 0.22)));
-            } else {
-                path.move_to(point(px(left + width * 0.22), px(top + height * 0.50)));
-                path.line_to(point(px(left + width * 0.78), px(top + height * 0.50)));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
-        },
-    )
-    .size(px(12.0))
+/// Selection mark: a tick, or a dash for a partially selected group.
+fn mark(color: gpui::Rgba, tick: bool) -> impl IntoElement {
+    icon(if tick { Icon::Check } else { Icon::Minus }, color, 12.0)
 }
 
-fn chevron(theme: &Theme, open: bool) -> impl IntoElement {
-    let color = theme.colors.text_muted.rgba();
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            let width = f32::from(bounds.size.width);
-            let height = f32::from(bounds.size.height);
-            let left = f32::from(bounds.left());
-            let top = f32::from(bounds.top());
-            let thickness = px((width * 0.16).max(1.2));
-
-            let mut path = PathBuilder::stroke(thickness);
-            if open {
-                path.move_to(point(px(left + width * 0.18), px(top + height * 0.36)));
-                path.line_to(point(px(left + width * 0.50), px(top + height * 0.68)));
-                path.line_to(point(px(left + width * 0.82), px(top + height * 0.36)));
-            } else {
-                path.move_to(point(px(left + width * 0.36), px(top + height * 0.18)));
-                path.line_to(point(px(left + width * 0.68), px(top + height * 0.50)));
-                path.line_to(point(px(left + width * 0.36), px(top + height * 0.82)));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, color);
-            }
+fn chevron(kit: KitStyle, open: bool) -> impl IntoElement {
+    icon(
+        if open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
         },
+        kit.text_muted,
+        10.0,
     )
-    .size(px(10.0))
-}
-
-fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
-    color.a = alpha;
-    color
 }

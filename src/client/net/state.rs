@@ -90,7 +90,7 @@ impl NetState {
             chat_update_attempts: Mutex::new(HashMap::new()),
             chat_update_errors: Mutex::new(HashMap::new()),
             rejected: Mutex::new(Vec::new()),
-            registration: Mutex::new(Vec::new()),
+            registration: Mutex::new(Arc::new(Vec::new())),
             recovery_submissions: Mutex::new(HashMap::new()),
             cache_dir,
             cache_analysis: Mutex::new(None),
@@ -106,6 +106,9 @@ impl NetState {
             plugin_required: Mutex::new(HashMap::new()),
             auto_download_limit: AtomicU64::new(config.memory.auto_download_limit()),
             revision: AtomicU64::new(0),
+            statuses_cache: Mutex::new(None),
+            status_revision: AtomicU64::new(0),
+            metadata_revision: AtomicU64::new(0),
         };
 
         net.load_chat_cache(&config.servers);
@@ -194,13 +197,43 @@ impl NetState {
         self.revision.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn statuses(&self) -> Vec<ServerStatus> {
-        self.runtimes
-            .lock()
-            .unwrap()
+    /// Per-server statuses in config order, shared as an `Arc` slice.
+    ///
+    /// The snapshot is cached and rebuilt only when a runtime status changes,
+    /// so the UI can read it more than once per frame without taking the
+    /// `runtimes` lock or allocating.
+    pub fn statuses(&self) -> Arc<[ServerStatus]> {
+        let mut cache = self.statuses_cache.lock().unwrap();
+        let runtimes = self.runtimes.lock().unwrap();
+        // Mutators bump `status_revision` while holding `runtimes`, so reading
+        // it under the same lock pairs every snapshot with the right revision.
+        let revision = self.status_revision.load(Ordering::Relaxed);
+        if let Some((cached_revision, statuses)) = cache.as_ref()
+            && *cached_revision == revision
+        {
+            return Arc::clone(statuses);
+        }
+        let statuses: Arc<[ServerStatus]> = runtimes
             .iter()
             .map(|runtime| runtime.status)
-            .collect()
+            .collect::<Vec<_>>()
+            .into();
+        *cache = Some((revision, Arc::clone(&statuses)));
+        statuses
+    }
+
+    /// Revision of the cached [`Self::statuses`] snapshot; moves whenever a
+    /// server status changes.
+    pub fn status_revision(&self) -> u64 {
+        self.status_revision.load(Ordering::Relaxed)
+    }
+
+    /// Revision bumped whenever a server's advertised metadata changes (or
+    /// the server list / a placeholder name changes). The UI can gate
+    /// `adopt_server_metadata` on it instead of scanning the config every
+    /// frame.
+    pub fn metadata_revision(&self) -> u64 {
+        self.metadata_revision.load(Ordering::Relaxed)
     }
 
     /// Last `ConnectionAccept` metadata for a config index.
@@ -311,6 +344,7 @@ impl NetState {
             runtime.generation += 1;
             runtime.status = ServerStatus::Connecting;
             runtime.detail = None;
+            self.status_revision.fetch_add(1, Ordering::Relaxed);
             runtime.generation
         };
 
@@ -334,13 +368,26 @@ impl NetState {
             .find(|runtime| runtime.config_index == index)
         {
             if runtime.generation == generation {
+                // A reconnect that advertises the same metadata is not a
+                // change: skip both revisions so neither the UI revision
+                // poll nor an adoption gated on `metadata_revision` wakes up.
+                // Derived equality keeps every current and future field in
+                // the comparison.
+                let unchanged = runtime
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|current| current == &metadata);
+                if unchanged {
+                    return;
+                }
                 runtime.metadata = Some(metadata);
+                self.metadata_revision.fetch_add(1, Ordering::Relaxed);
                 self.bump_revision();
             }
         }
     }
 
-    pub fn registration_requests(&self) -> Vec<RegistrationRequest> {
+    pub fn registration_requests(&self) -> Arc<Vec<RegistrationRequest>> {
         self.registration.lock().unwrap().clone()
     }
 
@@ -364,7 +411,8 @@ impl NetState {
             return;
         }
 
-        let mut requests = self.registration.lock().unwrap();
+        let mut registration = self.registration.lock().unwrap();
+        let requests = Arc::make_mut(&mut *registration);
         if let Some(request) = requests
             .iter_mut()
             .find(|request| request.server_index == server_index)
@@ -382,7 +430,7 @@ impl NetState {
                 error: None,
             });
         }
-        drop(requests);
+        drop(registration);
 
         self.set_runtime(
             server_index,
@@ -401,7 +449,8 @@ impl NetState {
         if !self.is_current(server_index, generation) {
             return;
         }
-        let mut requests = self.registration.lock().unwrap();
+        let mut registration = self.registration.lock().unwrap();
+        let requests = Arc::make_mut(&mut *registration);
         if let Some(request) = requests
             .iter_mut()
             .find(|request| request.server_index == server_index)
@@ -412,10 +461,9 @@ impl NetState {
     }
 
     pub(super) fn clear_registration(&self, server_index: usize) {
-        self.registration
-            .lock()
-            .unwrap()
-            .retain(|request| request.server_index != server_index);
+        let mut registration = self.registration.lock().unwrap();
+        Arc::make_mut(&mut registration).retain(|request| request.server_index != server_index);
+        drop(registration);
         self.recovery_submissions
             .lock()
             .unwrap()
@@ -462,6 +510,9 @@ impl NetState {
             .find(|runtime| runtime.config_index == index)
         {
             if runtime.generation == generation {
+                if runtime.status != status {
+                    self.status_revision.fetch_add(1, Ordering::Relaxed);
+                }
                 runtime.status = status;
                 runtime.detail = detail;
                 self.bump_revision();

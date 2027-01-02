@@ -6,7 +6,7 @@ use crate::protocol::FILE_CHUNK_SIZE;
 use crate::protocol::SHA256_HEX_LEN;
 use crate::protocol::chat::{ChatPreview, SizedNickname};
 
-use super::chats::chat_file_hashes;
+use super::chats::{chat_file_hashes, trim_retained_history};
 use super::files::should_auto_download;
 
 pub(crate) fn test_net() -> NetState {
@@ -31,7 +31,7 @@ pub(crate) fn test_net() -> NetState {
         chat_update_attempts: Mutex::new(HashMap::new()),
         chat_update_errors: Mutex::new(HashMap::new()),
         rejected: Mutex::new(Vec::new()),
-        registration: Mutex::new(Vec::new()),
+        registration: Mutex::new(Arc::new(Vec::new())),
         recovery_submissions: Mutex::new(HashMap::new()),
         chat_cache_dir: cache_dir.join("chats"),
         cache_dir,
@@ -47,6 +47,9 @@ pub(crate) fn test_net() -> NetState {
         plugin_required: Mutex::new(HashMap::new()),
         auto_download_limit: AtomicU64::new(10 * 1024 * 1024),
         revision: AtomicU64::new(0),
+        statuses_cache: Mutex::new(None),
+        status_revision: AtomicU64::new(0),
+        metadata_revision: AtomicU64::new(0),
     }
 }
 
@@ -209,6 +212,492 @@ fn mutators_bump_the_ui_revision() {
         net.revision() > after_attempt,
         "set_runtime must bump the revision"
     );
+}
+
+#[test]
+fn statuses_snapshot_is_cached_until_a_status_changes() {
+    let net = Arc::new(test_net());
+    net.add_server(
+        0,
+        crate::client::config::ServerConfig {
+            auto_connect: false,
+            ..Default::default()
+        },
+    );
+
+    let first = net.statuses();
+    let second = net.statuses();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "statuses must be shared while nothing changes"
+    );
+    assert_eq!(
+        first.to_vec(),
+        vec![crate::client::state::ServerStatus::Offline]
+    );
+
+    let generation = net.runtimes()[0].generation;
+    net.set_runtime(
+        0,
+        generation,
+        crate::client::state::ServerStatus::Online,
+        None,
+    );
+    let third = net.statuses();
+    assert!(!Arc::ptr_eq(&first, &third));
+    assert_eq!(
+        third.to_vec(),
+        vec![crate::client::state::ServerStatus::Online]
+    );
+}
+
+#[test]
+fn metadata_revision_moves_only_when_metadata_changes() {
+    let net = Arc::new(test_net());
+    net.add_server(
+        0,
+        crate::client::config::ServerConfig {
+            auto_connect: false,
+            ..Default::default()
+        },
+    );
+    let baseline = net.metadata_revision();
+    let generation = net.start_attempt(0).expect("runtime exists");
+    assert_eq!(
+        net.metadata_revision(),
+        baseline,
+        "a connection attempt does not change metadata"
+    );
+
+    let metadata = ServerMetadata {
+        protover: 2,
+        strver: "0.0.1".to_string(),
+        server_name: "Test Server".to_string(),
+    };
+    net.set_metadata(0, generation, metadata.clone());
+    let after_metadata = net.metadata_revision();
+    assert!(after_metadata > baseline);
+    assert_eq!(net.metadata(0).unwrap().server_name, "Test Server");
+
+    // Re-advertising the same metadata on reconnect is not a change.
+    net.set_metadata(0, generation, metadata);
+    assert_eq!(net.metadata_revision(), after_metadata);
+
+    // A different advertised name moves the revision again.
+    net.set_metadata(
+        0,
+        generation,
+        ServerMetadata {
+            protover: 2,
+            strver: "0.0.1".to_string(),
+            server_name: "Renamed".to_string(),
+        },
+    );
+    assert!(net.metadata_revision() > after_metadata);
+}
+
+#[test]
+fn registration_requests_snapshot_is_shared_until_it_changes() {
+    let net = Arc::new(test_net());
+    let server = crate::client::config::ServerConfig {
+        auto_connect: false,
+        ..Default::default()
+    };
+    net.add_server(0, server.clone());
+
+    let empty = net.registration_requests();
+    assert!(Arc::ptr_eq(&empty, &net.registration_requests()));
+    assert!(empty.is_empty());
+
+    let generation = net.runtimes()[0].generation;
+    net.begin_registration(0, &server, generation, false);
+    let waiting = net.registration_requests();
+    assert!(!Arc::ptr_eq(&empty, &waiting));
+    assert_eq!(waiting.len(), 1);
+    assert!(!waiting[0].recovery);
+
+    net.set_registration_error(0, generation, "wrong password".to_string());
+    let failed = net.registration_requests();
+    assert!(!Arc::ptr_eq(&waiting, &failed));
+    assert_eq!(failed[0].error.as_deref(), Some("wrong password"));
+
+    net.clear_registration(0);
+    let cleared = net.registration_requests();
+    assert!(cleared.is_empty());
+    assert!(!Arc::ptr_eq(&empty, &cleared));
+}
+
+#[test]
+fn trim_retained_history_keeps_the_newest_entries() {
+    let chat = Uuid::new_v4();
+    let mut messages = (0..10)
+        .map(|sent_at| message(chat, sent_at))
+        .collect::<Vec<_>>();
+    assert_eq!(trim_retained_history(&mut messages, 4), 6);
+    assert_eq!(
+        messages.iter().map(|m| m.sent_at).collect::<Vec<_>>(),
+        vec![6, 7, 8, 9]
+    );
+    assert_eq!(trim_retained_history(&mut messages, 4), 0);
+    assert_eq!(trim_retained_history(&mut messages, 10), 0);
+}
+
+#[test]
+fn history_pages_prepend_under_the_cap_and_keep_the_cursor() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+
+    // Newest page: 1000..=1031; the server still has older pages.
+    let newest = (1000..1032).map(|sent_at| message(chat, sent_at)).collect();
+    net.store_history(0, chat, newest, true);
+    let status = net.history_status(0, chat);
+    assert!(status.loaded && status.has_more && !status.capped);
+
+    // Requesting older uses the oldest retained message as the `before`
+    // cursor; storing the response prepends and advances the cursor.
+    assert!(net.request_older_history(0, chat));
+    assert_eq!(net.next_history_request(0).unwrap().before, Some(1000));
+    let older = (968..1000).map(|sent_at| message(chat, sent_at)).collect();
+    net.store_history(0, chat, older, true);
+
+    let messages = net.messages(0, chat);
+    assert_eq!(messages.len(), 64);
+    assert_eq!(messages.first().unwrap().sent_at, 968);
+    let status = net.history_status(0, chat);
+    assert!(status.has_more && !status.capped);
+
+    // Re-delivering the same page is append-safe: no duplicates, no growth.
+    let repeated = (968..1000).map(|sent_at| message(chat, sent_at)).collect();
+    net.store_history(0, chat, repeated, true);
+    assert_eq!(net.messages(0, chat).len(), 64);
+
+    assert!(net.request_older_history(0, chat));
+    assert_eq!(net.next_history_request(0).unwrap().before, Some(968));
+}
+
+#[test]
+fn history_retention_caps_the_newest_pages_and_stops_paging() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let page_size = crate::protocol::MAX_CHAT_HISTORY_MESSAGES as usize;
+    let mut loaded = 0usize;
+
+    // Pages arrive newest first: page k holds the messages just older than
+    // the previous one.
+    for page in 0..HISTORY_RETAINED_PAGES {
+        if page > 0 {
+            assert!(net.request_older_history(0, chat));
+            let expected_before = ((HISTORY_RETAINED_PAGES - page) * page_size + 1) as u64;
+            assert_eq!(
+                net.next_history_request(0).unwrap().before,
+                Some(expected_before)
+            );
+        }
+        let end = (HISTORY_RETAINED_PAGES - page) * page_size;
+        let history = ((end - page_size + 1)..=end)
+            .map(|sent_at| message(chat, sent_at as u64))
+            .collect();
+        net.store_history(0, chat, history, true);
+        loaded += page_size;
+        assert_eq!(net.messages(0, chat).len(), loaded);
+    }
+
+    let messages = net.messages(0, chat);
+    assert_eq!(messages.len(), HISTORY_RETAINED_MESSAGES);
+    assert_eq!(messages.first().unwrap().sent_at, 1);
+    let status = net.history_status(0, chat);
+    assert!(status.capped, "the cap is recorded for the view");
+    assert!(
+        !status.has_more,
+        "no more pages are offered once the cap is reached"
+    );
+    assert!(!net.request_older_history(0, chat));
+
+    // A page that was already in flight still merges safely: the oldest
+    // entries are dropped again, so the retained newest window does not grow
+    // and nothing is duplicated.
+    let in_flight = (0..page_size)
+        .map(|sent_at| message(chat, sent_at as u64))
+        .collect();
+    net.store_history(0, chat, in_flight, true);
+    let messages = net.messages(0, chat);
+    assert_eq!(messages.len(), HISTORY_RETAINED_MESSAGES);
+    assert_eq!(messages.first().unwrap().sent_at, 1);
+    let status = net.history_status(0, chat);
+    assert!(status.capped && !status.has_more);
+}
+
+#[test]
+fn history_retention_trims_a_partial_page_at_the_cap() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let kept = HISTORY_RETAINED_MESSAGES - 5;
+    let seed = ((1000)..(1000 + kept))
+        .map(|sent_at| message(chat, sent_at as u64))
+        .collect();
+    net.store_history(0, chat, seed, true);
+    assert!(net.request_older_history(0, chat));
+    assert_eq!(net.next_history_request(0).unwrap().before, Some(1000));
+
+    let older = (968..1000).map(|sent_at| message(chat, sent_at)).collect();
+    net.store_history(0, chat, older, true);
+
+    let messages = net.messages(0, chat);
+    assert_eq!(messages.len(), HISTORY_RETAINED_MESSAGES);
+    // The newest 5 messages of the older page fit; the 27 oldest of the
+    // merged set were trimmed, so the retained prepend count stays exact.
+    assert_eq!(messages.first().unwrap().sent_at, 995);
+    assert_eq!(
+        messages.partition_point(|message| message.sent_at < 1000),
+        5
+    );
+    let status = net.history_status(0, chat);
+    assert!(status.capped && !status.has_more);
+}
+
+#[test]
+fn live_message_at_the_retention_cap_evicts_the_oldest() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let start = 1000u64;
+    let seed = (start..start + HISTORY_RETAINED_MESSAGES as u64)
+        .map(|sent_at| message(chat, sent_at))
+        .collect();
+    net.store_history(0, chat, seed, false);
+
+    let newest = start + HISTORY_RETAINED_MESSAGES as u64 + 10;
+    net.store_message(0, message(chat, newest));
+    let messages = net.messages(0, chat);
+    assert_eq!(messages.len(), HISTORY_RETAINED_MESSAGES);
+    assert_eq!(messages.first().unwrap().sent_at, start + 1);
+    assert_eq!(messages.last().unwrap().sent_at, newest);
+    let status = net.history_status(0, chat);
+    assert!(status.capped && !status.has_more);
+
+    // A repeated echo is still deduplicated and leaves the window alone.
+    net.store_message(0, message(chat, newest));
+    assert_eq!(net.messages(0, chat).len(), HISTORY_RETAINED_MESSAGES);
+}
+
+#[test]
+fn failed_older_page_error_is_cleared_at_the_retention_cap() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let start = 1000u64;
+    let kept = HISTORY_RETAINED_MESSAGES - 2;
+    let seed = (start..start + kept as u64)
+        .map(|sent_at| message(chat, sent_at))
+        .collect();
+    net.store_history(0, chat, seed, true);
+
+    // The older page fails and records the footer error.
+    assert!(net.request_older_history(0, chat));
+    net.fail_history(0, chat, "older page failed".to_string());
+    assert_eq!(
+        net.history_status(0, chat).error.as_deref(),
+        Some("older page failed")
+    );
+
+    // Live messages fill the last two slots: the window is now at the cap.
+    let next = start + kept as u64;
+    net.store_message(0, message(chat, next));
+    net.store_message(0, message(chat, next + 1));
+    let status = net.history_status(0, chat);
+    assert!(status.capped && !status.has_more);
+    assert!(
+        status.error.is_none(),
+        "the cap supersedes the stale older-page error"
+    );
+
+    // Retrying is a clean no-op, never a silent failure with a dead footer.
+    assert!(!net.retry_history(0, chat));
+    let after = net.history_status(0, chat);
+    assert!(after.error.is_none());
+    assert!(after.capped && !after.has_more && !after.loading);
+    assert!(net.next_history_request(0).is_none());
+}
+
+#[test]
+fn retry_history_at_the_cap_clears_a_late_failed_page() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let start = 1000u64;
+    let seed = (start..start + HISTORY_RETAINED_MESSAGES as u64)
+        .map(|sent_at| message(chat, sent_at))
+        .collect();
+    net.store_history(0, chat, seed, true);
+    let status = net.history_status(0, chat);
+    assert!(status.capped && !status.has_more);
+
+    // An older-page request that was in flight when the window filled fails
+    // afterwards; `history_footer` prioritizes Failed over Capped.
+    net.fail_history(0, chat, "older page failed".to_string());
+    assert_eq!(
+        net.history_status(0, chat).error.as_deref(),
+        Some("older page failed")
+    );
+
+    assert!(!net.retry_history(0, chat));
+    let after = net.history_status(0, chat);
+    assert!(
+        after.error.is_none(),
+        "retry clears the stale error at the cap"
+    );
+    assert!(after.capped && !after.has_more && !after.loading);
+    assert!(net.next_history_request(0).is_none());
+}
+
+#[test]
+fn cap_refusals_bump_the_revision_only_when_state_changes() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let start = 1000u64;
+    let seed = (start..start + HISTORY_RETAINED_MESSAGES as u64)
+        .map(|sent_at| message(chat, sent_at))
+        .collect();
+    net.store_history(0, chat, seed, true);
+    let capped = net.history_status(0, chat);
+    assert!(capped.capped && !capped.has_more);
+
+    // A late failure leaves Failed; retrying at the cap clears it and returns
+    // false, so the revision must move for the idle poll to repaint the
+    // footer.
+    net.fail_history(0, chat, "older page failed".to_string());
+    let before = net.revision();
+    assert!(!net.retry_history(0, chat));
+    let after = net.revision();
+    assert!(after > before, "clearing the stale error reaches the UI");
+    assert!(net.history_status(0, chat).error.is_none());
+
+    // A second retry changes nothing: the revision stays put.
+    let before = net.revision();
+    assert!(!net.retry_history(0, chat));
+    assert_eq!(net.revision(), before);
+
+    // Same for `request_older_history`: a refusal that flips flags bumps the
+    // revision. (Force the stale `has_more` that an in-flight page leaves.)
+    net.history_states
+        .lock()
+        .unwrap()
+        .get_mut(&(0, chat))
+        .unwrap()
+        .has_more = true;
+    let before = net.revision();
+    assert!(!net.request_older_history(0, chat));
+    assert!(net.revision() > before);
+    let status = net.history_status(0, chat);
+    assert!(status.capped && !status.has_more);
+
+    // Once the flags are settled, the refusal is a pure no-op.
+    let before = net.revision();
+    assert!(!net.request_older_history(0, chat));
+    assert_eq!(net.revision(), before);
+}
+
+#[test]
+fn live_message_filling_the_cap_clears_a_late_failure() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let start = 1000u64;
+    let kept = HISTORY_RETAINED_MESSAGES - 1;
+    let seed = (start..start + kept as u64)
+        .map(|sent_at| message(chat, sent_at))
+        .collect();
+    // The server says there are no older pages: `has_more` is already false.
+    net.store_history(0, chat, seed, false);
+    let loaded = net.history_status(0, chat);
+    assert!(loaded.loaded && !loaded.has_more);
+
+    // A late failure arrives for a page that is no longer offered.
+    net.fail_history(0, chat, "late failure".to_string());
+    assert_eq!(
+        net.history_status(0, chat).error.as_deref(),
+        Some("late failure")
+    );
+
+    // One live message reaches exactly the cap: the stale error must clear
+    // even though `has_more` was already false.
+    net.store_message(0, message(chat, start + kept as u64));
+    assert_eq!(net.messages(0, chat).len(), HISTORY_RETAINED_MESSAGES);
+    let status = net.history_status(0, chat);
+    assert!(status.error.is_none(), "the cap clears a late failure");
+    assert!(!status.has_more);
+    assert!(!net.retry_history(0, chat));
+    assert!(net.history_status(0, chat).error.is_none());
+}
+
+#[test]
+fn live_messages_at_the_cap_set_flags_without_prior_history_state() {
+    let net = test_net();
+    let chat = Uuid::new_v4();
+    let start = 1000u64;
+
+    // No store_history/ensure_history: the chat has never opened its
+    // history, so the live pushes create the state entry themselves.
+    for offset in 0..HISTORY_RETAINED_MESSAGES as u64 {
+        net.store_message(0, message(chat, start + offset));
+    }
+    let filled = net.history_status(0, chat);
+    assert!(
+        !filled.capped,
+        "filling the window alone does not prove the history is truncated"
+    );
+    assert!(!filled.has_more);
+
+    // One more live message evicts the oldest entry: the cap flags must land
+    // on the newly created entry.
+    net.store_message(0, message(chat, start + HISTORY_RETAINED_MESSAGES as u64));
+    let status = net.history_status(0, chat);
+    assert!(status.capped, "the new state entry records the eviction");
+    assert!(!status.has_more);
+    assert!(!status.loaded);
+    assert!(status.error.is_none());
+    assert!(!net.request_older_history(0, chat));
+
+    let messages = net.messages(0, chat);
+    assert_eq!(messages.len(), HISTORY_RETAINED_MESSAGES);
+    assert_eq!(messages.first().unwrap().sent_at, start + 1);
+    assert_eq!(
+        messages.last().unwrap().sent_at,
+        start + HISTORY_RETAINED_MESSAGES as u64
+    );
+}
+
+#[test]
+fn chat_cache_load_trims_to_the_retention_cap() {
+    let cache = std::env::temp_dir().join(format!("tamuco-history-cap-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&cache).unwrap();
+    let server = ServerConfig {
+        name: "test".to_string(),
+        host: "127.0.0.1".to_string(),
+        port: 1234,
+        ..Default::default()
+    };
+
+    let net = test_net_with_cache(cache.clone());
+    net.configs.lock().unwrap().push(server.clone());
+    let chat = Uuid::new_v4();
+    net.store_chats(0, vec![chat_row(chat, "Cached")]);
+    let dir = net.server_cache_dir(0).expect("configured server dir");
+    let messages = (0..HISTORY_RETAINED_MESSAGES + 16)
+        .map(|sent_at| message(chat, sent_at as u64))
+        .collect::<Vec<_>>();
+    let bytes = postcard::to_extend(&messages, Vec::<u8>::new()).unwrap();
+    std::fs::write(dir.join(format!("{chat}.bin")), bytes).unwrap();
+    drop(net);
+
+    let restored = test_net_with_cache(cache.clone());
+    restored.load_chat_cache(std::slice::from_ref(&server));
+    let loaded = restored.messages(0, chat);
+    assert_eq!(loaded.len(), HISTORY_RETAINED_MESSAGES);
+    assert_eq!(loaded.first().unwrap().sent_at, 16);
+    assert_eq!(
+        loaded.last().unwrap().sent_at,
+        (HISTORY_RETAINED_MESSAGES + 15) as u64
+    );
+
+    drop(restored);
+    let _ = std::fs::remove_dir_all(cache);
 }
 
 #[test]

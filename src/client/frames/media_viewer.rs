@@ -30,6 +30,7 @@ use gpui::{Image, Pixels, Point, Rgba};
 use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::net::stream::{self, PROBE_BYTES};
 use crate::client::net::{NetState, StreamSession};
+use crate::client::theme::{Theme, readable_on};
 
 /// Bytes that have to be downloaded before the player is started. A
 /// faststart MP4 keeps its index at the front, so this covers `ftyp` + `moov`
@@ -974,9 +975,18 @@ impl MediaVideo {
     }
 }
 
-fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
-    color.a = alpha;
-    color
+/// Scrim for viewer chrome floating over photos and video. The RGB comes from
+/// the theme's `overlay_scrim` token; `alpha` sets this overlay's opacity.
+pub(super) fn scrim(theme: &Theme, alpha: f32) -> Rgba {
+    Rgba {
+        a: alpha.clamp(0.0, 1.0),
+        ..theme.colors.overlay_scrim.rgba()
+    }
+}
+
+/// Ink that stays readable on [`scrim`].
+pub(super) fn scrim_ink(theme: &Theme, alpha: f32) -> Rgba {
+    readable_on(scrim(theme, alpha))
 }
 
 #[cfg(test)]

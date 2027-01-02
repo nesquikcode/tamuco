@@ -291,9 +291,18 @@ at the start of every frame, calls `Plugin::on_server_event`, and applies the
 returned commands in order. `SendText` only runs when the target chat is
 currently open; everything else is a no-op otherwise.
 
-Implemented UI slot types (rendering is next): `SettingsSection { title, rows }`
-with `SettingsRow::Text` / `SettingsRow::Button { label, command }`. Only
-plugins holding `ui.settings` are asked for sections. Planned types:
+Implemented UI slot types: `SettingsSection { title, rows }` with
+`SettingsRow::Text` / `SettingsRow::Button { label, command }`. Only plugins
+holding `ui.settings` are asked for sections. Rendering lives in
+`src/client/frames/settings/plugins.rs` (`plugins_body` / `plugins_section`):
+the standalone «Плагины» page (`SettingsPage::Plugins`, opened from the drawer)
+shows a note that loading is configured in the config file, one block per loaded
+manifest (`name`, `#id · API <api>`), then each section's title and its rows —
+`Text` as a muted note, `Button` as a small primary button that dispatches
+`MainView::apply_plugin_command(command, ..)`. The page is read-only besides the
+plugin's own buttons: `plugins.enabled` and `plugins.directory` come from the
+config file and the page never rewrites them; a disabled config or an empty
+directory shows a hint naming the switch/path. Planned slot types:
 `ComposerCommand`, `MessageBadge`, `Panel(PanelId)`.
 
 Planned read API (snapshot, cloned, not exposed yet): `chats()`, `messages(chat)`,
@@ -357,9 +366,13 @@ Capability strings (granted at construction, enforced by the façade):
    `ServerEvent`, `SettingsSection`), `NetState` push queue/adverts/hello,
    `MainView` host that drains events and applies commands.
 5. **Loader + stable ABI** – done: `tamuco-plugin-sdk`, `libloading` scan and
-   wrappers, example plugin, config keys. Settings section rendering, composer
-   command buttons, message badges and wiring the client loader into
-   `MainView::new` are next.
+   wrappers, example plugin, config keys, settings section rendering
+   (`frames/settings/plugins.rs`) and the client loader wired into
+   `MainView::new` (`frames/main/state.rs` calls
+   `client::plugins::load_from_config` with the config's `plugins.enabled` and
+   resolved plugin directory before the first frame, then queues
+   `PluginHost::startup()` commands). Composer command buttons and message
+   badges are next.
 6. **Sandbox option** – replaceable loader (WASM/out-of-process) if needed.
 
 ## 8. Implemented surface (v1)
@@ -375,22 +388,22 @@ Capability strings (granted at construction, enforced by the façade):
 | `tamuco-plugin-sdk` | ABI types, `PluginVTable`, postcard invocation, buffer negotiation, `PluginImpl`, `export_plugin!` |
 | `tamuco-plugin-example` | `cdylib` example: manifest, settings section, server-event echo |
 | `client::net` | `PluginPush`, `PluginAdvertsState`, `take_plugin_pushes`, `plugin_adverts`, `plugin_required`, `set_installed_plugins` |
-| `client::frames::main` | `sync_plugins` drains pushes per frame and applies `Notify`/`OpenChat`/`SetComposerText`/`SendText`/`RefreshChats` |
+| `client::frames::main` | `sync_plugins` drains pushes per frame and applies `Notify`/`OpenChat`/`SetComposerText`/`SendText`/`RefreshChats`; `MainView::new` loads the host via `load_from_config` and queues `startup()` commands |
+| `client::frames::settings::plugins` | Plugins page: loaded manifests plus the declarative `SettingsSection` rows (`Text` note, `Button` command) |
 
-Still missing on purpose: settings UI rendering, composer command buttons,
-message badges, local client-only transforms, hot reload, a manifest file
-parser, signing and sandboxing. The client loader API is implemented but
-`MainView::new` still constructs `PluginHost::empty()`; wiring it is a one-line
-change owned by the client UI module. Starter templates are maintained in
-separate repositories (§3.5) — `tamuco-server-plugin` and
-`tamuco-client-plugin` — on the same pinned SDK revision.
+Still missing on purpose: composer command buttons, message badges, local
+client-only transforms, hot reload, a manifest file parser, signing and
+sandboxing. Starter templates are maintained in separate repositories (§3.5) —
+`tamuco-server-plugin` and `tamuco-client-plugin` — on the same pinned SDK
+revision.
 
 ## 9. Non-goals for this round
 
 - No sandbox, signing, manifest *file* parser, dependency resolution or hot
   reload yet (the in-memory ABI manifest and the directory loader are the
   current contract).
-- No settings/composer/badge rendering; no local client-only transforms; no
-  UI used by the example plugin beyond the declarative settings section.
+- No composer/badge rendering (the declarative settings section renders on the
+  Plugins page); no local client-only transforms; no UI used by the example
+  plugin beyond the declarative settings section.
 - No change to persistence formats and no change to the behaviour of a server
   or client that loads zero plugins.

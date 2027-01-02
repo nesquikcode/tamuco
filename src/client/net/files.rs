@@ -12,6 +12,7 @@ use crate::client::path_cache;
 use crate::protocol::{FILE_CHUNK_SIZE, MAX_FILE_SIZE, SHA256_HEX_LEN};
 
 use super::cache::{sharded_path, staging_path};
+use super::chats::trim_retained_history;
 use super::*;
 
 impl NetState {
@@ -40,6 +41,9 @@ impl NetState {
                     continue;
                 };
                 messages.sort_by_key(|message| message.sent_at);
+                // A cache file written by a build with a larger retention
+                // window still must not exceed the in-memory cap.
+                trim_retained_history(&mut messages, HISTORY_RETAINED_MESSAGES);
                 if let Some(last) = messages.last() {
                     self.store_preview(server_index, last.clone());
                 }

@@ -21,7 +21,7 @@ pub struct ServerChallenge {
     pub mac: [u8; 32],
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerMetadata {
     pub protover: u8,
     pub strver: String,

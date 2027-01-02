@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    Bounds, DispatchPhase, Div, Image, MouseButton, ObjectFit, PathBuilder, Pixels, Rgba,
-    WeakEntity, Window, canvas, div, fill, img, point, prelude::*, px, size,
+    Bounds, DispatchPhase, Div, Image, MouseButton, ObjectFit, Pixels, Rgba, WeakEntity, Window,
+    canvas, div, fill, img, point, prelude::*, px, size,
 };
 
 use super::composer::paint_progress_ring;
@@ -17,8 +17,10 @@ use super::*;
 use crate::client::audio;
 use crate::client::frames::main::view_listener;
 use crate::client::net::NetState;
-use crate::client::theme::Theme;
+use crate::client::theme::{Theme, fade, mix};
 use crate::client::thumbnail;
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::{Badge, BadgeTone};
 use crate::protocol::chat::Attachments;
 
 /// Side length of a generic file thumbnail in the chat message list.
@@ -419,15 +421,7 @@ fn attachment_view(
 }
 
 fn attachment_label_chip(theme: &Theme, label: &str) -> gpui::AnyElement {
-    div()
-        .px(px(theme.metrics.small_spacing))
-        .py(px(2.0))
-        .rounded(px(4.0))
-        .bg(theme.colors.selected.rgba())
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_secondary.rgba())
-        .child(label.to_string())
-        .into_any_element()
+    Badge::new(theme, label.to_string()).into_any_element()
 }
 
 /// Preview image embedded in the message, drawn only until the downscaled
@@ -500,7 +494,7 @@ fn media_tile(
         .flex_shrink_0()
         .w(px(width))
         .h(px(height))
-        .rounded(px(theme.metrics.corner_radius))
+        .rounded(px(theme.radius()))
         .overflow_hidden()
         .cursor_pointer();
 
@@ -524,14 +518,14 @@ fn media_tile(
     // it would just be another blended layer of the same size. Paint it only
     // while there is no image to show.
     if image.is_none() {
-        tile = tile.bg(theme.colors.input.rgba());
+        tile = tile.bg(theme.colors.surface_alt.rgba());
     }
     if let Some(image) = image {
         tile = tile.child(
             img(image)
                 .object_fit(ObjectFit::Cover)
                 .size_full()
-                .rounded(px(theme.metrics.corner_radius)),
+                .rounded(px(theme.radius())),
         );
     } else {
         tile = tile
@@ -621,10 +615,8 @@ fn video_play_badge(theme: &Theme) -> Div {
                 .justify_center()
                 .size(px(48.0))
                 .rounded_full()
-                .bg(with_alpha(gpui::black().into(), 0.55))
-                .text_size(px(22.0))
-                .text_color(theme.colors.text_primary.rgba())
-                .child("▶"),
+                .bg(media_scrim(theme, 0.55))
+                .child(icon(Icon::Play, media_ink(theme, 0.55), 20.0)),
         )
 }
 
@@ -649,9 +641,9 @@ fn file_tile(
         .items_center()
         .justify_center()
         .size(px(FILE_THUMBNAIL_SIZE))
-        .rounded(px(theme.metrics.corner_radius))
+        .rounded(px(theme.radius()))
         .overflow_hidden()
-        .bg(theme.colors.selected.rgba())
+        .bg(theme.colors.surface_alt.rgba())
         .text_size(px(theme.metrics.small_font_size))
         .text_color(theme.colors.text_secondary.rgba())
         .child(
@@ -683,8 +675,10 @@ fn file_tile(
         // The name column shrinks, so the tile can follow the pane on phones.
         .w(px(max_width.min(FILE_TILE_WIDTH).max(1.0)))
         .p(px(6.0))
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.input.rgba())
+        .rounded(px(theme.radius()))
+        .bg(theme.panel_bg())
+        .border_1()
+        .border_color(theme.border())
         .cursor_pointer()
         .child(thumbnail_tile)
         .child(
@@ -710,17 +704,7 @@ fn file_tile(
         );
 
     if cached {
-        row = row.child(
-            div()
-                .flex_shrink_0()
-                .px(px(8.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .bg(theme.colors.selected.rgba())
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_secondary.rgba())
-                .child("Открыть"),
-        );
+        row = row.child(Badge::new(theme, "Открыть").tone(BadgeTone::Accent));
     }
 
     let sha256 = sha256.to_string();
@@ -770,12 +754,22 @@ fn audio_tile(
         (position.as_secs_f32() / duration.as_secs_f32()).clamp(0.0, 1.0)
     };
 
-    // The transport icon is painted, not typed. Android fonts have no "▶"/"⏸"
-    // glyphs, so the old text glyphs showed up as empty boxes there.
-    let transport_color = if cached {
-        theme.colors.text_primary.rgba()
+    // Transport glyph from the shared vector icon set, so the button does not
+    // depend on any font carrying a play/pause symbol. A playable tile fills
+    // the button with the accent and paints the glyph in the on-accent ink;
+    // a tile waiting for download stays on the neutral surface.
+    let (play_bg, play_hover, transport_color) = if cached {
+        (
+            theme.colors.accent.rgba(),
+            theme.colors.accent_hover.rgba(),
+            theme.colors.on_accent.rgba(),
+        )
     } else {
-        theme.colors.text_muted.rgba()
+        (
+            theme.colors.surface_alt.rgba(),
+            theme.colors.hover.rgba(),
+            theme.colors.text_muted.rgba(),
+        )
     };
     let play_sha = sha256.to_string();
     let play_name = name.to_string();
@@ -787,22 +781,14 @@ fn audio_tile(
         .justify_center()
         .size(px(AUDIO_TRANSPORT_SIZE))
         .rounded_full()
-        .bg(if cached {
-            theme.colors.accent.rgba()
-        } else {
-            theme.colors.selected.rgba()
-        })
+        .bg(play_bg)
         .cursor_pointer()
-        .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    paint_transport_icon(bounds, playing, transport_color, window);
-                },
-            )
-            .size_full(),
-        );
+        .hover(move |style| style.bg(play_hover))
+        .child(icon(
+            if playing { Icon::Pause } else { Icon::Play },
+            transport_color,
+            22.0,
+        ));
 
     if downloading {
         play = play.child(download_progress_overlay(theme, progress));
@@ -874,7 +860,10 @@ fn audio_tile(
         .gap(px(10.0))
         .w(px(audio_tile_width(max_width)))
         .p(px(8.0))
-        .rounded(px(theme.metrics.corner_radius))
+        .rounded(px(theme.radius()))
+        .bg(theme.panel_bg())
+        .border_1()
+        .border_color(theme.border())
         .cursor_pointer()
         .child(play)
         .child(
@@ -917,10 +906,15 @@ fn audio_slider(
     view: &WeakEntity<MainView>,
 ) -> gpui::Stateful<Div> {
     let fraction = fraction.clamp(0.0, 1.0);
-    let track = with_alpha(
-        theme.colors.text_primary.rgba(),
-        if enabled { 0.28 } else { 0.14 },
-    );
+    let track = if enabled {
+        mix(
+            theme.colors.surface_alt.rgba(),
+            theme.colors.text_primary.rgba(),
+            0.18,
+        )
+    } else {
+        theme.colors.divider.rgba()
+    };
     let fill_color = if enabled {
         theme.colors.accent.rgba()
     } else {
@@ -1089,54 +1083,8 @@ fn paint_slider(
     window.paint_quad(fill(knob_bounds, fill_color).corner_radii(px(AUDIO_THUMB_SIZE / 2.0)));
 }
 
-/// Filled play triangle or two rounded pause bars, drawn into the transport
-/// button. Nothing here depends on a font glyph, so Android renders it.
-fn paint_transport_icon(bounds: Bounds<Pixels>, playing: bool, color: Rgba, window: &mut Window) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let left = f32::from(bounds.left());
-    let top = f32::from(bounds.top());
-    let center_x = left + width / 2.0;
-    let center_y = top + height / 2.0;
-    let icon = width.min(height) * 0.44;
-
-    if playing {
-        let bar_width = (icon * 0.30).max(2.0);
-        let bar_height = icon;
-        let gap = (icon * 0.28).max(2.0);
-        let bar_top = center_y - bar_height / 2.0;
-        for side in [-1.0_f32, 1.0] {
-            let bar_left = center_x + side * (bar_width + gap) / 2.0 - bar_width / 2.0;
-            window.paint_quad(
-                fill(
-                    Bounds::new(
-                        point(px(bar_left), px(bar_top)),
-                        size(px(bar_width), px(bar_height)),
-                    ),
-                    color,
-                )
-                .corner_radii(px(bar_width / 2.0)),
-            );
-        }
-    } else {
-        let mut path = PathBuilder::fill();
-        path.move_to(point(px(center_x - icon * 0.36), px(center_y - icon * 0.5)));
-        path.line_to(point(px(center_x + icon * 0.5), px(center_y)));
-        path.line_to(point(px(center_x - icon * 0.36), px(center_y + icon * 0.5)));
-        path.close();
-        if let Ok(path) = path.build() {
-            window.paint_path(path, color);
-        }
-    }
-}
-
-/// Download affordance of the audio player. The arrow is painted for the same
-/// reason as the transport icon: no font glyph, no missing-box on Android.
+/// Download affordance of the audio player, from the shared icon set.
 fn download_button(theme: &Theme) -> Div {
-    let color = theme.colors.text_muted.rgba();
     div()
         .flex_shrink_0()
         .flex()
@@ -1144,45 +1092,14 @@ fn download_button(theme: &Theme) -> Div {
         .justify_center()
         .size(px(24.0))
         .rounded_full()
-        .bg(theme.colors.selected.rgba())
-        .child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| paint_download_icon(bounds, color, window),
-            )
-            .size_full(),
-        )
-}
-
-fn paint_download_icon(bounds: Bounds<Pixels>, color: Rgba, window: &mut Window) {
-    let width = f32::from(bounds.size.width);
-    let height = f32::from(bounds.size.height);
-    if width <= 0.0 || height <= 0.0 {
-        return;
-    }
-    let left = f32::from(bounds.left());
-    let top = f32::from(bounds.top());
-    let center_x = left + width / 2.0;
-    let tip_y = top + height * 0.60;
-    let thickness = px((width * 0.10).max(1.5));
-
-    let mut path = PathBuilder::stroke(thickness);
-    path.move_to(point(px(center_x), px(top + height * 0.16)));
-    path.line_to(point(px(center_x), px(tip_y)));
-    path.move_to(point(
-        px(center_x - width * 0.20),
-        px(tip_y - height * 0.20),
-    ));
-    path.line_to(point(px(center_x), px(tip_y)));
-    path.line_to(point(
-        px(center_x + width * 0.20),
-        px(tip_y - height * 0.20),
-    ));
-    path.move_to(point(px(center_x - width * 0.24), px(top + height * 0.82)));
-    path.line_to(point(px(center_x + width * 0.24), px(top + height * 0.82)));
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
-    }
+        .bg(theme.colors.surface_alt.rgba())
+        .border_1()
+        .border_color(theme.border())
+        .child(icon(
+            Icon::Download,
+            theme.colors.text_secondary.rgba(),
+            15.0,
+        ))
 }
 
 fn download_badge(theme: &Theme) -> Div {
@@ -1201,10 +1118,8 @@ fn download_badge(theme: &Theme) -> Div {
                 .justify_center()
                 .size(px(40.0))
                 .rounded_full()
-                .bg(with_alpha(gpui::black().into(), 0.6))
-                .text_size(px(18.0))
-                .text_color(theme.colors.text_primary.rgba())
-                .child("↓"),
+                .bg(media_scrim(theme, 0.6))
+                .child(icon(Icon::Download, media_ink(theme, 0.6), 18.0)),
         )
 }
 
@@ -1216,9 +1131,9 @@ fn download_progress_overlay(theme: &Theme, progress: Option<f32>) -> Div {
     } else {
         "…".to_string()
     };
-    let track = with_alpha(theme.colors.text_primary.rgba(), 0.28);
+    let track = fade(media_ink(theme, 0.45), 0.3);
     let fill_color = theme.colors.accent.rgba();
-    let text_color = theme.colors.text_primary.rgba();
+    let text_color = media_ink(theme, 0.45);
 
     div()
         .absolute()
@@ -1228,8 +1143,8 @@ fn download_progress_overlay(theme: &Theme, progress: Option<f32>) -> Div {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(with_alpha(gpui::black().into(), 0.45))
+        .rounded(px(theme.radius()))
+        .bg(media_scrim(theme, 0.45))
         .child(
             div()
                 .relative()
@@ -1267,9 +1182,9 @@ pub(super) fn size_chip(theme: &Theme, label: String) -> Div {
         .px(px(5.0))
         .py(px(1.0))
         .rounded(px(3.0))
-        .bg(with_alpha(gpui::black().into(), 0.6))
+        .bg(media_scrim(theme, 0.6))
         .text_size(px(10.0))
-        .text_color(theme.colors.text_primary.rgba())
+        .text_color(media_ink(theme, 0.6))
         .child(label)
 }
 

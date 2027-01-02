@@ -8,8 +8,8 @@
 use std::path::PathBuf;
 
 use gpui::{
-    App, ClickEvent, Context, Div, ElementId, IntoElement, SharedString, Stateful, Window, div,
-    prelude::*, px,
+    App, ClickEvent, Context, Div, ElementId, IntoElement, SharedString, Window, div, prelude::*,
+    px,
 };
 use uuid::Uuid;
 
@@ -18,6 +18,10 @@ use crate::client::frames::main::{
 };
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::{
+    Button, ButtonSize, ButtonVariant, Chip, IconButton, KitStyle, Modal,
+};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 
@@ -107,12 +111,7 @@ pub fn overlay(
     // which missed the line-layout cache for all panel text each frame. The
     // panel still fades and slides in.
     let panel_width = (440.0_f32.min((layout.width - 32.0).max(300.0))).max(240.0);
-    let backdrop = gpui::Rgba {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.5 * appear,
-    };
+    let kit = KitStyle::from_theme(theme);
 
     let name_focused = draft.focused && draft.field == ChatField::Name;
     let description_focused = draft.focused && draft.field == ChatField::Description;
@@ -124,12 +123,41 @@ pub fn overlay(
             .unwrap_or_else(|| path.display().to_string())
     });
 
+    let mut avatar_row = div()
+        .flex()
+        .items_center()
+        .gap(px(kit.small_spacing))
+        .child(
+            Chip::with_kit(
+                ElementId::Name("chat-avatar-choose".into()),
+                kit,
+                "Choose avatar",
+            )
+            .selected(draft.avatar_path.is_some())
+            .on_click(cx.listener(MainView::chat_dialog_pick_avatar)),
+        );
+    if draft.avatar_path.is_some() || draft.avatar_sha256.is_some() {
+        avatar_row = avatar_row.child(
+            Chip::with_kit(ElementId::Name("chat-avatar-none".into()), kit, "None")
+                .selected(draft.avatar_path.is_none())
+                .on_click(cx.listener(MainView::chat_dialog_clear_avatar)),
+        );
+    }
+    if let Some(label) = avatar_label {
+        avatar_row = avatar_row.child(
+            div()
+                .flex_1()
+                .truncate()
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_secondary)
+                .child(label),
+        );
+    }
+
     let mut field_area = div()
         .flex()
         .flex_col()
-        .flex_1()
-        .min_h(px(0.0))
-        .child(label("Name", theme))
+        .child(label("Name", kit))
         .child(
             TextField::new("chat-name", theme, draft.name.clone(), "Chat name")
                 .focused(name_focused)
@@ -138,7 +166,7 @@ pub fn overlay(
                 .on_drag(field_drag(cx, EditTarget::Chat(ChatField::Name)))
                 .on_context(field_context(cx, EditTarget::Chat(ChatField::Name))),
         )
-        .child(label("Description", theme))
+        .child(label("Description", kit))
         .child(
             TextField::new(
                 "chat-description",
@@ -152,52 +180,14 @@ pub fn overlay(
             .on_drag(field_drag(cx, EditTarget::Chat(ChatField::Description)))
             .on_context(field_context(cx, EditTarget::Chat(ChatField::Description))),
         )
-        .child(label("Avatar", theme))
+        .child(label("Avatar", kit))
+        .child(avatar_row)
+        .child(label("Members", kit))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(theme.metrics.small_spacing))
-                .child(
-                    choice_button(
-                        ElementId::Name("chat-avatar-choose".into()),
-                        "Choose avatar",
-                        draft.avatar_path.is_some(),
-                        theme,
-                    )
-                    .on_click(cx.listener(MainView::chat_dialog_pick_avatar)),
-                )
-                .when(
-                    draft.avatar_path.is_some() || draft.avatar_sha256.is_some(),
-                    |this| {
-                        this.child(
-                            choice_button(
-                                ElementId::Name("chat-avatar-none".into()),
-                                "None",
-                                draft.avatar_path.is_none(),
-                                theme,
-                            )
-                            .on_click(cx.listener(MainView::chat_dialog_clear_avatar)),
-                        )
-                    },
-                )
-                .when_some(avatar_label, |this, label| {
-                    this.child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .text_size(px(theme.metrics.small_font_size))
-                            .text_color(theme.colors.text_secondary.rgba())
-                            .child(label),
-                    )
-                }),
-        )
-        .child(label("Members", theme))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme.metrics.small_spacing))
+                .gap(px(kit.small_spacing))
                 .child(
                     TextField::new(
                         "chat-members",
@@ -213,203 +203,96 @@ pub fn overlay(
                     .on_context(field_context(cx, EditTarget::Chat(ChatField::Members))),
                 )
                 .child(
-                    action_button("chat-member-add", "Add", theme, false)
-                        .on_click(cx.listener(MainView::chat_dialog_add_member)),
+                    Button::from_kit_variant(
+                        "chat-member-add",
+                        kit,
+                        "Add",
+                        ButtonVariant::Secondary,
+                    )
+                    .size(ButtonSize::Sm)
+                    .on_click(cx.listener(MainView::chat_dialog_add_member)),
                 ),
         );
 
     for entry in &draft.members {
         let index = entry.raw.clone();
-        field_area = field_area.child(member_chip(index, theme, cx));
+        field_area = field_area.child(member_chip(index, kit, cx));
     }
 
-    let field_area = field_area.when_some(draft.error.clone(), |this, error| {
-        this.child(
+    if let Some(error) = draft.error.clone() {
+        field_area = field_area.child(
             div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.danger.rgba())
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.danger)
                 .child(error),
-        )
-    });
+        );
+    }
 
-    div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .occlude()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(MainView::dismiss_text_input),
+    Modal::with_kit(
+        "chat-dialog-scroll",
+        "chat-dialog-close",
+        kit,
+        panel_width,
+        appear,
+    )
+    .title("New chat")
+    .on_backdrop(cx.listener(MainView::dismiss_text_input))
+    .child(field_area)
+    .footer(
+        Button::from_kit_variant("chat-cancel", kit, "Cancel", ButtonVariant::Secondary)
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(MainView::chat_dialog_cancel)),
+    )
+    .footer(
+        Button::from_kit_variant(
+            "chat-submit",
+            kit,
+            if draft.pending {
+                "Creating…"
+            } else {
+                "Create"
+            },
+            ButtonVariant::Primary,
         )
-        .child(
-            // Dim the whole backdrop. The panel is opaque and is painted above
-            // this child, so clipping the scrim to the panel strip left the
-            // margins and the area above/below a content-sized panel bright;
-            // one full-window blend while a modal is open is exact.
-            div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
-                .bg(backdrop),
-        )
-        .child(
-            div()
-                .w(px(panel_width))
-                .opacity(appear)
-                .mt(px((1.0 - appear) * 14.0))
-                .max_h(px((layout.height - 40.0).max(240.0)))
-                .flex()
-                .flex_col()
-                .gap(px(theme.metrics.spacing))
-                .p(px(theme.metrics.spacing + 4.0))
-                .rounded(px(theme.metrics.corner_radius))
-                .bg(theme.colors.chat_list.rgba())
-                .border_1()
-                .border_color(theme.colors.divider.rgba())
-                .child(
-                    div()
-                        .text_size(px(theme.metrics.title_font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child("New chat"),
-                )
-                .child(field_area)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(theme.metrics.small_spacing))
-                        .child(
-                            action_button("chat-cancel", "Cancel", theme, false)
-                                .on_click(cx.listener(MainView::chat_dialog_cancel)),
-                        )
-                        .child(
-                            action_button(
-                                "chat-submit",
-                                if draft.pending {
-                                    "Creating…"
-                                } else {
-                                    "Create"
-                                },
-                                theme,
-                                true,
-                            )
-                            .on_click(cx.listener(MainView::chat_dialog_submit)),
-                        ),
-                ),
-        )
+        .size(ButtonSize::Sm)
+        .on_click(cx.listener(MainView::chat_dialog_submit)),
+    )
 }
 
-fn member_chip(raw: String, theme: &Theme, cx: &mut Context<MainView>) -> impl IntoElement {
+fn member_chip(raw: String, kit: KitStyle, cx: &mut Context<MainView>) -> impl IntoElement {
     let view = cx.entity();
-    let chip_id = gpui::ElementId::Name(format!("chat-member-chip-{raw}").into());
-    let remove_id = gpui::ElementId::Name(format!("chat-member-remove-{raw}").into());
+    let chip_id = ElementId::Name(format!("chat-member-chip-{raw}").into());
+    let remove_id = ElementId::Name(format!("chat-member-remove-{raw}").into());
     div()
         .id(chip_id)
         .flex()
         .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .px(px(theme.metrics.small_spacing + 2.0))
-        .py(px(4.0))
-        .rounded(px(4.0))
-        .bg(theme.colors.input.rgba())
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_secondary.rgba())
+        .gap(px(kit.small_spacing))
+        .pl(px(kit.small_spacing + 2.0))
+        .pr(px(2.0))
+        .py(px(2.0))
+        .rounded(px(kit.control_radius))
+        .bg(kit.input)
+        .text_size(px(kit.small_font_size))
+        .text_color(kit.text_secondary)
         .child(raw.clone())
         .child(
-            div()
-                .id(remove_id)
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(16.0))
-                .rounded(px(3.0))
-                .text_color(theme.colors.text_muted.rgba())
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
+            IconButton::with_kit(remove_id, kit)
+                .size(20.0)
+                .child(icon(Icon::Close, kit.text_muted, 10.0))
                 .on_click(move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
                     cx.stop_propagation();
                     let value = raw.clone();
                     let _ = view.update(cx, |view, cx| {
                         view.chat_dialog_remove_member_value(value, cx);
                     });
-                })
-                .child("×"),
+                }),
         )
 }
 
-fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
+fn label(text: impl Into<SharedString>, kit: KitStyle) -> Div {
     div()
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_secondary.rgba())
+        .text_size(px(kit.small_font_size))
+        .text_color(kit.text_secondary)
         .child(text.into())
-}
-
-fn choice_button(
-    id: ElementId,
-    label: impl Into<SharedString>,
-    selected: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let bg = if selected {
-        theme.colors.accent.rgba()
-    } else {
-        theme.colors.input.rgba()
-    };
-    let fg = if selected {
-        theme.colors.text_primary.rgba()
-    } else {
-        theme.colors.text_secondary.rgba()
-    };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(28.0))
-        .px(px(theme.metrics.spacing))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(fg)
-        .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
-        .child(label.into())
-}
-
-fn action_button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    theme: &Theme,
-    primary: bool,
-) -> Stateful<Div> {
-    let bg = if primary {
-        theme.colors.accent.rgba()
-    } else {
-        theme.colors.input.rgba()
-    };
-    let hover = if primary {
-        theme.colors.accent_hover.rgba()
-    } else {
-        theme.colors.hover.rgba()
-    };
-    let fg = if primary {
-        theme.colors.text_primary.rgba()
-    } else {
-        theme.colors.text_secondary.rgba()
-    };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .px(px(theme.metrics.spacing))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(fg)
-        .hover(|style| style.bg(hover))
-        .child(label.into())
 }

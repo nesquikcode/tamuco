@@ -27,8 +27,9 @@ use crate::client::formatting;
 use crate::client::frames::chatlist;
 use crate::client::frames::main::MainView;
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
-use crate::client::theme::Theme;
-use crate::client::widgets::icons::{back_icon, more_icon};
+use crate::client::theme::{Theme, readable_on};
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::{ButtonVariant, IconButton};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextScroll;
 use crate::protocol::chat::{ClientChat, ClientMessage};
@@ -140,9 +141,9 @@ pub fn render_empty(theme: &Theme) -> Div {
                 .h(px(chat_header_height(theme)))
                 .px(px(theme.metrics.spacing))
                 .border_b_1()
-                .border_color(theme.colors.divider.rgba())
+                .border_color(theme.border())
                 .text_color(theme.colors.text_secondary.rgba())
-                .child("No chat selected"),
+                .child("Чат не выбран"),
         )
         .child(
             div()
@@ -156,13 +157,13 @@ pub fn render_empty(theme: &Theme) -> Div {
                     div()
                         .text_size(px(theme.metrics.title_font_size))
                         .text_color(theme.colors.text_primary.rgba())
-                        .child("Welcome to Tamuco"),
+                        .child("Добро пожаловать в Tamuco"),
                 )
                 .child(
                     div()
                         .text_size(px(theme.metrics.small_font_size))
                         .text_color(theme.colors.text_muted.rgba())
-                        .child("Select a chat to start messaging"),
+                        .child("Выберите чат, чтобы начать переписку"),
                 ),
         )
 }
@@ -193,22 +194,15 @@ fn header(
         .h(px(header_height))
         .px(px(theme.metrics.spacing))
         .border_b_1()
-        .border_color(theme.colors.divider.rgba());
+        .border_color(theme.border());
 
     if mobile {
         header = header.child(
-            div()
-                .id("chat-back")
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(32.0))
-                .flex_shrink_0()
-                .rounded_full()
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
+            IconButton::new("chat-back", theme)
+                .variant(ButtonVariant::Ghost)
+                .size(32.0)
                 .on_click(cx.listener(MainView::back_to_chat_list))
-                .child(back_icon(theme.colors.text_secondary.rgba(), 20.0)),
+                .child(icon(Icon::Back, theme.colors.text_secondary.rgba(), 20.0)),
         );
     }
 
@@ -250,18 +244,11 @@ fn header(
         )
         // Settings entry point: opens the chat panel on its notification tab.
         .child(
-            div()
-                .id("chat-settings-button")
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(32.0))
-                .rounded(px(4.0))
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
-                .child(more_icon(theme.colors.text_secondary.rgba(), 18.0))
-                .on_click(cx.listener(MainView::open_chat_settings)),
+            IconButton::new("chat-settings-button", theme)
+                .variant(ButtonVariant::Ghost)
+                .size(32.0)
+                .on_click(cx.listener(MainView::open_chat_settings))
+                .child(icon(Icon::More, theme.colors.text_secondary.rgba(), 18.0)),
         )
 }
 
@@ -277,4 +264,19 @@ fn members_label(count: usize) -> String {
 fn with_alpha(mut color: Rgba, alpha: f32) -> Rgba {
     color.a = alpha;
     color
+}
+
+/// Translucent scrim for overlays resting on photos and video. The RGB comes
+/// from the theme's `overlay_scrim` token (a dark blue-black in every dark
+/// and light preset), while `alpha` sets the opacity for this overlay.
+pub(super) fn media_scrim(theme: &Theme, alpha: f32) -> Rgba {
+    Rgba {
+        a: alpha.clamp(0.0, 1.0),
+        ..theme.colors.overlay_scrim.rgba()
+    }
+}
+
+/// Text or icon colour that stays readable on [`media_scrim`].
+pub(super) fn media_ink(theme: &Theme, alpha: f32) -> Rgba {
+    readable_on(media_scrim(theme, alpha))
 }

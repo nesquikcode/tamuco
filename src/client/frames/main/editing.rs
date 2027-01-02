@@ -877,6 +877,9 @@ impl MainView {
         if let Some(draft) = self.chat_dialog.as_mut() {
             draft.focused = false;
         }
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.focused = None;
+        }
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();
         cx.notify();

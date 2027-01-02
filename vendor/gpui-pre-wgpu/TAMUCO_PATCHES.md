@@ -814,3 +814,178 @@ a content mask that clips part of a rounded edge, a later opaque quad that
 overlaps part of the rounded quad (the band cut), and a small pill
 (height <= 2 * (radius + 1)) that exercises the general SDF path inside
 `fs_quad_rounded` instead of the interior shortcut.
+
+## Bordered solid pipeline, and one instance bind group per frame
+
+Two follow-ups from `docs/PERFORMANCE.md` §8 (P1: the remaining `fs_quad`
+split, P1.5: the per-frame `create_bind_group` calls). Both are local to this
+crate.
+
+### `fs_quad` split: `BorderSolid` (`src/shaders.wgsl`, `src/wgpu_renderer.rs`)
+
+`quad_class` already returned `Bordered` only for a **solid** background with
+at least one non-zero border width (`Gradient` is decided first), so every
+`Bordered` quad was a `General` quad running `fs_quad`'s whole `gradient_color`
+switch — linear gradient, diagonal pattern and checkerboard branches with their
+`%`, `floor` and divides — for a background that is one colour. On the theme
+screen the largest single quad, the settings panel's `bg(panel).rounded_border_1()`,
+is exactly this shape (its opaque background means `border_hole` does not cut
+it to a ring), so this is the big remaining area in `qcb`.
+
+- The body of `fs_quad` from the `unrounded` test onwards is extracted into
+  `quad_shape_color(position, background_color, bounds, corner_radii,
+  border_widths, border_style, border_rgba)`. It contains the corner/border SDF,
+  the ring, the dash branch, the `over`/`mix` blend and the final
+  `blend_color`. `fs_quad` now computes `background_color` with
+  `gradient_color` and calls the helper; the border code is not duplicated, so
+  the two pipelines cannot drift.
+- New `QuadBorderedVarying`, `vs_quad_bordered`, `fs_quad_bordered`. The vertex
+  stage forwards one `color = hsla_to_rgba(background.solid)`, `border_color`,
+  `clip_distances`, `bounds`, `corner_radii`, `border_widths` and `border_style`
+  (7 locations instead of `QuadVarying`'s 10, and no `background_color0/1`
+  varyings). For the solid tag `gradient_color` returns exactly `solid_color`
+  from `prepare_gradient_color`, i.e. `hsla_to_rgba(quad.background.solid)`, so
+  the helper receives the identical `background_color`; everything after it is
+  the same function. `fs_quad_bordered` clips first, like `fs_quad_rounded`.
+- Renderer: `WgpuPipelines::quads_bordered` (`vs_quad_bordered` /
+  `fs_quad_bordered`, same layouts, topology and blend state as `quads`),
+  `QuadKind::BorderSolid`, `prepare_quads` maps `QuadClass::Bordered` to it and
+  keeps `QuadClass::Gradient` on `General`. `BorderSolid` shares the
+  geometry-preserving band branch of `General`/`RoundedSolid` (original bounds,
+  radii, border widths; only `content_mask.bounds` shrinks), including
+  `border_hole`, so a border-only quad is still cut to its ring.
+- Batching: one more pipeline means interleaved bordered-solid and gradient
+  quads with the same scissor form separate runs; `PassState` still dedupes the
+  state of consecutive runs.
+- Probe counters are unchanged: `qcb` is now the `quads_bordered` area, `qcg`
+  stays `fs_quad`.
+
+Deferred: a `Gradient` pipeline (the `QuadClass::Gradient` quads that still use
+`fs_quad`). Reasons, not laziness:
+
+- `gradient_color` is the expensive part of a gradient fragment and cannot be
+  removed by a pipeline split; only the border code around it could be. That is
+  worth it only for gradient quads with all border widths zero — a
+  bordered/rounded gradient would still need the full helper — so the
+  classification would have to split `QuadClass::Gradient` into borderless and
+  bordered variants first, and `qcg` has not been measured on device yet.
+- It would add a fifth quad pipeline and another `QuadKind`, for at most the
+  border branch of the (usually small) gradient area. The P1 estimate for the
+  whole remaining split is 3-6 ms on the theme page; the `BorderSolid` half is
+  the one that covers the panel.
+- Follow-up plan: add `QuadClass::GradientFlat` (non-solid background, all
+  border widths zero) → `QuadKind::Gradient` → `fs_quad_gradient`, which is
+  `fs_quad`'s clip + varying reconstruction + `gradient_color` + the
+  `quad_shape_color` call already in place (no new shape code); validate it
+  with the same naga tests and a Linux pixel-equivalence test, and only land it
+  when `qcg` from `GPUI_FRAME_PROBE=repeat` justifies the extra pipeline.
+
+### One instance bind group for the whole buffer (`src/wgpu_renderer.rs`)
+
+`write_instance_binding` used to create a `wgpu::BindGroup` per primitive array
+per frame (quads, shadows, underlines, mono/subpixel/poly sprites = 6, plus one
+for the path batcher = 7), and the non-direct path mode created one more for
+the path intermediate texture per path batch. `FillInstances` still does the
+same writes; the groups are gone.
+
+- The storage-path binding previously positioned the array with `offset`/`size`
+  on the `BufferBinding`. Both transports now use **absolute instance
+  indexing**: the bind group covers the whole buffer (`offset: 0`, `size:
+  buffer.size()`) or the whole WebGL instance texture, which they already did
+  on WebGL, and the draw's instance range starts at the allocation's first
+  record (`first_instance = offset / stride`). That was already the WebGL
+  mechanism (`draw(0..4, first_instance + start..first_instance + end)`,
+  `draw(first_instance.., 0..1)` for the path rasterizer); the storage path
+  now uses it too.
+- `instance_slot(instance_offset, data_size, stride, alignment,
+  uses_webgl_instance_data)` is the pure placement rule: the offset is rounded
+  up to `lcm(alignment, stride)`, so it is both transport-aligned and a whole
+  number of records (`first_instance * stride == offset`), and the reserved
+  size is unchanged (at least 16 bytes; texel-rounded on WebGL). The extra
+  padding is at most a few KB per frame (e.g. 1280 bytes for the quad array on
+  a 256-byte storage alignment), against a 2 MiB initial buffer.
+- `WgpuResources::instance_data_bind_group` is created lazily, once per
+  instance-data allocation, and nulled by `grow_instance_data` like the old
+  `empty_instance_bind_group` (which it replaces: empty arrays return it,
+  `first_instance: 0`, and are never drawn). An allocation made before a
+  mid-frame grow keeps its own `Arc`, so the earlier buffer stays alive exactly
+  as before and the staged writes remain valid; later allocations use the new
+  buffer and its new group.
+- `path_intermediate_bind_group` caches the texture group over the path
+  intermediate view next to the view; it is cleared when the intermediate is
+  recreated (`ensure_intermediate_textures`) and on invalidate.
+- `PathRasterizationVertex` keeps working: the rasterizer loads records by
+  vertex id, and the vertex range already starts at `first_instance`.
+- `PassState` benefit: binding 1 is now the same `Arc` for every draw, so it
+  is set once per render pass instead of once per primitive kind.
+
+Why not dynamic offsets (the plan written in §8 P1.5): in wgpu 30 a bind group
+with `has_dynamic_offset` must set a binding size, and the size has to fit
+after every offset that will be used (`offset + size <= buffer.size()`), so a
+whole-buffer binding cannot be shifted by a dynamic offset; it would need a
+fixed slot size and slot-packed allocations, which wastes more memory than the
+stride/alignment padding above. Absolute indexing with `first_instance` costs
+no memory and no per-frame group.
+
+Correctness notes:
+
+- wgpu checks `instance_data` allocations the same way as before: the binding
+  size is at least 16 bytes (`instance_slot` reserves that much per
+  allocation), the storage binding size is a multiple of 4, and it stays within
+  `max_storage_buffer_binding_size` and `max_buffer_size`. The capacity grows
+  in power-of-two steps (2 MiB initially, then doubled), but it is **not**
+  necessarily a power of two once clamped: `grow_instance_data` clamps to
+  `max_instance_data_size = min(max_buffer_size, max_storage_buffer_binding_size, 256 MiB)`,
+  and device limits are not guaranteed to be rounded. Because the binding
+  covers the whole buffer, its effective size is the buffer size, which
+  wgpu-core rejects unless it is a multiple of `STORAGE_BINDING_SIZE_ALIGNMENT`
+  (4) (`UnalignedEffectiveBufferBindingSizeForStorage`), so both the limit and
+  the clamped capacity are rounded **down** to a multiple of 4
+  (`storage_instance_buffer_limit` / `clamp_storage_instance_buffer_size`).
+  Rounding down to 4 preserves the 16-byte minimum allocation whenever the
+  limit allows one (any limit >= 16 still holds a slot). A limit below 4 is
+  not realistic on real devices (device limits are far above 16 bytes), but it
+  would clamp to 0: initialization would pass that 0 to
+  `create_buffer(size: 0)` (`initial_capacity = min(2 MiB, max_buffer_size)`)
+  before any grow happens, while `grow_instance_data` would report its
+  explicit "above the maximum" error. The WebGL texture capacity is unchanged
+  (a whole number of 16-byte texels). Pinned by
+  `storage_instance_buffer_limit_rounds_down_to_binding_alignment`.
+- The shader array stride must equal `std::mem::size_of::<T>()` for every
+  record type, otherwise `offset / stride` would not be the shader's record
+  index. This is now pinned by `shader_record_strides_match_rust_record_sizes`
+  (naga `Layouter` over the storage and subpixel shader modules), and
+  `instance_slots_are_stride_aligned_and_disjoint` checks the placement rule
+  (stride multiple, exact first index, no overlap, texel alignment on WebGL,
+  16-byte minimum).
+- The WebGL texture path is unchanged in behaviour (it already bound the whole
+  texture and indexed absolutely).
+
+### Validation
+
+- `cargo test --features test-support` from `vendor/gpui-pre-wgpu` (temporary
+  empty `[workspace]` appended to its `Cargo.toml` for the run, then restored):
+  **67 passed, 0 failed** (was 62). New tests:
+  `prepare_quads_routes_solid_borders_to_the_bordered_pipeline`,
+  `border_solid_bands_keep_their_original_geometry`,
+  `shader_record_strides_match_rust_record_sizes`,
+  `instance_slots_are_stride_aligned_and_disjoint`,
+  `storage_instance_buffer_limit_rounds_down_to_binding_alignment`; the existing
+  naga validation tests compile `vs_quad_bordered`/`fs_quad_bordered` in the
+  WebGL, storage and subpixel shader variants. The new test is the clamp helper
+  check for the storage binding size alignment (run from a temporary copy of the
+  crate with an empty `[workspace]` appended to its `Cargo.toml`, so the repo
+  manifests stay untouched).
+- `rustfmt --edition 2024` on `src/wgpu_renderer.rs`: clean; no compiler
+  warnings.
+- Not run here: no app, Android or Gradle build and no device measurement. The
+  headless pixel-equivalence tests are `cfg(target_os = "linux")` and were not
+  executed on this Windows host; a Linux run should still do the follow-up from
+  the section above plus the bordered case: render a scene of bordered solid
+  quads (solid, dashed, rounded, mixed border widths, a translucent border
+  colour, alpha 1.0 and 0.5 backgrounds) and assert it is byte-identical to the
+  same scene forced to `QuadKind::General`. On device, `GPUI_FRAME_PROBE=repeat`
+  before/after on the theme page should show `qcb` moving to the bordered
+  pipeline with `probe_gpu` following; the bind-group removal is a
+  driver/allocation cost that `render=` and CPU profiles would show, not
+  `probe_gpu`.

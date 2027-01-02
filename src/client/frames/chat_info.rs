@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 
-use gpui::{Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
+use gpui::{Context, Div, IntoElement, SharedString, div, prelude::*, px};
 use strum::VariantArray;
 use uuid::Uuid;
 
@@ -23,8 +23,12 @@ use crate::client::frames::main::{
 };
 use crate::client::layout::Layout;
 use crate::client::net::NetState;
-use crate::client::theme::Theme;
-use crate::client::widgets::icons::pencil_icon;
+use crate::client::theme::{Theme, fade};
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::{
+    Badge, Button, ButtonSize, ButtonVariant, Checkbox, ListRow, SectionHeader, SegmentedControl,
+    Switch, change_handler, divider, section_caption,
+};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 use crate::protocol::chat::{ChatPermissions, ClientChat, ClientChatMember};
@@ -123,12 +127,9 @@ pub fn render(
     // which missed the line-layout cache for all panel text each frame. The
     // panel still fades and slides in.
     let panel_width = (420.0_f32.min((layout.width - 32.0).max(280.0))).max(240.0);
-    let backdrop = gpui::Rgba {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.5 * appear,
-    };
+    // The scrim follows the theme style's overlay token (Glass is lighter) and
+    // fades in with the panel.
+    let backdrop = fade(theme.overlay(), appear);
 
     let body = match draft.page {
         ChatInfoPage::Info => info_body(theme, chat, draft, own_uuid, net, cx),
@@ -149,10 +150,10 @@ pub fn render(
         .flex_col()
         .gap(px(theme.metrics.spacing))
         .p(px(theme.metrics.spacing + 4.0))
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.chat_list.rgba())
+        .rounded(px(theme.radius()))
+        .bg(theme.panel_bg())
         .border_1()
-        .border_color(theme.colors.divider.rgba())
+        .border_color(theme.border())
         // gpui treats every overlapping hitbox as hovered, so without this the
         // backdrop click handler also fires for clicks inside the panel and
         // closes it on the next frame. Occluding stops hit testing at the
@@ -173,7 +174,9 @@ pub fn render(
                         .child(page_title(draft.page)),
                 )
                 .child(
-                    action_button("chat-info-close", "Закрыть", theme, false)
+                    Button::new("chat-info-close", theme, "Закрыть")
+                        .size(ButtonSize::Sm)
+                        .variant(ButtonVariant::Secondary)
                         .on_click(cx.listener(MainView::close_chat_info)),
                 ),
         );
@@ -242,56 +245,17 @@ pub(crate) fn notification_member_name(member: &ClientChatMember) -> String {
 }
 
 /// Two-tab switch between the info page and the notification settings.
-fn tab_row(theme: &Theme, page: ChatInfoPage, cx: &mut Context<MainView>) -> Div {
-    let tab = |id: &'static str,
-               label: &'static str,
-               target: ChatInfoPage,
-               cx: &mut Context<MainView>| {
-        let active = page == target;
-        div()
-            .id(id)
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .h(px(32.0))
-            .cursor_pointer()
-            .border_b_2()
-            .border_color(if active {
-                theme.colors.accent.rgba()
-            } else {
-                theme.colors.divider.rgba()
-            })
-            .text_size(px(theme.metrics.font_size))
-            .text_color(if active {
-                theme.colors.text_primary.rgba()
-            } else {
-                theme.colors.text_secondary.rgba()
-            })
-            .hover(|style| style.bg(theme.colors.hover.rgba()))
-            .child(label)
-            .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+fn tab_row(theme: &Theme, page: ChatInfoPage, cx: &mut Context<MainView>) -> gpui::AnyElement {
+    SegmentedControl::new("chat-info-tabs", theme, page)
+        .option(ChatInfoPage::Info, "Информация")
+        .option(ChatInfoPage::Notifications, "Уведомления")
+        .on_select(change_handler(
+            cx,
+            |view, target: ChatInfoPage, window, cx| {
                 view.chat_info_set_page(target, window, cx);
-            }))
-    };
-
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .child(tab(
-            "chat-info-tab-info",
-            "Информация",
-            ChatInfoPage::Info,
-            cx,
+            },
         ))
-        .child(tab(
-            "chat-info-tab-notifications",
-            "Уведомления",
-            ChatInfoPage::Notifications,
-            cx,
-        ))
+        .into_any_element()
 }
 
 /// Notification settings page. Everything here is local to this device: chats
@@ -315,15 +279,11 @@ fn notifications_body(
         .flex()
         .flex_col()
         .gap(px(theme.metrics.small_spacing))
-        .child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child(
-                    "Уведомления показываются, когда приложение свёрнуто \
-                     или открыт другой чат.",
-                ),
-        )
+        .child(section_caption(
+            theme,
+            "Уведомления показываются, когда приложение свёрнуто \
+             или открыт другой чат.",
+        ))
         .child(notification_toggle_row(
             "chat-info-notify-enabled",
             "Уведомления",
@@ -333,31 +293,25 @@ fn notifications_body(
         ));
 
     if !settings.enabled {
-        return body.child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child("Уведомления выключены полностью. Включите их, чтобы настроить чат."),
-        );
+        return body.child(section_caption(
+            theme,
+            "Уведомления выключены полностью. Включите их, чтобы настроить чат.",
+        ));
     }
 
-    body = body
-        .child(div().w_full().h(px(1.0)).bg(theme.colors.divider.rgba()))
-        .child(notification_toggle_row(
-            "chat-info-notify-chat",
-            "Уведомления в этом чате",
-            chat_enabled,
-            theme,
-            cx.listener(MainView::chat_info_toggle_chat_notifications),
-        ));
+    body = body.child(divider(theme)).child(notification_toggle_row(
+        "chat-info-notify-chat",
+        "Уведомления в этом чате",
+        chat_enabled,
+        theme,
+        cx.listener(MainView::chat_info_toggle_chat_notifications),
+    ));
 
     if !chat_enabled {
-        body = body.child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child("Чат отключён: уведомления не приходят от всех участников."),
-        );
+        body = body.child(section_caption(
+            theme,
+            "Чат отключён: уведомления не приходят от всех участников.",
+        ));
         return body;
     }
 
@@ -388,43 +342,23 @@ fn notifications_body(
         ));
     }
 
-    body.child(
-        div()
-            .text_size(px(theme.metrics.small_font_size))
-            .text_color(theme.colors.text_muted.rgba())
-            .child("Выключенный участник не замолкает: он по-прежнему может писать."),
-    )
+    body.child(section_caption(
+        theme,
+        "Выключенный участник не замолкает: он по-прежнему может писать.",
+    ))
 }
 
+/// Notification row: the whole row toggles, the kit switch mirrors the state.
 fn notification_toggle_row(
     id: &'static str,
     label: &'static str,
     enabled: bool,
     theme: &Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(theme.metrics.small_spacing))
-        .h(px(38.0))
-        .px(px(theme.metrics.small_spacing))
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
+) -> ListRow {
+    ListRow::new(id, theme, label)
+        .trailing(Switch::new(format!("{id}-switch"), theme, enabled))
         .on_click(on_click)
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_size(px(theme.metrics.font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .child(label),
-        )
-        .child(toggle_box(theme, enabled))
 }
 
 fn notification_member_row(
@@ -434,56 +368,19 @@ fn notification_member_row(
     enabled: bool,
     net: &NetState,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
-) -> Stateful<Div> {
-    div()
-        .id(gpui::ElementId::Name(
-            format!("chat-info-notify-member-{}", member.uuid).into(),
-        ))
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .h(px(44.0))
-        .px(px(theme.metrics.small_spacing))
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
-        .on_click(on_click)
-        .child(member_avatar(theme, member, net, 32.0))
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_size(px(theme.metrics.font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .child(name.to_string()),
-        )
-        .child(toggle_box(theme, enabled))
-}
-
-/// Small square switch shared by the notification rows.
-fn toggle_box(theme: &Theme, enabled: bool) -> Div {
-    div()
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .size(px(20.0))
-        .rounded(px(4.0))
-        .border_1()
-        .border_color(if enabled {
-            theme.colors.accent.rgba()
-        } else {
-            theme.colors.divider.rgba()
-        })
-        .when(enabled, |this| {
-            this.child(
-                div()
-                    .size(px(10.0))
-                    .rounded(px(2.0))
-                    .bg(theme.colors.accent.rgba()),
-            )
-        })
+) -> ListRow {
+    ListRow::new(
+        gpui::ElementId::Name(format!("chat-info-notify-member-{}", member.uuid).into()),
+        theme,
+        name.to_string(),
+    )
+    .leading(member_avatar(theme, member, net, 32.0))
+    .trailing(Switch::new(
+        format!("chat-info-notify-member-{}-switch", member.uuid),
+        theme,
+        enabled,
+    ))
+    .on_click(on_click)
 }
 
 /// Body of the first page: centered avatar with an edit button, name,
@@ -528,11 +425,11 @@ fn info_body(
                         .rounded_full()
                         .bg(theme.colors.accent.rgba())
                         .border_2()
-                        .border_color(theme.colors.chat_list.rgba())
+                        .border_color(theme.panel_bg())
                         .cursor_pointer()
                         .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
                         .on_click(cx.listener(MainView::chat_info_open_edit))
-                        .child(pencil_icon(theme.colors.text_primary.rgba(), 15.0)),
+                        .child(icon(Icon::Pencil, theme.colors.on_accent.rgba(), 15.0)),
                 ),
         )
         .child(
@@ -562,13 +459,7 @@ fn info_body(
                 .text_color(theme.colors.text_secondary.rgba())
                 .child(description),
         )
-        .child(
-            div()
-                .w_full()
-                .h(px(1.0))
-                .my(px(theme.metrics.small_spacing))
-                .bg(theme.colors.divider.rgba()),
-        )
+        .child(divider(theme).my(px(theme.metrics.small_spacing)))
         .child(
             div()
                 .w_full()
@@ -576,12 +467,10 @@ fn info_body(
                 .flex_col()
                 .items_start()
                 .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(theme.metrics.small_font_size))
-                        .text_color(theme.colors.text_secondary.rgba())
-                        .child(format!("Участники · {}", chat.members.len())),
-                )
+                .child(SectionHeader::new(
+                    theme,
+                    format!("Участники · {}", chat.members.len()),
+                ))
                 .child(add_member_row(theme, cx)),
         );
 
@@ -590,62 +479,27 @@ fn info_body(
         body = body.child(member_row(theme, member, is_own, net, cx));
     }
 
-    body.child(
-        div()
-            .text_size(px(theme.metrics.small_font_size))
-            .text_color(theme.colors.text_muted.rgba())
-            .child("Нажмите на участника, чтобы изменить его права."),
-    )
+    body.child(section_caption(
+        theme,
+        "Нажмите на участника, чтобы изменить его права.",
+    ))
 }
 
 /// First member row: tappable "add member" entry.
-fn add_member_row(theme: &Theme, cx: &mut Context<MainView>) -> Stateful<Div> {
-    div()
-        .id("chat-info-add-member")
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .h(px(44.0))
-        .px(px(theme.metrics.small_spacing))
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
-        .on_click(cx.listener(MainView::chat_info_open_add_member))
-        .child(
+fn add_member_row(theme: &Theme, cx: &mut Context<MainView>) -> ListRow {
+    ListRow::new("chat-info-add-member", theme, "Добавить участника")
+        .leading(
             div()
                 .flex_shrink_0()
-                .relative()
+                .flex()
+                .items_center()
+                .justify_center()
                 .size(px(32.0))
                 .rounded_full()
                 .bg(theme.colors.input.rgba())
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(15.0))
-                        .left(px(9.0))
-                        .w(px(14.0))
-                        .h(px(2.0))
-                        .rounded_full()
-                        .bg(theme.colors.accent.rgba()),
-                )
-                .child(
-                    div()
-                        .absolute()
-                        .top(px(9.0))
-                        .left(px(15.0))
-                        .w(px(2.0))
-                        .h(px(14.0))
-                        .rounded_full()
-                        .bg(theme.colors.accent.rgba()),
-                ),
+                .child(icon(Icon::Plus, theme.colors.accent.rgba(), 16.0)),
         )
-        .child(
-            div()
-                .text_size(px(theme.metrics.font_size))
-                .text_color(theme.colors.accent.rgba())
-                .child("Добавить участника"),
-        )
+        .on_click(cx.listener(MainView::chat_info_open_add_member))
 }
 
 fn member_row(
@@ -654,52 +508,24 @@ fn member_row(
     is_own: bool,
     net: &NetState,
     cx: &mut Context<MainView>,
-) -> impl IntoElement {
+) -> ListRow {
     let uuid = member.uuid;
     let name = display::user_name(
         member.nickname.as_deref().or(member.username.as_deref()),
         uuid,
     );
-    let mut row = div()
-        .id(gpui::ElementId::Name(
-            format!("chat-info-member-{uuid}").into(),
-        ))
-        .w_full()
-        .flex()
-        .items_center()
-        .gap(px(theme.metrics.small_spacing))
-        .h(px(48.0))
-        .px(px(theme.metrics.small_spacing))
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
-        .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
-            view.chat_info_select_member(uuid, window, cx);
-        }))
-        .child(member_avatar(theme, member, net, 36.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_w(px(0.0))
-                .gap(px(1.0))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(theme.metrics.font_size))
-                        .text_color(theme.colors.text_primary.rgba())
-                        .child(name),
-                ),
-        );
+    let mut row = ListRow::new(
+        gpui::ElementId::Name(format!("chat-info-member-{uuid}").into()),
+        theme,
+        name,
+    )
+    .leading(member_avatar(theme, member, net, 36.0))
+    .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+        view.chat_info_select_member(uuid, window, cx);
+    }));
 
     if is_own {
-        row = row.child(
-            div()
-                .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_muted.rgba())
-                .child("вы"),
-        );
+        row = row.trailing(Badge::new(theme, "вы"));
     }
 
     row
@@ -729,7 +555,7 @@ fn member_avatar(theme: &Theme, member: &ClientChatMember, net: &NetState, size:
         .flex()
         .items_center()
         .justify_center()
-        .bg(theme.colors.input.rgba())
+        .bg(theme.colors.surface_alt.rgba())
         .text_size(px(theme.metrics.small_font_size))
         .text_color(theme.colors.text_secondary.rgba());
 
@@ -755,7 +581,7 @@ fn edit_body(theme: &Theme, draft: &ChatInfoDraft, cx: &mut Context<MainView>) -
         .flex()
         .flex_col()
         .gap(px(theme.metrics.small_spacing))
-        .child(label("Название", theme))
+        .child(section_caption(theme, "Название"))
         .child(
             TextField::new("chat-info-name", theme, draft.name.clone(), "Название чата")
                 .focused(name_focused)
@@ -767,7 +593,7 @@ fn edit_body(theme: &Theme, draft: &ChatInfoDraft, cx: &mut Context<MainView>) -
                 .on_drag(field_drag(cx, EditTarget::ChatInfo(ChatInfoField::Name)))
                 .on_context(field_context(cx, EditTarget::ChatInfo(ChatInfoField::Name))),
         )
-        .child(label("Описание", theme))
+        .child(section_caption(theme, "Описание"))
         .child(
             TextField::new(
                 "chat-info-description",
@@ -790,7 +616,7 @@ fn edit_body(theme: &Theme, draft: &ChatInfoDraft, cx: &mut Context<MainView>) -
                 EditTarget::ChatInfo(ChatInfoField::Description),
             )),
         )
-        .child(label("Аватар", theme))
+        .child(section_caption(theme, "Аватар"))
         .child(
             div()
                 .flex()
@@ -859,7 +685,7 @@ fn add_member_body(theme: &Theme, draft: &ChatInfoDraft, cx: &mut Context<MainVi
         .flex()
         .flex_col()
         .gap(px(theme.metrics.small_spacing))
-        .child(label("Имя пользователя или UUID", theme))
+        .child(section_caption(theme, "Имя пользователя или UUID"))
         .child(
             TextField::new(
                 "chat-info-member",
@@ -925,14 +751,14 @@ fn permissions_body(
     cx: &mut Context<MainView>,
 ) -> Div {
     let Some(member_uuid) = draft.permissions_member else {
-        return div().child(label("Участник не выбран", theme));
+        return div().child(section_caption(theme, "Участник не выбран"));
     };
     let Some(member) = chat
         .members
         .iter()
         .find(|member| member.uuid == member_uuid)
     else {
-        return div().child(label("Участник не найден", theme));
+        return div().child(section_caption(theme, "Участник не найден"));
     };
     let name = display::user_name(
         member.nickname.as_deref().or(member.username.as_deref()),
@@ -1009,54 +835,21 @@ fn permission_row(
     permission: ChatPermissions,
     enabled: bool,
     cx: &mut Context<MainView>,
-) -> Stateful<Div> {
+) -> ListRow {
     let id = format!("chat-info-permission-{permission:?}");
-    div()
-        .id(gpui::ElementId::Name(id.into()))
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(theme.metrics.small_spacing))
-        .h(px(38.0))
-        .px(px(theme.metrics.small_spacing))
-        .rounded(px(4.0))
-        .cursor_pointer()
-        .hover(|style| style.bg(theme.colors.hover.rgba()))
-        .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
-            view.chat_info_toggle_permission(permission, cx);
-        }))
-        .child(
-            div()
-                .flex_1()
-                .truncate()
-                .text_size(px(theme.metrics.font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .child(permission_label(permission)),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(20.0))
-                .rounded(px(4.0))
-                .border_1()
-                .border_color(if enabled {
-                    theme.colors.accent.rgba()
-                } else {
-                    theme.colors.divider.rgba()
-                })
-                .when(enabled, |this| {
-                    this.child(
-                        div()
-                            .size(px(10.0))
-                            .rounded(px(2.0))
-                            .bg(theme.colors.accent.rgba()),
-                    )
-                }),
-        )
+    ListRow::new(
+        gpui::ElementId::Name(id.into()),
+        theme,
+        permission_label(permission),
+    )
+    .trailing(Checkbox::new(
+        format!("chat-info-permission-check-{permission:?}"),
+        theme,
+        enabled,
+    ))
+    .on_click(cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
+        view.chat_info_toggle_permission(permission, cx);
+    }))
 }
 
 /// Russian label of one permission flag.
@@ -1080,44 +873,18 @@ pub fn permission_label(permission: ChatPermissions) -> &'static str {
     }
 }
 
-fn label(text: &'static str, theme: &Theme) -> Div {
-    div()
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_secondary.rgba())
-        .child(text)
-}
-
 fn action_button(
     id: &'static str,
     label: impl Into<SharedString>,
     theme: &Theme,
     primary: bool,
-) -> Stateful<Div> {
-    let bg = if primary {
-        theme.colors.accent.rgba()
+) -> Button {
+    let variant = if primary {
+        ButtonVariant::Primary
     } else {
-        theme.colors.input.rgba()
+        ButtonVariant::Secondary
     };
-    let hover = if primary {
-        theme.colors.accent_hover.rgba()
-    } else {
-        theme.colors.hover.rgba()
-    };
-    let fg = if primary {
-        theme.colors.text_primary.rgba()
-    } else {
-        theme.colors.text_secondary.rgba()
-    };
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .h(px(30.0))
-        .px(px(theme.metrics.spacing))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(fg)
-        .hover(move |style| style.bg(hover))
-        .child(label.into())
+    Button::new(id, theme, label)
+        .size(ButtonSize::Sm)
+        .variant(variant)
 }

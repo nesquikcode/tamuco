@@ -784,43 +784,21 @@ fn fs_quad_rounded(input: QuadRoundedVarying) -> @location(0) vec4<f32> {
     return blend_color(color, saturate(antialias_threshold - outer_sdf));
 }
 
-@fragment
-fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
-    // Alpha clip first, since we don't have `clip_distance`.
-    if (any(input.clip_distances < vec4<f32>(0.0))) {
-        return vec4<f32>(0.0);
-    }
-
-    // Tamuco: reconstructed from flat varyings, so this stage never reads the
-    // instance record (`load_quad`) and never waits on that load.
-    let bounds = Bounds(input.bounds.xy, input.bounds.zw);
-    let corner_radii = Corners(
-        input.corner_radii.x,
-        input.corner_radii.y,
-        input.corner_radii.z,
-        input.corner_radii.w,
-    );
-    let border_widths = Edges(
-        input.border_widths.x,
-        input.border_widths.y,
-        input.border_widths.z,
-        input.border_widths.w,
-    );
-    let border_style = u32(input.background_params.w);
-
-    // `gradient_color` takes a `Background`, but the colours of one are already
-    // `background_solid`/`background_color0`/`background_color1`; only the tag,
-    // colour space, angle and stop percentages are needed here.
-    var background = Background();
-    background.tag = u32(input.background_params.x);
-    background.color_space = u32(input.background_params.y);
-    background.gradient_angle_or_pattern_height = input.background_params.z;
-    background.colors[0].percentage = input.background_stops.x;
-    background.colors[1].percentage = input.background_stops.y;
-
-    let background_color = gradient_color(background, input.position.xy, bounds,
-        input.background_solid, input.background_color0, input.background_color1);
-
+// Tamuco: everything `fs_quad` does after it knows the background colour: the
+// corner/border antialiasing SDF, the border ring, the dash pattern and the
+// final `blend_color`. `fs_quad` and `fs_quad_bordered` both call it with the
+// background colour of their quad, so the border path has exactly one
+// implementation and a bordered solid quad cannot drift from the general
+// shader.
+fn quad_shape_color(
+    position: vec2<f32>,
+    background_color: vec4<f32>,
+    bounds: Bounds,
+    corner_radii: Corners,
+    border_widths: Edges,
+    border_style: u32,
+    border_rgba: vec4<f32>,
+) -> vec4<f32> {
     let unrounded = corner_radii.top_left == 0.0 &&
         corner_radii.bottom_left == 0.0 &&
         corner_radii.top_right == 0.0 &&
@@ -837,7 +815,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     let size = bounds.size;
     let half_size = size / 2.0;
-    let point = input.position.xy - bounds.origin;
+    let point = position - bounds.origin;
     let center_to_point = point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -934,7 +912,7 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
 
     var color = background_color;
     if (border_sdf < antialias_threshold) {
-        var border_color = input.border_color;
+        var border_color = border_rgba;
 
         // Dashed border logic when border_style == 1
         if (border_style == 1u) {
@@ -1138,6 +1116,134 @@ fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
     }
 
     return blend_color(color, saturate(antialias_threshold - outer_sdf));
+}
+
+@fragment
+fn fs_quad(input: QuadVarying) -> @location(0) vec4<f32> {
+    // Alpha clip first, since we don't have `clip_distance`.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
+    // Tamuco: reconstructed from flat varyings, so this stage never reads the
+    // instance record (`load_quad`) and never waits on that load.
+    let bounds = Bounds(input.bounds.xy, input.bounds.zw);
+    let corner_radii = Corners(
+        input.corner_radii.x,
+        input.corner_radii.y,
+        input.corner_radii.z,
+        input.corner_radii.w,
+    );
+    let border_widths = Edges(
+        input.border_widths.x,
+        input.border_widths.y,
+        input.border_widths.z,
+        input.border_widths.w,
+    );
+
+    // `gradient_color` takes a `Background`, but the colours of one are already
+    // `background_solid`/`background_color0`/`background_color1`; only the tag,
+    // colour space, angle and stop percentages are needed here.
+    var background = Background();
+    background.tag = u32(input.background_params.x);
+    background.color_space = u32(input.background_params.y);
+    background.gradient_angle_or_pattern_height = input.background_params.z;
+    background.colors[0].percentage = input.background_stops.x;
+    background.colors[1].percentage = input.background_stops.y;
+
+    let background_color = gradient_color(background, input.position.xy, bounds,
+        input.background_solid, input.background_color0, input.background_color1);
+
+    return quad_shape_color(
+        input.position.xy,
+        background_color,
+        bounds,
+        corner_radii,
+        border_widths,
+        u32(input.background_params.w),
+        input.border_color,
+    );
+}
+
+// Tamuco: a quad with a solid background and at least one non-zero border
+// width. `fs_quad` would run the whole `gradient_color` switch (linear
+// gradient, diagonal pattern and checkerboard branches, with their divides and
+// modulos) on every covered pixel even though a solid background is one
+// colour, and its background colours would travel as four extra varyings. This
+// path forwards the one colour and calls the same `quad_shape_color` as
+// `fs_quad`, so the border ring, the dash pattern and the antialiasing ramp are
+// computed by the same code; only the background switch is gone.
+struct QuadBorderedVarying {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) border_color: vec4<f32>,
+    // TODO: use `clip_distance` once Naga supports it
+    @location(1) clip_distances: vec4<f32>,
+    // `hsla_to_rgba(background.solid)`, the colour `gradient_color` returns for
+    // the solid tag.
+    @location(2) @interpolate(flat) color: vec4<f32>,
+    // Packs `bounds.origin.xy` and `bounds.size.xy`.
+    @location(3) @interpolate(flat) bounds: vec4<f32>,
+    // Packs `top_left, top_right, bottom_right, bottom_left`.
+    @location(4) @interpolate(flat) corner_radii: vec4<f32>,
+    // Packs `top, right, bottom, left`.
+    @location(5) @interpolate(flat) border_widths: vec4<f32>,
+    // `border_style`, an exact small integer through `f32`.
+    @location(6) @interpolate(flat) border_style: f32,
+}
+
+@vertex
+fn vs_quad_bordered(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) instance_id: u32) -> QuadBorderedVarying {
+    let unit_vertex = vec2<f32>(f32(vertex_id & 1u), 0.5 * f32(vertex_id & 2u));
+    let quad = load_quad(instance_id);
+
+    var out = QuadBorderedVarying();
+    out.position = to_device_position(unit_vertex, quad.bounds);
+    out.color = hsla_to_rgba(quad.background.solid);
+    out.border_color = hsla_to_rgba(quad.border_color);
+    out.clip_distances = distance_from_clip_rect(unit_vertex, quad.bounds, quad.content_mask);
+    out.bounds = vec4<f32>(quad.bounds.origin, quad.bounds.size);
+    out.corner_radii = vec4<f32>(
+        quad.corner_radii.top_left,
+        quad.corner_radii.top_right,
+        quad.corner_radii.bottom_right,
+        quad.corner_radii.bottom_left,
+    );
+    out.border_widths = vec4<f32>(
+        quad.border_widths.top,
+        quad.border_widths.right,
+        quad.border_widths.bottom,
+        quad.border_widths.left,
+    );
+    out.border_style = f32(quad.border_style);
+    return out;
+}
+
+@fragment
+fn fs_quad_bordered(input: QuadBorderedVarying) -> @location(0) vec4<f32> {
+    // Alpha clip first, since we don't have `clip_distance`.
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
+    return quad_shape_color(
+        input.position.xy,
+        input.color,
+        Bounds(input.bounds.xy, input.bounds.zw),
+        Corners(
+            input.corner_radii.x,
+            input.corner_radii.y,
+            input.corner_radii.z,
+            input.corner_radii.w,
+        ),
+        Edges(
+            input.border_widths.x,
+            input.border_widths.y,
+            input.border_widths.z,
+            input.border_widths.w,
+        ),
+        u32(input.border_style),
+        input.border_color,
+    );
 }
 
 // Returns the dash velocity of a corner given the dash velocity of the two

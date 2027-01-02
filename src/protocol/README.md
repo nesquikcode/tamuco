@@ -1,8 +1,9 @@
 # Tamuco protocol
 
-Tamuco is an end-to-end messenger: a Rust **client** (desktop on
-Windows, mobile on Android) talks to a Rust **server** over a framed,
-encrypted protocol.
+Tamuco is a Rust messenger: a **client** (desktop on Windows, mobile on
+Android) talks to a **server** over a framed, encrypted protocol. The
+transport is Noise-encrypted; message bodies are **not** end-to-end
+encrypted — the server and its plugins see plaintext (`docs/ENCRYPTION.md`).
 
 - **Transport**: TCP, one framed packet per Noise message.
 - **Noise**: `Noise_XX_25519_ChaChaPoly_BLAKE2s` with client UUID + role

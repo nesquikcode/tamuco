@@ -266,6 +266,10 @@ pub struct MainView {
     closing_overlay: Option<ClosingOverlay>,
     /// Last recovery request shown, kept while its overlay animates out.
     recovery_request: Option<RegistrationRequest>,
+    /// Metadata revision the server-name scan last saw, so the per-frame
+    /// `adopt_server_metadata` pass can skip the config scan when nothing
+    /// advertised changed.
+    metadata_revision: Option<u64>,
     /// Text typed into the active-chat input.
     message_draft: String,
     /// Author formatting spans over `message_draft`, in byte offsets.

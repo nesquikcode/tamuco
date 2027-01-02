@@ -1,12 +1,13 @@
 //! Outer drawer shell: the sliding panel, the tap-to-close scrim, and the
 //! order of the sections inside the panel.
 
-use gpui::{Context, IntoElement, Rgba, div, prelude::*, px};
+use gpui::{Context, IntoElement, div, prelude::*, px};
 
 use crate::client::config::ClientConfig;
 use crate::client::frames::main::{MainView, drawer_width};
 use crate::client::layout::Layout;
-use crate::client::theme::Theme;
+use crate::client::theme::{Theme, fade};
+use crate::client::widgets::kit::KitStyle;
 
 use super::account::card;
 use super::rows::options;
@@ -26,9 +27,10 @@ pub fn render(
     let progress = progress.clamp(0.0, 1.0);
     let panel_width = drawer_width(layout.width);
     let offset = (1.0 - progress) * panel_width;
+    let kit = KitStyle::from_theme(theme);
 
-    let card = card(config, theme, server_index, cx);
-    let options = options(theme, cx);
+    let card = card(config, kit, server_index, cx);
+    let options = options(kit, cx);
 
     let panel = div()
         .id("settings-drawer")
@@ -39,7 +41,7 @@ pub fn render(
         .h_full()
         .flex()
         .flex_col()
-        .bg(theme.colors.chat_list.rgba())
+        .bg(kit.panel)
         .occlude()
         // `border_r_1()` would be a second quad over the whole panel for a
         // 1 px line (see chatlist.rs); the line is drawn as its own child.
@@ -50,14 +52,14 @@ pub fn render(
                 .right(px(0.0))
                 .w(px(1.0))
                 .h_full()
-                .bg(theme.colors.divider.rgba()),
+                .bg(kit.border),
         )
         .child(card)
         .child(options)
         // Update channel and installer live at the bottom of the options list;
         // the dev Debug section, when compiled in, stays below them.
         .child(div().flex_1())
-        .child(updates_section(theme, cx));
+        .child(updates_section(kit, cx));
 
     #[cfg(feature = "debug-overlay")]
     let panel = panel.child(crate::client::debug_overlay::drawer_section(
@@ -84,12 +86,7 @@ pub fn render(
                 .right(px(0.0))
                 .h_full()
                 .left(px(panel_width - offset))
-                .bg(Rgba {
-                    r: 0.0,
-                    g: 0.0,
-                    b: 0.0,
-                    a: 0.45 * progress,
-                })
+                .bg(fade(kit.overlay, progress))
                 .on_mouse_down(
                     gpui::MouseButton::Left,
                     cx.listener(MainView::menu_backdrop),

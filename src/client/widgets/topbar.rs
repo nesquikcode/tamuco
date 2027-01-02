@@ -7,7 +7,10 @@ use crate::client::theme::Theme;
 #[cfg(all(feature = "desktop", not(target_os = "android")))]
 use crate::client::widgets::button::top_bar_button;
 #[cfg(not(target_os = "android"))]
-use crate::client::widgets::button::{WindowIcon, top_bar_icon_button};
+use crate::client::widgets::button::top_bar_icon_button;
+#[cfg(not(target_os = "android"))]
+use crate::client::widgets::icons::Icon;
+use crate::client::widgets::icons::icon;
 
 /// Hand-drawn top bar: a drag region on the left, window controls on the
 /// right. Compact mode is one of the window control buttons (desktop only).
@@ -71,22 +74,16 @@ pub fn render(
                 .pr(px(theme.metrics.small_spacing))
                 .child(compact_control(theme, cx))
                 .child(
-                    top_bar_icon_button(
-                        "window-minimize",
-                        WindowIcon::Minimize,
-                        theme,
-                        false,
-                        38.0,
-                    )
-                    .on_click(|_, window, _| window.minimize_window()),
+                    top_bar_icon_button("window-minimize", Icon::Minimize, theme, false, 38.0)
+                        .on_click(|_, window, _| window.minimize_window()),
                 )
                 .child(
                     top_bar_icon_button(
                         "window-maximize",
                         if maximized {
-                            WindowIcon::Restore
+                            Icon::Restore
                         } else {
-                            WindowIcon::Maximize
+                            Icon::Maximize
                         },
                         theme,
                         false,
@@ -95,7 +92,7 @@ pub fn render(
                     .on_click(|_, window, _| toggle_maximize(window)),
                 )
                 .child(
-                    top_bar_icon_button("window-close", WindowIcon::Close, theme, true, 38.0)
+                    top_bar_icon_button("window-close", Icon::Close, theme, true, 38.0)
                         .on_click(|_, window, _| window.remove_window()),
                 ),
         )
@@ -106,24 +103,8 @@ pub fn render(
     bar
 }
 
-/// Three-bar settings button directly to the right of the title.
+/// Menu button directly to the right of the title.
 fn menu_button(theme: &Theme, cx: &mut Context<MainView>) -> impl IntoElement {
-    let color = theme.colors.text_secondary.rgba();
-    let size: f32 = 18.0;
-    let thickness = (size * 0.12).max(2.0);
-    let width = size * 0.82;
-    let left = (size - width) / 2.0;
-    let bar = |top: f32| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(top))
-            .w(px(width))
-            .h(px(thickness))
-            .rounded(px(thickness / 2.0))
-            .bg(color)
-    };
-
     div()
         .id("menu-toggle")
         .flex()
@@ -132,17 +113,10 @@ fn menu_button(theme: &Theme, cx: &mut Context<MainView>) -> impl IntoElement {
         .w(px(32.0))
         .h_full()
         .flex_shrink_0()
-        .rounded(px(4.0))
+        .rounded(px(theme.control_radius()))
         .hover(|style| style.bg(theme.colors.hover.rgba()))
         .on_click(cx.listener(MainView::toggle_menu))
-        .child(
-            div()
-                .relative()
-                .size(px(size))
-                .child(bar(size * 0.20))
-                .child(bar(size * 0.44))
-                .child(bar(size * 0.68)),
-        )
+        .child(icon(Icon::Menu, theme.colors.text_secondary.rgba(), 18.0))
 }
 
 /// The compact toggle button; it only exists on desktop builds.

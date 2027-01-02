@@ -10,7 +10,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, Bounds, DispatchPhase, Div, ElementId, FontId, FontStyle,
     FontWeight, Hsla, ListState, LongPressEvent, MouseButton, MouseDownEvent, PathBuilder, Pixels,
     Rgba, SharedString, StyledText, TextRun, TouchPhase, UnderlineStyle, WeakEntity, Window,
-    canvas, div, ease_in_out, hsla, list, point, prelude::*, px, rgba,
+    canvas, div, ease_in_out, list, point, prelude::*, px, rgba,
 };
 use uuid::Uuid;
 
@@ -23,7 +23,8 @@ use crate::client::formatting;
 use crate::client::frames::main::{accepts_long_press, view_listener};
 use crate::client::links::{Link, LinkKind};
 use crate::client::net::{ChatHistoryStatus, NetState, PendingMessage};
-use crate::client::theme::Theme;
+use crate::client::theme::{Theme, fade, mix};
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant};
 use crate::protocol::chat::{ClientChat, ClientChatMember, ClientMessage};
 
 /// Break a run of same-author messages after this many milliseconds, so a nick
@@ -629,7 +630,8 @@ fn pending_row(
     // Half a line box, matching the message rows below: the inset from every
     // bubble edge and the gap between the text and the status line.
     let edge = (message_font_size * MESSAGE_LINE_HEIGHT * 0.5).max(4.0);
-    let bubble_radius = theme.metrics.corner_radius + 4.0;
+    let bubble_radius = theme.radius() + 4.0;
+    let own_text = theme.colors.message_own_text.rgba();
     let mut bubble = div()
         .flex()
         .flex_col()
@@ -691,7 +693,7 @@ fn pending_row(
                 .min_w(px(0.0))
                 .line_height(px(message_font_size * MESSAGE_LINE_HEIGHT))
                 .text_size(px(message_font_size))
-                .text_color(theme.colors.text_primary.rgba())
+                .text_color(own_text)
                 .child(message_text(
                     SharedString::from(text),
                     ElementId::Name(row_element_id(
@@ -703,7 +705,7 @@ fn pending_row(
                     message.client_msg_id,
                     prepared,
                     text_layout,
-                    rgba(0xFFFFFF52),
+                    own_text.alpha(0.32),
                     view,
                 )),
         );
@@ -744,7 +746,7 @@ fn pending_row(
             .child(
                 div()
                     .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.text_secondary.rgba())
+                    .text_color(fade(own_text, 0.78))
                     .child("Отправка…"),
             ),
     );
@@ -775,7 +777,7 @@ fn pending_row(
 /// spinner would then repaint the whole view at the display refresh rate
 /// forever.
 fn pending_spinner(theme: &Theme, size: f32, id: SharedString) -> impl IntoElement {
-    let track = theme.colors.text_secondary.rgba();
+    let track = fade(theme.colors.message_own_text.rgba(), 0.78);
     let spinner = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
@@ -833,6 +835,42 @@ fn paint_spinner(bounds: Bounds<Pixels>, phase: f32, color: Rgba, window: &mut W
     }
 }
 
+/// Footer shown under the message list, derived from the history flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistoryFooter {
+    /// Nothing to say yet: the list renders an empty spacer.
+    Nothing,
+    Loading,
+    Failed,
+    HasMore,
+    /// At the retention cap the list starts mid-history: say so instead of
+    /// claiming the conversation begins here.
+    Capped,
+    Start,
+}
+
+/// Picks the history footer for one chat's status. The order is the priority:
+/// a failed load never claims the conversation starts here, and a capped list
+/// that still has older pages keeps the load-more control.
+pub(super) fn history_footer(history: &ChatHistoryStatus) -> HistoryFooter {
+    if history.loading {
+        return HistoryFooter::Loading;
+    }
+    if history.error.is_some() {
+        return HistoryFooter::Failed;
+    }
+    if history.has_more {
+        return HistoryFooter::HasMore;
+    }
+    if history.capped {
+        return HistoryFooter::Capped;
+    }
+    if history.loaded {
+        return HistoryFooter::Start;
+    }
+    HistoryFooter::Nothing
+}
+
 fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity<MainView>) -> Div {
     let row = div()
         .flex()
@@ -843,48 +881,28 @@ fn history_control(theme: &Theme, history: &ChatHistoryStatus, view: &WeakEntity
         .text_size(px(theme.metrics.small_font_size))
         .text_color(theme.colors.text_muted.rgba());
 
-    if history.loading {
-        return row.child("Загрузка истории…");
-    }
-    if history.error.is_some() {
-        return row.child("История не загрузилась").child(
-            div()
-                .id("history-retry")
-                .px(px(8.0))
-                .py(px(2.0))
-                .rounded(px(4.0))
-                .bg(theme.colors.input.rgba())
-                .text_color(theme.colors.text_secondary.rgba())
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
+    match history_footer(history) {
+        HistoryFooter::Loading => row.child("Загрузка истории…"),
+        HistoryFooter::Failed => row.child("История не загрузилась").child(
+            Button::new("history-retry", theme, "Повторить")
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Secondary)
                 .on_click(view_listener(view, |view, _: &gpui::ClickEvent, _, cx| {
                     view.retry_history(cx);
-                }))
-                .child("Повторить"),
-        );
-    }
-    if history.has_more {
-        return row.child(
-            div()
-                .id("history-older")
-                .px(px(10.0))
-                .py(px(3.0))
-                .rounded(px(theme.metrics.corner_radius))
-                .bg(theme.colors.input.rgba())
-                .text_color(theme.colors.text_secondary.rgba())
-                .cursor_pointer()
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                })),
+        ),
+        HistoryFooter::HasMore => row.child(
+            Button::new("history-older", theme, "Загрузить ещё")
+                .size(ButtonSize::Sm)
+                .variant(ButtonVariant::Secondary)
                 .on_click(view_listener(view, |view, _: &gpui::ClickEvent, _, cx| {
                     view.load_older_history(cx);
-                }))
-                .child("Загрузить ещё"),
-        );
+                })),
+        ),
+        HistoryFooter::Capped => row.child("Показана последняя часть истории"),
+        HistoryFooter::Start => row.child("Начало истории"),
+        HistoryFooter::Nothing => div().h(px(0.0)),
     }
-    if history.loaded {
-        return row.child("Начало истории");
-    }
-
-    div().h(px(0.0))
 }
 
 /// Upper bound on the memoized time labels. A visible list holds a few dozen
@@ -1043,10 +1061,16 @@ fn prepare_text(
 
     let base = window.text_style();
     let text_color: Hsla = theme.colors.text_primary.rgba().into();
-    // The accent vanishes on our own accent-coloured bubble, so links there
-    // take a lighter blue that still reads as a link.
+    // The accent can vanish on our own accent-coloured bubble, so links there
+    // mix the accent toward the bubble's text token; with the underline they
+    // still read as links in every dark and light preset.
     let link_color: Hsla = if own {
-        hsla(0.58, 0.9, 0.72, 1.0)
+        mix(
+            theme.colors.accent.rgba(),
+            theme.colors.message_own_text.rgba(),
+            0.5,
+        )
+        .into()
     } else {
         theme.colors.accent.rgba().into()
     };
@@ -1229,7 +1253,7 @@ fn message_row(
     // timestamp, and the gap between the nick and the text.
     let edge = (message_font_size * MESSAGE_LINE_HEIGHT * 0.5).max(4.0);
     let line_height = message_font_size * MESSAGE_LINE_HEIGHT;
-    let bubble_radius = theme.metrics.corner_radius + 4.0;
+    let bubble_radius = theme.radius() + 4.0;
     let inner_max_width = (bubble_max_width - edge * 2.0).max(32.0);
 
     let mut bubble = div()
@@ -1375,9 +1399,11 @@ fn message_row(
     // has no hitbox, so links and attachment taps keep working. Only text
     // bubbles get it: an attachment-only bubble has nothing to copy.
     let text_layout = message_selection::layout_slot();
-    // A translucent highlight reads on both the accent and the neutral bubble.
+    // A translucent highlight reads on both the accent and the neutral bubble:
+    // own bubbles use their light text token (own bubbles stay dark in every
+    // preset), other bubbles tint the accent.
     let selection_color = if own {
-        rgba(0xFFFFFF52)
+        theme.colors.message_own_text.rgba().alpha(0.32)
     } else {
         theme.colors.accent.rgba().alpha(0.38)
     };
@@ -1577,14 +1603,18 @@ fn message_row(
         );
     }
 
-    let text_color = theme.colors.text_primary.rgba();
-    let time_color = if own {
-        // Own bubbles sit on the accent colour; white keeps the timestamp
-        // readable there.
+    let text_color = if own {
+        // Own bubbles carry their own text token so every preset keeps the
+        // message readable on the accent-coloured bubble.
+        theme.colors.message_own_text.rgba()
+    } else {
         theme.colors.text_primary.rgba()
+    };
+    let time_color = if own {
+        fade(theme.colors.message_own_text.rgba(), 0.82)
     } else {
         // Lighter than `text_muted`: at the small timestamp size the muted
-        // tone disappeared on the dark bubbles.
+        // tone disappeared on dark bubbles.
         theme.colors.text_secondary.rgba()
     };
 

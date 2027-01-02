@@ -23,6 +23,7 @@ use crate::client::net::{NetGlobal, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
 use crate::client::update;
+use crate::client::widgets::kit::KitStyle;
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::topbar;
 
@@ -444,13 +445,16 @@ impl Render for MainView {
 
         let appear = self.overlay_anim.value(now);
         let closing_appear = self.closing_anim.value(now);
+        // One cached status snapshot per frame, shared by both server-list
+        // overlays (the live one and the one animating out).
+        let statuses = net.statuses();
 
         if self.server_settings_open {
             root = root.child(servers::settings_overlay(
                 &config,
                 &theme,
                 layout,
-                &net.statuses(),
+                &statuses,
                 server_index,
                 appear,
                 cx,
@@ -561,7 +565,7 @@ impl Render for MainView {
                         &config,
                         &theme,
                         layout,
-                        &net.statuses(),
+                        &statuses,
                         server_index,
                         closing_appear,
                         cx,
@@ -740,6 +744,7 @@ impl Render for MainView {
                     ),
             );
 
+            let kit = KitStyle::from_theme(&theme);
             let mut panel = div()
                 .id("edit-context-menu")
                 .absolute()
@@ -750,10 +755,10 @@ impl Render for MainView {
                 .opacity(appear)
                 .flex()
                 .flex_col()
-                .rounded(px(6.0))
-                .bg(theme.colors.chat_list.rgba())
+                .rounded(px(kit.radius))
+                .bg(kit.panel)
                 .border_1()
-                .border_color(theme.colors.divider.rgba())
+                .border_color(kit.border)
                 .occlude();
 
             for (id, label, command, enabled) in items {
@@ -763,16 +768,16 @@ impl Render for MainView {
                     .items_center()
                     .h(px(28.0))
                     .px(px(10.0))
-                    .text_size(px(theme.metrics.small_font_size))
+                    .text_size(px(kit.small_font_size))
                     .text_color(if enabled {
-                        theme.colors.text_primary.rgba()
+                        kit.text_primary
                     } else {
-                        theme.colors.text_muted.rgba()
+                        kit.text_muted
                     });
                 if enabled {
                     item = item
                         .cursor_pointer()
-                        .hover(|style| style.bg(theme.colors.hover.rgba()))
+                        .hover(move |style| style.bg(kit.hover))
                         .on_click(cx.listener(
                             move |view, _event: &gpui::ClickEvent, _window, cx| {
                                 view.context_menu_action(command, cx)
@@ -783,13 +788,7 @@ impl Render for MainView {
             }
 
             if can_format {
-                panel = panel.child(
-                    div()
-                        .h(px(1.0))
-                        .mx(px(8.0))
-                        .my(px(4.0))
-                        .bg(theme.colors.divider.rgba()),
-                );
+                panel = panel.child(div().h(px(1.0)).mx(px(8.0)).my(px(4.0)).bg(kit.divider));
                 let mut palette = div()
                     .id("ctx-palette")
                     .flex()
@@ -804,16 +803,16 @@ impl Render for MainView {
                         div()
                             .id(format!("ctx-color-{index}"))
                             .size(px(18.0))
-                            .rounded(px(4.0))
+                            .rounded(px(kit.control_radius))
                             .border_2()
                             .border_color(if selected {
-                                theme.colors.text_primary.rgba()
+                                kit.text_primary
                             } else {
-                                theme.colors.chat_list.rgba()
+                                kit.panel
                             })
                             .bg(rgba(color.to_packed()))
                             .cursor_pointer()
-                            .hover(|style| style.border_color(theme.colors.text_secondary.rgba()))
+                            .hover(move |style| style.border_color(kit.text_secondary))
                             .on_click(cx.listener(
                                 move |view, _event: &gpui::ClickEvent, _window, cx| {
                                     view.context_menu_action(

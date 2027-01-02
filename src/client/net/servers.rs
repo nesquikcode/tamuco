@@ -115,13 +115,14 @@ impl NetState {
                 runtime.status = ServerStatus::Offline;
                 runtime.detail = None;
                 runtime.metadata = None;
+                self.status_revision.fetch_add(1, Ordering::Relaxed);
+                self.metadata_revision.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        self.registration
-            .lock()
-            .unwrap()
-            .retain(|request| request.server_index != config_index);
+        let mut registration = self.registration.lock().unwrap();
+        Arc::make_mut(&mut *registration).retain(|request| request.server_index != config_index);
+        drop(registration);
         self.recovery_submissions
             .lock()
             .unwrap()
@@ -222,7 +223,14 @@ impl NetState {
             .iter_mut()
             .find(|runtime| runtime.config_index == config_index)
         {
+            // Only a change between placeholder (`host:port`) and custom name
+            // affects metadata adoption; other renames need no re-scan.
+            let was_placeholder = runtime.name == runtime.address;
+            let is_placeholder = name == runtime.address;
             runtime.name = name;
+            if was_placeholder != is_placeholder {
+                self.metadata_revision.fetch_add(1, Ordering::Relaxed);
+            }
         }
         self.bump_revision();
     }
@@ -249,8 +257,16 @@ impl NetState {
             generation: 0,
             metadata: None,
         };
-        self.runtimes.lock().unwrap().push(runtime);
+        {
+            // Bump `status_revision` while still holding `runtimes`: a
+            // concurrent `statuses()` must not snapshot the new runtime list
+            // under the old revision. Atomic only, no nested lock.
+            let mut runtimes = self.runtimes.lock().unwrap();
+            runtimes.push(runtime);
+            self.status_revision.fetch_add(1, Ordering::Relaxed);
+        }
         self.configs.lock().unwrap().push(server.clone());
+        self.metadata_revision.fetch_add(1, Ordering::Relaxed);
 
         if server.auto_connect {
             self.spawn_worker(config_index, server);

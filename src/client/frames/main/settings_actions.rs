@@ -7,7 +7,7 @@ use crate::client::animation::{AnimationSpec, Easing};
 use crate::client::config::{ClientConfig, UpdateChannel, WindowBackground, sanitize_file_stem};
 use crate::client::frames::settings::{self, SettingsPage};
 use crate::client::net::NetGlobal;
-use crate::client::theme::Theme;
+use crate::client::theme::{AccentChoice, Theme, ThemePreset, ThemeStyle};
 
 use super::*;
 
@@ -167,16 +167,17 @@ impl MainView {
     ) {
         self.settings_page = Some(page);
         self.theme_edit = if page == SettingsPage::Appearance {
-            let (themes_dir, theme_name) = {
+            let (themes_dir, theme_name, ui_scale) = {
                 let config = cx.global::<ClientConfig>();
                 (
                     config.appearance.themes_dir.clone(),
                     config.appearance.theme.clone(),
+                    config.appearance.ui_scale,
                 )
             };
             let (base, _warnings) = Theme::load_or_create(&themes_dir, &theme_name);
             let path = themes_dir.join(format!("{}.json", sanitize_file_stem(&theme_name)));
-            Some(settings::ThemeEditDraft::new(base, path))
+            Some(settings::ThemeEditDraft::new(base, path, ui_scale))
         } else {
             None
         };
@@ -199,6 +200,11 @@ impl MainView {
                 None => None,
             }
         } else {
+            // Keep the base in sync with the valid rows even when one row is
+            // mid-edit and invalid, so a style/accent change keeps the rest.
+            if let Some(draft) = self.theme_edit.as_mut() {
+                draft.sync_from_preview(&theme);
+            }
             None
         };
 
@@ -206,6 +212,97 @@ impl MainView {
         if let Some(draft) = self.theme_edit.as_mut() {
             draft.error = error.or(save_error);
         }
+    }
+
+    /// Applies the draft theme live without writing the file. Used while a
+    /// metric slider is dragged: the preview repaints on every sample, the
+    /// disk write happens once when the drag ends.
+    pub(super) fn preview_theme_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.theme_edit.as_ref() else {
+            return;
+        };
+        let (theme, error) = draft.preview();
+        let ui_scale = cx.global::<ClientConfig>().appearance.ui_scale;
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.sync_from_preview(&theme);
+            draft.error = error;
+        }
+        cx.set_global(theme.scaled(ui_scale));
+        cx.notify();
+    }
+
+    /// Persists the theme when a metric slider drag finishes.
+    pub fn commit_theme_edit(&mut self, cx: &mut Context<Self>) {
+        self.apply_theme_edit(cx);
+        cx.notify();
+    }
+
+    /// Applies a preset palette to the open theme draft, live and on disk.
+    pub fn apply_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.apply_preset(preset);
+        }
+        self.apply_theme_edit(cx);
+        cx.notify();
+    }
+
+    /// Applies a visual style (Calm/Glass/Compact) with its metric defaults.
+    pub fn apply_theme_style(&mut self, style: ThemeStyle, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.apply_style(style);
+        }
+        self.apply_theme_edit(cx);
+        cx.notify();
+    }
+
+    /// Recolors the accent family from the accent palette chips.
+    pub fn apply_theme_accent(&mut self, choice: AccentChoice, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.apply_accent(choice);
+        }
+        self.apply_theme_edit(cx);
+        cx.notify();
+    }
+
+    /// Sets the corner radius from the editor slider fraction (`0..=1`). Live
+    /// preview only; [`MainView::commit_theme_edit`] saves on release.
+    pub fn set_theme_radius(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.set_radius_fraction(fraction);
+        }
+        self.preview_theme_edit(cx);
+    }
+
+    /// Sets the spacing density from the editor slider fraction (`0..=1`).
+    /// Live preview only; [`MainView::commit_theme_edit`] saves on release.
+    pub fn set_theme_density(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.set_density_fraction(fraction);
+        }
+        self.preview_theme_edit(cx);
+    }
+
+    /// Sets the base font size from the editor slider fraction (`0..=1`).
+    /// Live preview only; [`MainView::commit_theme_edit`] saves on release.
+    pub fn set_theme_font_scale(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.set_font_fraction(fraction);
+        }
+        self.preview_theme_edit(cx);
+    }
+
+    /// Restores the built-in default theme (Tamuco Slate, Calm) and saves it.
+    pub fn reset_theme_edit(
+        &mut self,
+        _event: &gpui::ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.reset();
+        }
+        self.apply_theme_edit(cx);
+        cx.notify();
     }
 
     /// Switches the OS window background. Desktop only in the UI; Android

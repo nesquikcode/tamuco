@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use gpui::{Context, Div, IntoElement, SharedString, Stateful, div, prelude::*, px};
+use gpui::{Context, Div, IntoElement, SharedString, div, prelude::*, px};
 
 use crate::client::config::ProfileConfig;
 use crate::client::frames::main::{
@@ -13,6 +13,7 @@ use crate::client::frames::main::{
 };
 use crate::client::layout::Layout;
 use crate::client::theme::Theme;
+use crate::client::widgets::kit::{Button, ButtonSize, ButtonVariant, KitStyle, Modal};
 use crate::client::widgets::text_edit::TextCursor;
 use crate::client::widgets::text_input::TextField;
 
@@ -54,12 +55,7 @@ pub fn overlay(
     // which missed the line-layout cache for all panel text each frame. The
     // panel still fades and slides in.
     let panel_width = (420.0_f32.min((layout.width - 32.0).max(280.0))).max(220.0);
-    let backdrop = gpui::Rgba {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: 0.5 * appear,
-    };
+    let kit = KitStyle::from_theme(theme);
 
     let avatar_label = draft.avatar.as_ref().map(|path| {
         path.file_name()
@@ -67,157 +63,92 @@ pub fn overlay(
             .unwrap_or_else(|| path.display().to_string())
     });
 
-    let panel = div()
-        .w(px(panel_width))
-        .opacity(appear)
-        .mt(px((1.0 - appear) * 14.0))
-        .flex()
-        .flex_col()
-        .gap(px(theme.metrics.spacing))
-        .p(px(theme.metrics.spacing + 4.0))
-        .rounded(px(theme.metrics.corner_radius))
-        .bg(theme.colors.chat_list.rgba())
-        .border_1()
-        .border_color(theme.colors.divider.rgba())
-        .child(
+    let mut avatar_row = div().flex().items_center().gap(px(kit.small_spacing));
+    if let Some(label) = avatar_label {
+        avatar_row = avatar_row.child(
             div()
-                .text_size(px(theme.metrics.title_font_size))
-                .text_color(theme.colors.text_primary.rgba())
-                .child("Account settings"),
-        )
-        .child(label("Nickname", theme))
-        .child(
-            TextField::new(
-                "account-nickname",
-                theme,
-                draft.nickname.clone(),
-                "Display name",
-            )
-            .focused(draft.focused)
-            .editing(draft.edit)
-            .on_activate(field_activate(cx, EditTarget::Account))
-            .on_drag(field_drag(cx, EditTarget::Account))
-            .on_context(field_context(cx, EditTarget::Account)),
-        )
-        .child(label("Avatar", theme))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(theme.metrics.small_spacing))
-                .when_some(avatar_label, |this, label| {
-                    this.child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(theme.metrics.small_font_size))
-                            .text_color(theme.colors.text_secondary.rgba())
-                            .child(label),
-                    )
-                })
-                .child(
-                    action_button("account-avatar-pick", "Choose avatar", theme, false)
-                        .on_click(cx.listener(MainView::account_dialog_pick_avatar)),
-                )
-                .when(draft.avatar.is_some(), |this| {
-                    this.child(
-                        action_button("account-avatar-clear", "Remove", theme, false)
-                            .on_click(cx.listener(MainView::account_dialog_clear_avatar)),
-                    )
-                }),
-        )
-        .when_some(draft.error.clone(), |this, error| {
-            this.child(
-                div()
-                    .text_size(px(theme.metrics.small_font_size))
-                    .text_color(theme.colors.danger.rgba())
-                    .child(error),
-            )
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_end()
-                .gap(px(theme.metrics.small_spacing))
-                .child(
-                    action_button("account-cancel", "Cancel", theme, false)
-                        .on_click(cx.listener(MainView::account_dialog_cancel)),
-                )
-                .child(
-                    action_button("account-save", "Save", theme, true)
-                        .on_click(cx.listener(MainView::account_dialog_submit)),
-                ),
+                .flex_1()
+                .min_w(px(0.0))
+                .truncate()
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.text_secondary)
+                .child(label),
         );
+    }
+    avatar_row = avatar_row.child(
+        Button::from_kit_variant(
+            "account-avatar-pick",
+            kit,
+            "Choose avatar",
+            ButtonVariant::Secondary,
+        )
+        .size(ButtonSize::Sm)
+        .on_click(cx.listener(MainView::account_dialog_pick_avatar)),
+    );
+    if draft.avatar.is_some() {
+        avatar_row = avatar_row.child(
+            Button::from_kit_variant(
+                "account-avatar-clear",
+                kit,
+                "Remove",
+                ButtonVariant::Secondary,
+            )
+            .size(ButtonSize::Sm)
+            .on_click(cx.listener(MainView::account_dialog_clear_avatar)),
+        );
+    }
 
-    div()
-        .absolute()
-        .top(px(0.0))
-        .left(px(0.0))
-        .size_full()
-        .occlude()
-        .on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener(MainView::dismiss_text_input),
+    let mut modal = Modal::with_kit(
+        "account-dialog-scroll",
+        "account-dialog-close",
+        kit,
+        panel_width,
+        appear,
+    )
+    .title("Account settings")
+    .on_backdrop(cx.listener(MainView::dismiss_text_input))
+    .child(label("Nickname", kit))
+    .child(
+        TextField::new(
+            "account-nickname",
+            theme,
+            draft.nickname.clone(),
+            "Display name",
         )
-        .child(
-            // Dim the whole backdrop. The panel is opaque and is painted above
-            // this child, so clipping the scrim to the panel strip left the
-            // margins and the area above/below a content-sized panel bright;
-            // one full-window blend while a modal is open is exact.
+        .focused(draft.focused)
+        .editing(draft.edit)
+        .on_activate(field_activate(cx, EditTarget::Account))
+        .on_drag(field_drag(cx, EditTarget::Account))
+        .on_context(field_context(cx, EditTarget::Account)),
+    )
+    .child(label("Avatar", kit))
+    .child(avatar_row);
+
+    if let Some(error) = draft.error.clone() {
+        modal = modal.child(
             div()
-                .absolute()
-                .top(px(0.0))
-                .left(px(0.0))
-                .size_full()
-                .bg(backdrop),
+                .text_size(px(kit.small_font_size))
+                .text_color(kit.danger)
+                .child(error),
+        );
+    }
+
+    modal
+        .footer(
+            Button::from_kit_variant("account-cancel", kit, "Cancel", ButtonVariant::Secondary)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(MainView::account_dialog_cancel)),
         )
-        .child(
-            div()
-                .id("account-dialog-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .items_center()
-                .py(px(theme.metrics.spacing))
-                .child(panel.flex_shrink_0()),
+        .footer(
+            Button::from_kit_variant("account-save", kit, "Save", ButtonVariant::Primary)
+                .size(ButtonSize::Sm)
+                .on_click(cx.listener(MainView::account_dialog_submit)),
         )
 }
 
-fn label(text: impl Into<SharedString>, theme: &Theme) -> Div {
+fn label(text: impl Into<SharedString>, kit: KitStyle) -> Div {
     div()
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_secondary.rgba())
+        .text_size(px(kit.small_font_size))
+        .text_color(kit.text_secondary)
         .child(text.into())
-}
-
-fn action_button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    theme: &Theme,
-    primary: bool,
-) -> Stateful<Div> {
-    let bg = if primary {
-        theme.colors.accent.rgba()
-    } else {
-        theme.colors.input.rgba()
-    };
-    let hover = if primary {
-        theme.colors.accent_hover.rgba()
-    } else {
-        theme.colors.hover.rgba()
-    };
-
-    div()
-        .id(id)
-        .px(px(theme.metrics.spacing + 2.0))
-        .py(px(5.0))
-        .rounded(px(4.0))
-        .bg(bg)
-        .text_size(px(theme.metrics.small_font_size))
-        .text_color(theme.colors.text_primary.rgba())
-        .hover(move |style| style.bg(hover))
-        .child(label.into())
 }

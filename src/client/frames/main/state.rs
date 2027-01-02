@@ -35,6 +35,29 @@ fn plugin_directory(config: &ClientConfig) -> PathBuf {
         .map_or_else(|| directory.clone(), |parent| parent.join(directory))
 }
 
+/// Whether the cached metadata revision is stale relative to the network
+/// state. The revision only moves when advertised metadata, the server list or
+/// a placeholder name changes, so an unchanged revision means the config scan
+/// can be skipped entirely.
+fn metadata_scan_due(cached: Option<u64>, current: u64) -> bool {
+    cached != Some(current)
+}
+
+/// Name [`MainView::adopt_server_metadata`] should write for one configured
+/// server, or `None` when nothing changes. Only placeholder names (equal to
+/// the server address) are replaced; user-edited names never are. The
+/// advertised name is trimmed and capped at 128 characters.
+fn adoptable_server_name(address: &str, current: &str, advertised: Option<&str>) -> Option<String> {
+    if current != address {
+        return None;
+    }
+    let name = advertised?.trim();
+    if name.is_empty() || name == current {
+        return None;
+    }
+    Some(name.chars().take(128).collect())
+}
+
 impl MainView {
     pub fn new(cx: &mut Context<Self>) -> Self {
         refresh_statuses(cx);
@@ -113,6 +136,7 @@ impl MainView {
             closing_anim: Tween::new(1.0),
             closing_overlay: None,
             recovery_request: None,
+            metadata_revision: None,
             message_draft: String::new(),
             message_formatting: Vec::new(),
             message_focused: false,
@@ -334,6 +358,14 @@ impl MainView {
     pub(super) fn adopt_server_metadata(&mut self, cx: &mut Context<Self>) {
         let net = cx.global::<NetGlobal>().net.clone();
 
+        // The revision moves whenever advertised metadata, the server list or
+        // a placeholder name changes. While it stays the same there is nothing
+        // to adopt, so the config scan below is skipped entirely.
+        let revision = net.metadata_revision();
+        if !metadata_scan_due(self.metadata_revision, revision) {
+            return;
+        }
+
         // Compare against the live config instead of cloning the whole server
         // list: this runs on every frame, and the common case is "nothing to
         // adopt".
@@ -341,19 +373,21 @@ impl MainView {
         {
             let config = cx.global::<ClientConfig>();
             for (index, server) in config.servers.iter().enumerate() {
-                if server.name != server.address() {
-                    continue;
-                }
-                let Some(metadata) = net.metadata(index) else {
+                let metadata = net.metadata(index);
+                let advertised = metadata
+                    .as_ref()
+                    .map(|metadata| metadata.server_name.as_str());
+                let Some(name) = adoptable_server_name(&server.address(), &server.name, advertised)
+                else {
                     continue;
                 };
-                let name = metadata.server_name.trim();
-                if name.is_empty() || name == server.name {
-                    continue;
-                }
-                adopted.push((index, name.chars().take(128).collect::<String>()));
+                adopted.push((index, name));
             }
         }
+
+        // Store the revision captured before the scan: metadata that lands
+        // while we scan bumps it again and is picked up on the next frame.
+        self.metadata_revision = Some(revision);
 
         if adopted.is_empty() {
             return;
@@ -617,6 +651,75 @@ mod tests {
         config.plugins.directory = absolute.clone();
 
         assert_eq!(plugin_directory(&config), absolute);
+    }
+
+    #[test]
+    fn metadata_gate_skips_an_unchanged_revision_and_rescans_when_it_moves() {
+        assert!(metadata_scan_due(None, 0), "first pass must scan");
+        assert!(metadata_scan_due(None, 42), "first pass must scan");
+        assert!(
+            !metadata_scan_due(Some(7), 7),
+            "unchanged revision must skip the config scan"
+        );
+        assert!(
+            metadata_scan_due(Some(7), 8),
+            "a moved revision must trigger a scan"
+        );
+    }
+
+    #[test]
+    fn metadata_landing_during_a_scan_is_picked_up_next_frame() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        // Mirrors `adopt_server_metadata`: the revision is captured before the
+        // scan and stored as-is, so metadata that arrives mid-scan bumps the
+        // counter again and the cached pre-scan revision stays stale.
+        let revision = AtomicU64::new(5);
+        let captured = revision.load(Ordering::Relaxed);
+        assert!(metadata_scan_due(None, captured));
+
+        // The scan adopts the name that was already available.
+        let adopted = adoptable_server_name("example.com:8080", "example.com:8080", Some("Matrix"));
+        assert_eq!(adopted.as_deref(), Some("Matrix"));
+
+        // Metadata for another server arrives while the scan is still running.
+        revision.fetch_add(1, Ordering::Relaxed);
+
+        // Storing the pre-scan revision leaves the gate open for the next frame.
+        let stored = Some(captured);
+        let next = revision.load(Ordering::Relaxed);
+        assert!(metadata_scan_due(stored, next));
+
+        // The follow-up pass sees the new revision and closes the gate.
+        assert!(!metadata_scan_due(Some(next), next));
+    }
+
+    #[test]
+    fn adoption_only_replaces_placeholder_names() {
+        let address = "example.com:8080";
+
+        assert_eq!(
+            adoptable_server_name(address, address, Some("Matrix")),
+            Some("Matrix".to_string())
+        );
+        assert_eq!(
+            adoptable_server_name(address, address, Some("  Matrix  ")),
+            Some("Matrix".to_string()),
+            "advertised names are trimmed"
+        );
+        // A name the user typed never matches the address and is left alone.
+        assert_eq!(
+            adoptable_server_name(address, "My server", Some("Matrix")),
+            None
+        );
+        // No metadata, blank name or the address echoed back changes nothing.
+        assert_eq!(adoptable_server_name(address, address, None), None);
+        assert_eq!(adoptable_server_name(address, address, Some("   ")), None);
+        assert_eq!(adoptable_server_name(address, address, Some(address)), None);
+        // The adopted name is capped at 128 characters, not bytes.
+        let long = "Ж".repeat(200);
+        let adopted = adoptable_server_name(address, address, Some(&long)).expect("adopted");
+        assert_eq!(adopted, "Ж".repeat(128));
     }
 
     #[test]

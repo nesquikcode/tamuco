@@ -31,11 +31,12 @@ Items marked **[measure]** need a device trace before we change behaviour.
    back-to-back against a Mailbox/FIFO swapchain. This produces the
    characteristic "smooth, then stutter, then catch up" behaviour. **[measure]**
 5. The client itself has real per-frame waste (deep `ClientConfig` clone,
-   unbounded history, both mobile panes mounted during the slide). The lists
-   are now virtualized, so loaded history no longer adds per-frame work; the
-   remaining costs dominate only on content-heavy screens and are not why an
-   empty client animates badly. The dual-pane slide mount and the mounted body
-   under the full-screen settings page are still open (section 8, P3).
+   history growth — now capped — and both mobile panes mounted during the
+   slide). The lists are now virtualized, so loaded history no longer adds
+   per-frame work; the remaining costs dominate only on content-heavy screens
+   and are not why an empty client animates badly. The dual-pane slide mount
+   and the mounted body under the full-screen settings page are still open
+   (section 8, P3).
 6. The theme in `themes/Tamuco_Dark.json` sets the window background to
    `#31333800` (alpha 0). On Android there is no blur, so the window is
    transparent and every frame blends the full screen over a transparent clear.
@@ -411,9 +412,9 @@ one `ListState` per list and reconciles the cached row count on each frame:
   visible, which triggers the next page request.
 
 Only rows in the viewport plus the list's overdraw are built and laid out, so
-frame cost no longer grows with loaded history. Retained history is still
-unbounded in memory (`net.rs:1496`); a cap is still worth adding eventually,
-but it no longer affects per-frame cost.
+frame cost no longer grows with loaded history. Retained history is capped per
+chat (64 pages / 2048 messages, §7.23): a long scroll-up stops at the newest
+window instead of growing memory without bound.
 
 ### 5.3 Mobile transition mounts both panes
 
@@ -1773,6 +1774,275 @@ split, `qf`) before and after on the theme page and a dialog, `tick` from §7.20
 during an appear animation and the mobile slide, and `cadence` to confirm the
 animations did not turn idle frames into late ones.
 
+### 7.23 Round twenty-one: retained history cap and net snapshots (January 2027)
+
+No UI/frame files were touched in this round; the remaining wiring for the UI
+team is listed at the end.
+
+- **P4 — history cap.** `HISTORY_RETAINED_PAGES = 64` pages
+  (`HISTORY_RETAINED_MESSAGES = 2048` messages) per chat in `net.rs`.
+  `store_history` trims the merged page set to the newest window,
+  `store_message` evicts the oldest entry when a live message lands on a full
+  window, and `load_chat_cache` trims an oversized cache file on load. The
+  pagination cursor stays `messages.first().sent_at`: below the cap it is the
+  oldest retained message and contiguous with the server's older pages, and at
+  the cap `request_older_history`/`retry_history` refuse instead of fetching a
+  page that would only be dropped again. Because the trim always removes a
+  prefix older than every previously retained message,
+  `sync_message_list`'s `partition_point(|m| sent_at < old_first)` prepend
+  count stays exact and the list keeps its shape; a live message at the cap
+  keeps the array length, so the row count does not change either.
+  `ChatHistoryStatus` gained `capped: bool`; `has_more` clears when the cap
+  blocks further pages. **Stale page errors at the cap:** `retry_history` clears
+  `state.error` before it refuses at the cap, and `store_message` clears it
+  **unconditionally** once the retained window reaches the cap — not only when a
+  message was evicted or `has_more` was still set, because a late
+  `fail_history` can arrive after the cap flags already settled. `history_footer`
+  prioritises Failed over Capped, so a failed page left behind would keep a
+  «Повторить» control whose click is a no-op. **Revision bumps on refusal:**
+  `request_older_history` and `retry_history` call `bump_revision()` when their
+  cap refusal actually changes state (cleared error, or a `capped`/`has_more`
+  flip) and do not bump when it changes nothing; the caller may skip
+  `cx.notify()` on a `false` return, so the idle 500 ms revision poll repaints
+  the cleared footer. Tests:
+  `trim_retained_history_keeps_the_newest_entries`,
+  `history_pages_prepend_under_the_cap_and_keep_the_cursor`,
+  `history_retention_caps_the_newest_pages_and_stops_paging`,
+  `history_retention_trims_a_partial_page_at_the_cap`,
+  `live_message_at_the_retention_cap_evicts_the_oldest`,
+  `failed_older_page_error_is_cleared_at_the_retention_cap`,
+  `retry_history_at_the_cap_clears_a_late_failed_page`,
+  `cap_refusals_bump_the_revision_only_when_state_changes`,
+  `live_message_filling_the_cap_clears_a_late_failure`,
+  `live_messages_at_the_cap_set_flags_without_prior_history_state`,
+  `chat_cache_load_trims_to_the_retention_cap`.
+- **P3 — net snapshots.** `NetState::statuses()` returns a cached
+  `Arc<[ServerStatus]>` invalidated by `status_revision` (bumped by
+  `start_attempt`, `set_runtime` on an actual status change, `update_server`,
+  `add_server` — the latter **while still holding `runtimes`**, so a concurrent
+  `statuses()` cannot snapshot the new runtime list under the old revision), so
+  repeated reads per frame no longer lock `runtimes` or allocate.
+  `metadata_revision()` lets the UI skip `adopt_server_metadata`; `set_metadata`
+  compares the whole `ServerMetadata` with derived `PartialEq` (keeps every
+  current and future field in the comparison) and skips both revision bumps when
+  a reconnect advertises identical metadata.
+  `registration_requests()` returns a shared `Arc<Vec<RegistrationRequest>>`.
+  Tests: `statuses_snapshot_is_cached_until_a_status_changes`,
+  `metadata_revision_moves_only_when_metadata_changes`,
+  `registration_requests_snapshot_is_shared_until_it_changes`.
+- **Deferred to the UI/platform team (not touched here):**
+  - `frames/main/state.rs::adopt_server_metadata`: gate on
+    `net.metadata_revision()` (store an `Option<u64>` on `MainView`; capture
+    the revision at entry, run the scan, store the captured pre-scan revision
+    afterwards).
+  - `frames/main/render.rs::render`: hoist `let statuses = net.statuses();`
+    before the overlay block and pass `&statuses` to both
+    `servers::settings_overlay` calls (lines 453 and 564).
+  - `frames/chat/messages.rs::history_control`: show a "newest part of
+    history" hint when `history.capped` is set instead of «Начало истории».
+  - `Arc` config/theme globals in `client/app.rs` + `frames/main/render.rs`
+    (see §8 P3).
+- Validation: `RUSTFLAGS="-D warnings" cargo check --all-features` exits 0;
+  `cargo test --features client,desktop` passed (306 lib tests, including 39
+  in `net::tests` with 9 new ones); `rustfmt --edition 2024` on the touched
+  files. Five follow-up cap-error tests listed above
+  (`failed_older_page_error_is_cleared_at_the_retention_cap`,
+  `retry_history_at_the_cap_clears_a_late_failed_page`,
+  `cap_refusals_bump_the_revision_only_when_state_changes`,
+  `live_message_filling_the_cap_clears_a_late_failure`,
+  `live_messages_at_the_cap_set_flags_without_prior_history_state`) landed
+  after that run — `net::tests` holds 44 tests now; they are not part of the
+  306/39 numbers, and the suite was not re-run by the docs pass.
+
+**Cross-reference (updated in §7.24):** three of the four UI follow-ups listed
+above landed in the next batch — the `metadata_revision` gate in
+`adopt_server_metadata`, the hoisted `net.statuses()` snapshot in
+`frames/main/render.rs` and the "newest part of history" hint for `history.capped`
+in `history_control`. The `Arc` config/theme globals in `client/app.rs` +
+`frames/main/render.rs` remain deferred (see §8 P3).
+
+### 7.24 Round twenty-two: theme v2 UI, icon set, renderer follow-ups (January 2027)
+
+One UI batch (theme v2, UI kit, vector icons, full-screen migration, the UI
+half of the P3 items) plus the two renderer follow-ups that §8 had left open
+(`BorderSolid` pipeline, one instance bind group per frame). The UI half is
+visual by design and **has no device measurement attached** — see the limits at
+the end. Full contract of the theme/kit/icon layer: [`docs/UI_KIT.md`](UI_KIT.md).
+
+#### a) Renderer (`vendor/gpui-pre-wgpu`) — follow-ups to §7.22
+
+Full diff notes: `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md`, section "Bordered
+solid pipeline, and one instance bind group per frame".
+
+- **`BorderSolid` pipeline (the remaining `fs_quad` split).** `fs_quad`'s body
+  from the `unrounded` test onward is extracted into one shared
+  `quad_shape_color(...)` helper (corner/border SDF, ring, dash branch,
+  `over`/`mix`, `blend_color`); `fs_quad` keeps `gradient_color` and calls the
+  helper, so the two pipelines cannot drift. New `QuadBorderedVarying` /
+  `vs_quad_bordered` / `fs_quad_bordered` (7 varyings instead of 10),
+  `WgpuPipelines::quads_bordered`, `QuadKind::BorderSolid`; `prepare_quads` maps
+  `QuadClass::Bordered` here and keeps `QuadClass::Gradient` on `General`.
+  `qcb` in `probe_scene` now reports the `quads_bordered` area, `qcg` stays
+  `fs_quad`. This is the pipeline that covers the settings panel's
+  `bg(panel).rounded_border_1()` quad (its opaque background means `border_hole`
+  does not cut it to a ring).
+- **One instance bind group for the whole buffer.** The per-frame
+  `create_bind_group` calls (six primitive arrays plus one path batcher, and one
+  more for the path intermediate texture in non-direct path mode) are gone.
+  `instance_slot(..)` rounds each allocation offset up to
+  `lcm(alignment, stride)` so a draw addresses its range with
+  `first_instance = offset / stride` against a whole-buffer binding;
+  `WgpuResources::instance_data_bind_group` is created lazily per allocation
+  and nulled by `grow_instance_data`, `path_intermediate_bind_group` is cached
+  next to the view. Binding 1 is now the same `Arc` for every draw, so
+  `PassState` sets it once per render pass. **Dynamic offsets were rejected on
+  purpose** (wgpu 30 requires a fixed binding size with `has_dynamic_offset`, so
+  a whole-buffer binding cannot be shifted; absolute indexing costs no memory
+  and no group).
+- **Binding size alignment.** Because the group covers the whole buffer, its
+  effective size is the buffer size, which wgpu-core rejects unless it is a
+  multiple of 4 (`UnalignedEffectiveBufferBindingSizeForStorage`).
+  `storage_instance_buffer_limit` and `clamp_storage_instance_buffer_size`
+  therefore round the storage limit and the clamped (non-power-of-two) capacity
+  **down** to a multiple of 4; the 16-byte minimum slot still fits for any limit
+  >= 16.
+- **Deferred:** a `Gradient` pipeline. `gradient_color` is the expensive part of
+  a gradient fragment and cannot be removed by a split; a `QuadClass::GradientFlat`
+  + `fs_quad_gradient` follow-up is planned but should land only when `qcg` from
+  `GPUI_FRAME_PROBE=repeat` justifies a fifth pipeline.
+- **Tests:** crate suite `cargo test --features test-support` in the vendored
+  crate — 67 passed (was 62). New:
+  `prepare_quads_routes_solid_borders_to_the_bordered_pipeline`,
+  `border_solid_bands_keep_their_original_geometry`,
+  `shader_record_strides_match_rust_record_sizes`,
+  `instance_slots_are_stride_aligned_and_disjoint`,
+  `storage_instance_buffer_limit_rounds_down_to_binding_alignment`. The headless
+  pixel-equivalence tests are `cfg(target_os = "linux")` and did **not** run on
+  this Windows host (still open, see §8).
+
+#### b) Theme v2 (`src/client/theme.rs`, `src/client/frames/settings/*`)
+
+- **Tokens.** `ThemeColors` now has 32 tokens: the 19 legacy names plus 13
+  semantic ones (`surface`, `surface_alt`, `border`, `accent_pressed`,
+  `accent_soft`, `on_accent`, `message_own_text`, `overlay_scrim`, `focus_ring`,
+  `danger_soft`, `success_soft`, `warning_soft`, `shadow`). `entries()` returns
+  the stable grouped order (`COLOR_GROUPS`), `color_mut(index)` /
+  `color_index(key)` / `color_label(key)` address it; `rgba_values()` and
+  `same_colors()` compare parsed colours.
+- **Styles.** `ThemeStyle` = `Calm` / `Glass` / `Compact` (persisted in the
+  theme file, lenient deserialize unknown → `Calm` + load warning). Style-aware
+  helpers on `Theme`: `panel_bg()`, `overlay()`, `border()`, `shadow()`,
+  `radius()`, `control_radius()`, `control_height()`, `surface_alpha()`,
+  `focus_ring()`, `is_glass()`, `is_compact()`. `apply_style` installs the new
+  style's metric defaults only while the current metrics still match a style
+  default, so editor-customized metrics survive a style switch.
+- **Presets and accents.** `ThemePreset` (5: `SlateDark` default, `Midnight`,
+  `Graphite`, `PaperLight`, `MistLight`) and `AccentChoice` (7: `Slate`,
+  `Teal`, `Violet`, `Rose`, `Amber`, `Green`, `Sky`), each with a dark and a
+  light 8-slot `AccentPalette`. `Theme::apply_accent` / `apply_preset` keep the
+  theme's polarity and the selected style.
+- **Legacy handling.** Missing v2 tokens are derived from the file's own
+  colours (`ThemeColorsRaw`), and the exact stock `"Tamuco Dark"` file of earlier
+  releases is migrated once to `Tamuco Slate` (atomic save); a customized legacy
+  file is never rewritten. New tests in `theme.rs` cover derivation, presets'
+  contrast (light and dark), accent families, style persistence, metric
+  preservation across style changes and the legacy migration cases.
+- **Theme editor (`frames/settings/theme.rs`, `appearance.rs`).** Presets, style
+  `SegmentedControl`, accent chips and the three metric sliders mutate the draft
+  and resync cached data; painting parses no hex string and formats no number.
+  Sliders preview live (`on_change` → `MainView::preview_theme_edit`, in-memory
+  only) and persist once on release (`on_commit` → `commit_theme_edit` →
+  `apply_theme_edit` → `persist()`, which writes only when the pretty JSON
+  changed). `persist` / `sync_from_preview` adopt the preview into `base`
+  (valid rows applied, invalid rows keep their previous colour); `apply_style`
+  and `apply_accent` sync typed rows first, so hex edits survive a resync.
+
+#### c) UI kit and full-screen migration (`src/client/widgets/kit/**`, `frames/**`)
+
+- **`KitStyle`** (`kit/mod.rs`) is a `Copy` snapshot of the tokens the kit paints
+  with (all `Rgba`, already style-adjusted `panel`/`border`/`overlay`, the
+  resolved metrics and `glass`/`compact` flags). Screens build it once per frame
+  and pass it to the `with_kit` / `from_kit` / `from_kit_variant` constructors;
+  no widget clones `Theme` or parses a hex string.
+- **Components:** `Button` (4 variants, 3 sizes, disabled, leading/trailing),
+  `IconButton`, `Card`, `ListRow`, `Badge`/`BadgeTone`, `SectionHeader` +
+  `section_caption`, `divider`/`Divider`, `SettingRow`, `Chip`,
+  `SegmentedControl<T>`, `Switch`, `Checkbox`, `Slider`, `ProgressBar`,
+  `Spinner` (reserved) and `Modal`. Helper wrappers `change_handler` /
+  `slider_change` / `commit_handler` bind `cx.weak_entity()` view methods.
+- **`Modal`** owns the full-window scrim (`theme.overlay()` faded by `appear`)
+  and a centered scrollable panel of a **constant** `panel_width`; the appear
+  animation is opacity plus `.mt(px((1.0 - appear) * 14.0))` only, which is the
+  §7.22 (C1) rule expressed once in the kit. The panel stops left mouse-down
+  propagation so `on_backdrop` only sees presses outside it. Caller supplies
+  both element ids (`scroll_id`, `close_id`).
+- **`Slider`** keeps its drag state in a thread-local `Weak` map keyed by
+  `ElementId`, paints track/fill/thumb with `paint_quad` (no path pass), and
+  splits live preview (`on_change` on press and every drag sample) from
+  persistence (`on_commit` once on mouse up, pointer loss or touch end/cancel).
+  Either callback alone installs the drag listeners, so a commit-only slider is
+  live.
+- **Migration:** every screen, dialog, menu, chat and media-viewer render module
+  now imports `widgets::kit` and/or `widgets::icons` — settings pages
+  (`settings/{page,appearance,memory,plugins}.rs`), dialogs/overlays
+  (`servers.rs`, `account_dialog.rs`, `account_transfer.rs`,
+  `recovery_dialog.rs`, `chat_dialog.rs`, `chat_info.rs`,
+  `server_dialog/{render,widgets}.rs`), drawer (`menu/{drawer,rows,account,updates}.rs`),
+  chat (`chat.rs`, `chat/{messages,attachments}.rs`, `chatlist.rs`),
+  `compact.rs`, `main/render.rs`, `widgets/topbar.rs`,
+  `media_viewer/controls.rs`. `chat_info` keeps its own scrolling panel rather
+  than `Modal` but applies the same constant-width appear shape, the overlay
+  token and `.occlude()` before its backdrop handler.
+
+#### d) Vector icon set (`src/client/widgets/icons.rs`)
+
+- `Icon` enum with 31 glyphs (`ALL: [Icon; 31]`, `strum::EnumCount` /
+  `VariantArray`); `icon(glyph, color: Rgba, size: f32)` paints on a 24×24 design
+  grid as `paint_quad` shapes and `PathBuilder` meshes inside one `canvas` —
+  no glyph fonts, no Unicode symbols, no div-built icons, no image assets.
+  Stroke `2.0` grid units with a `1.6` px floor; chevrons `2.6`.
+- Quad-only glyphs cost 1–3 `paint_quad` calls; outline/filled glyphs tessellate
+  a fresh path each frame (no per-glyph cache yet — noted as a possible later
+  optimisation). Nothing allocates in layout, reads the theme or builds a `Vec`
+  in the paint closure.
+- `paint` has no wildcard arm and the unit test `registry_matches_the_enum`
+  compares `ALL` with `Icon::COUNT` / `Icon::VARIANTS`, so the enum and the
+  registry cannot drift. Non-icon canvases stayed where they are: QR, sliders
+  and timeline/seek bars, upload/audio progress rings, the pending spinner,
+  caret/selection, and the drawer-swipe and viewer-pan gesture zones.
+
+#### e) P3/P4 items closed in this batch
+
+- `frames/main/state.rs::adopt_server_metadata` gates on
+  `net.metadata_revision()` (`MainView::metadata_revision: Option<u64>`): the
+  revision is captured at entry, returned early on a match, and the captured
+  pre-scan revision is stored after the scan so metadata that lands mid-scan is
+  picked up on the next frame. The per-frame config scan no longer runs when
+  nothing changed.
+- `frames/main/render.rs::render` hoists `let statuses = net.statuses();` once
+  before the overlay block and passes `&statuses` to both
+  `servers::settings_overlay` calls (was two `&net.statuses()` temporaries).
+- `frames/chat/messages.rs::history_control` paints «Показана последняя часть
+  истории» when `history.capped` is set instead of falling through to «Начало
+  истории».
+- `frames/main/state.rs::sync_recovery` reads the shared
+  `net.registration_requests()` `Arc` snapshot instead of cloning the list.
+- Still deferred: `Arc` config/theme globals in `client/app.rs` +
+  `frames/main/render.rs` (§8 P3); `frames/main/render.rs` still clones
+  `ClientConfig` and `Theme` per frame.
+
+**Limits of verification.** No device numbers for this batch: the theme/kit/icon
+changes are visual and their cost is unit-tested (`KitStyle` snapshot matches
+the theme tokens, `Theme` contrast/style/preset tests, icon registry test) but
+not profiled on the phone, and the renderer's Linux pixel-equivalence tests did
+not run on this Windows host. What needs a device round: a visual pass over the
+three styles, five presets and seven accents on desktop and Android; `probe_gpu`
+/ `probe_scene` (`qcb` now on the bordered pipeline, `qf`, `qcg`, `sq`) before
+and after on the theme page; `tick` during an appear animation and the mobile
+slide; `cadence` to confirm nothing turned idle frames into late ones; and a
+Linux run of the headless `RoundedSolid` / `BorderSolid` byte-equivalence
+tests.
+
 ---
 
 ## 8. Prioritized roadmap
@@ -1836,8 +2106,16 @@ animations did not turn idle frames into late ones.
   **Done (§7.22):** `RoundedSolid` is its own `quads_rounded` pipeline
   (`vs_quad_rounded` / `fs_quad_rounded`, the zero-border reduction of
   `fs_quad`), and `quad_sdf_impl` skips the `sqrt` on interior points.
-  `BorderSolid` and `Gradient` stay on `General`; the on-device A/B for them
-  is still `[measure]` (see the verification limits in §7.22).
+  **Done (§7.24):** `BorderSolid` is its own `quads_bordered` pipeline
+  (`vs_quad_bordered` / `fs_quad_bordered`, sharing `quad_shape_color` with
+  `fs_quad`); `prepare_quads` routes `QuadClass::Bordered` there. `Gradient`
+  stays on `General` and is **deferred** on purpose (`gradient_color` cannot be
+  removed by a split; a `QuadClass::GradientFlat` + `fs_quad_gradient`
+  follow-up is planned and should land only when `qcg` from
+  `GPUI_FRAME_PROBE=repeat` justifies a fifth pipeline — see
+  `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md`). The on-device A/B for the
+  remaining `qcg` area is still `[measure]` (see the verification limits in
+  §7.22 and §7.24).
   **Instrumented:** `GPUI_FRAME_PROBE=repeat` (every 30 frames, or `repeat:N`)
   gives `probe_gpu` a distribution instead of one sample per window, and
   `probe_scene` splits `qc` into `qcr`/`qcb`/`qcg` so the branch that covers the
@@ -1877,10 +2155,19 @@ animations did not turn idle frames into late ones.
   buffer reuse, single `scene.batches()` collection per frame, no per-quad
   `Vec` in `subtract`, and the `GlobalParams`/`GammaParams` writes skipped when
   unchanged.
-- **Still `[measure]`:** a dynamic-offset instance binding in place of the
-  seven `create_bind_group` calls per frame
-  (`wgpu_renderer.rs:2636-2707`). This is a driver-side cost on a
-  GPU-fill-bound frame.
+- **Done (§7.24):** the per-frame `create_bind_group` calls are gone — one
+  `instance_data_bind_group` covers the whole instance buffer and each draw
+  addresses its range with absolute indexing (`first_instance = offset / stride`,
+  `instance_slot` rounds the offset up to `lcm(alignment, stride)`), plus one
+  cached `path_intermediate_bind_group`. The storage limit and the clamped
+  capacity are rounded **down** to a multiple of 4 so the whole-buffer binding
+  passes wgpu-core's `UnalignedEffectiveBufferBindingSizeForStorage` check
+  (`storage_instance_buffer_limit_rounds_down_to_binding_alignment`). A
+  dynamic-offset binding was the plan here and was **rejected**: in wgpu 30 a
+  binding group with `has_dynamic_offset` must declare a fixed binding size, so
+  a whole-buffer binding cannot be shifted by an offset. This is a driver-side
+  cost on a GPU-fill-bound frame, so it shows in `render=` / CPU profiles rather
+  than in `probe_gpu` — on-device numbers are still `[measure]`.
 
 **P2 — frame pipeline: two independent ceilings (section 7.2).**
 - **Measured:** the pacer is *not* capped at 60 Hz. The hardcoded
@@ -1946,7 +2233,35 @@ animations did not turn idle frames into late ones.
 - Run `adopt_server_metadata` without cloning the server list each frame.
   **Done.**
 - `Arc` config/theme globals; stop cloning `ClientConfig` every frame.
+  **Deferred (UI/platform):** `frames/main/render.rs:85-86` still deep-clones
+  `ClientConfig` and `Theme` per frame; both are owned GPUI globals set in
+  `client/app.rs:116-117` (`cx.set_global`). Recommended: introduce a
+  `SharedConfig(Arc<ClientConfig>)` global (derefs to `ClientConfig`, clone is
+  a refcount bump) and migrate the `cx.global_mut::<ClientConfig>()` callers
+  (~10 files) to `Arc::make_mut`; hold the theme as `Arc<Theme>` or replace it
+  only on `set_global(theme.scaled(..))`. This cannot be done from
+  config/net code without touching `app.rs` and `frames/**`.
 - Run `adopt_server_metadata` only on change; cache `net.statuses()` per frame.
+  **Net half done (§7.23):** `NetState` gained `metadata_revision` (bumped by
+  `set_metadata` only when the advertised metadata actually differs, by
+  `update_server`/`add_server`, and by `rename_server` only when a name toggles
+  between the `host:port` placeholder and a custom name) and
+  `status_revision()` for the cached `statuses() -> Arc<[ServerStatus]>`; a
+  reconnect that advertises identical metadata no longer bumps `revision`
+  either. `registration_requests()` returns a shared
+  `Arc<Vec<RegistrationRequest>>` snapshot instead of cloning every frame.
+  **UI half done (§7.24):** `MainView` holds `metadata_revision: Option<u64>`;
+  `frames/main/state.rs::adopt_server_metadata` captures
+  `let revision = net.metadata_revision()` at entry, returns when
+  `Some(revision)` already matches, runs the scan and stores the captured
+  (pre-scan) revision at the end. `frames/main/render.rs::render` hoists
+  `let statuses = net.statuses();` once before the overlay block and passes
+  `&statuses` to both `servers::settings_overlay` calls.
+  `frames/main/state.rs::sync_recovery` reads the shared
+  `net.registration_requests()` `Arc` instead of cloning the list.
+  The net side also uses derived `ServerMetadata` equality for the
+  no-change check and bumps `status_revision` under the `runtimes` lock in
+  `add_server` (§7.23).
 - Force an opaque Android root; drop the alpha-0 background from the Android
   theme path. **Done:** Android clamps the root fill to alpha 1; the theme file
   is left alone on desktop.
@@ -2143,9 +2458,22 @@ animations did not turn idle frames into late ones.
 - Windowed chat list and message list. **Done:** both use `ListState`, keep
   tail-following for new messages, and splice prepended history pages without
   moving the reader's viewport.
-- Still open: cap retained history per chat (e.g. keep the newest N pages, drop
-  pages far from the viewport) so memory stops growing even though per-frame
-  cost no longer does.
+- **Done (§7.23):** retained history is capped per chat at
+  `HISTORY_RETAINED_PAGES = 64` pages (`HISTORY_RETAINED_MESSAGES = 2048`
+  messages, `net.rs`). `store_history`, `store_message` and `load_chat_cache`
+  keep the newest window and drop the oldest entries;
+  `request_older_history` and `retry_history` refuse further pages at the cap,
+  so the pagination cursor (`messages.first().sent_at`) stays contiguous and
+  cannot cycle. `ChatHistoryStatus` gained `capped: bool` (`has_more` clears
+  at the cap); `retry_history` and `store_message` also clear a stale page
+  `error` at the cap so the footer never shows a dead «Повторить»
+  (`store_message` clears it unconditionally once the window is at the cap),
+  and a cap refusal in `request_older_history`/`retry_history` bumps the net
+  revision when the state actually changed, so the idle poll repaints the
+  footer even though the call returns `false`.
+  **UI follow-up done (§7.24):** `frames/chat/messages.rs::history_control`
+  paints «Показана последняя часть истории» when `history.capped` is set
+  instead of the «Начало истории» fallback.
 - Still open: revisit the dual-pane mount during the mobile slide (flat
   placeholder or cached snapshot).
 
@@ -2153,6 +2481,11 @@ animations did not turn idle frames into late ones.
 - Replace the three animated-canvas icons with small pre-rasterised images,
   keeping the hand-drawn sources in a generator; this removes the path pass
   without patching wgpu.
+  **Superseded (§7.24):** the client now draws every icon from the shared
+  vector `Icon` enum (`src/client/widgets/icons.rs`, 31 glyphs) on one 24×24
+  grid — no font glyphs, no Unicode symbols, no images. The per-glyph path is
+  still tessellated per frame; a cache keyed by `(Icon, size)` is the open
+  follow-up (see `docs/UI_KIT.md`).
 - Keep the current font fallback strategy: the tofu problem is solved by not
   relying on system glyphs for UI icons.
 - **Done:** chat photos and videos draw a cached 512 px thumbnail instead of
@@ -2171,17 +2504,20 @@ animations did not turn idle frames into late ones.
 
 | file | why it matters |
 | --- | --- |
-| `src/client/frames/main.rs`, `main/render.rs` | `MainView::render`: whole-window render, per-frame clones, transitions, constant-height mobile top bar |
-| `src/client/frames/main/state.rs`, `main/settings_actions.rs`, `main/chat_dialog_actions.rs` | server metadata/recovery sync, settings and theme-apply actions, chat dialog sync |
-| `src/client/frames/chat.rs`, `chat/messages.rs`, `chat/composer.rs`, `chat/attachments.rs` | active-chat frame, virtualized message list and caches, composer/upload ring, audio/media tiles |
+| `src/client/frames/main.rs`, `main/render.rs` | `MainView::render`: whole-window render, per-frame clones, transitions, constant-height mobile top bar, hoisted `net.statuses()` snapshot |
+| `src/client/frames/main/state.rs`, `main/settings_actions.rs`, `main/chat_dialog_actions.rs` | server metadata/recovery sync (`metadata_revision` gate, `registration_requests` snapshot), settings and theme-apply/preview/commit actions, chat dialog sync |
+| `src/client/frames/chat.rs`, `chat/messages.rs`, `chat/composer.rs`, `chat/attachments.rs` | active-chat frame, virtualized message list and caches, history-control cap hint, composer/upload ring, audio/media tiles |
 | `src/client/frames/chatlist.rs` | virtualized chat list, memoized subtitles and account identity |
-| `src/client/frames/menu.rs`, `menu/drawer.rs` | drawer shell, scrim, canvas arrow in `widgets/icons.rs` |
-| `src/client/frames/settings.rs`, `settings/page.rs`, `settings/theme.rs`, `settings/appearance.rs` | settings page (constant-width appear), theme editor rows and swatch cache, desktop-only background control |
-| `src/client/widgets/icons.rs` | shared hand-drawn `canvas` icons (back, more, pencil) |
+| `src/client/frames/menu.rs`, `menu/drawer.rs`, `menu/{rows,account,updates}.rs` | drawer shell, scrim, kit rows and vector icons |
+| `src/client/frames/settings.rs`, `settings/page.rs`, `settings/theme.rs`, `settings/appearance.rs` | settings pages (constant-width `Modal` appear), theme v2 editor rows/swatches/cached labels, preview/commit sliders, desktop-only background control |
+| `src/client/frames/settings/plugins.rs`, `settings/memory.rs` | plugins page (cached settings sections, `PluginHost` rows), memory page (`ListRow`/`Chip` cache tree) |
+| `src/client/widgets/kit/**` | `KitStyle` `Copy` snapshot, `Button`/`IconButton`/`Card`/`ListRow`/`Badge`/`Chip`/`SegmentedControl`/`Slider`/`SettingRow`/`Modal`/`ProgressBar`, thread-local slider drag state, handler helpers |
+| `src/client/widgets/icons.rs` | `Icon` enum (31 glyphs, `ALL` registry), `icon()` vector canvases on a 24×24 grid (`PathBuilder` + quads); non-icon canvases stay in their modules |
 | `src/client/widgets/text_input/field.rs` | `TextField` with `Copy` `FieldStyle`, caret id only when focused |
-| `src/client/theme.rs` | `HexColor` (hex text + cached `Rgba`) |
+| `src/client/theme.rs` | Theme v2: 32 semantic tokens, `ThemeStyle` (Calm/Glass/Compact), 5 presets, 7 accent families, semantic helpers, legacy derivation + stock migration, `HexColor` (hex text + cached `Rgba`) |
+| `docs/UI_KIT.md` | theme v2 / kit / icon contract, usage rules and UI frame-cost rules |
 | `src/client/animation.rs` | render-driven tween clock |
-| `src/client/net.rs`, `net/chats.rs`, `net/state.rs` | per-frame locks, `Arc` snapshots, `chat_subtitle` cache, history growth |
+| `src/client/net.rs`, `net/chats.rs`, `net/state.rs` | per-frame locks, `Arc` snapshots, `chat_subtitle` cache, history cap |
 | `src/client/avatar.rs`, `path_cache.rs` | avatar/file TTL caching |
 | `src/client/net/stream.rs` | loopback Range server for progressive video |
 | `src/client/net/cache.rs` | sharded cache paths, startup scan and the memory tree |
@@ -2190,13 +2526,13 @@ animations did not turn idle frames into late ones.
 | `src/client/app.rs`, `mobile.rs` | Android startup, window options |
 | `android/app/src/main/java/dev/gpui/mobile/GpuiActivity.java` | install intent, video frame/duration JNI helpers |
 | `android/app/src/main/java/dev/gpui/mobile/GpuiInputActivity.java` | IME inset measurement, input proxy |
-| `themes/Tamuco_Dark.json` | alpha-0 window background |
+| `themes/default.json` (runtime, gitignored) | theme file on disk; the legacy stock palette is migrated once by `Theme::load_or_create` |
 | gpui-mobile `src/android/frame_source.rs` | demand + vsync pacing |
 | gpui-mobile `src/frame_pacer.rs` | one-frame-per-vsync policy, adopted refresh interval |
 | gpui-mobile `src/frame_report.rs` | per-frame tick/gap summary the renderer cannot see |
 | gpui-mobile `src/android/window.rs` | surface creation, Mailbox, draw |
 | gpui-pre-wgpu `src/wgpu_renderer.rs` | MSAA, path pass, bind groups, present |
-| `vendor/gpui-pre-wgpu/src/wgpu_renderer.rs` | vendored renderer with configurable direct paths, `FrameScratch`, `PassState` dedupe, rounded pipeline routing |
-| `vendor/gpui-pre-wgpu/src/shaders.wgsl` | `vs_quad_rounded` / `fs_quad_rounded`, `quad_sdf_impl` fast path, `textureSampleLevel(..., 0.0)` |
-| `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` | exact diff against upstream 0.3.12 |
+| `vendor/gpui-pre-wgpu/src/wgpu_renderer.rs` | vendored renderer with configurable direct paths, `FrameScratch`, `PassState` dedupe, rounded/bordered pipeline routing, one instance bind group with absolute indexing |
+| `vendor/gpui-pre-wgpu/src/shaders.wgsl` | `vs_quad_rounded` / `fs_quad_rounded`, `vs_quad_bordered` / `fs_quad_bordered`, shared `quad_shape_color`, `quad_sdf_impl` fast path, `textureSampleLevel(..., 0.0)` |
+| `vendor/gpui-pre-wgpu/TAMUCO_PATCHES.md` | exact diff against upstream 0.3.12 (rounded + bordered pipelines, instance bind group, probes) |
 | gpui-pre `src/text_system/line_layout.rs` | text cache |

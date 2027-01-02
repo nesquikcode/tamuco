@@ -23,6 +23,7 @@ use uuid::Uuid;
 
 use crate::client::config::{ProfileConfig, ServerConfig};
 use crate::client::state::ServerStatus;
+use crate::protocol::MAX_CHAT_HISTORY_MESSAGES;
 use crate::protocol::chat::{
     Attachments, ChatPermissions, ClientChat, ClientChatMember, ClientMessage, SizedContent,
     TextFormatting,
@@ -78,6 +79,16 @@ const REGISTRATION_POLL_INTERVAL: Duration = Duration::from_millis(250);
 /// Newest messages kept in a chat's local cache file. Older pages stay on the
 /// server and are fetched again when the user scrolls up.
 const CHAT_CACHE_MESSAGES_LIMIT: usize = 300;
+
+/// History pages kept in memory per chat, newest first. Older pages stay on
+/// the server; once the cap is reached no further older page is requested, so
+/// a long scroll-up session cannot grow memory without bound.
+const HISTORY_RETAINED_PAGES: usize = 64;
+
+/// Messages kept in memory per chat: [`HISTORY_RETAINED_PAGES`] pages of at
+/// most `MAX_CHAT_HISTORY_MESSAGES` (2048 at the current protocol page size).
+const HISTORY_RETAINED_MESSAGES: usize =
+    HISTORY_RETAINED_PAGES * MAX_CHAT_HISTORY_MESSAGES as usize;
 
 /// Plugin pushes waiting for the UI. Beyond this the oldest push is dropped so
 /// a plugin that never gets drained cannot grow the queue without bound.
@@ -225,8 +236,16 @@ struct HistoryRequest {
 pub struct ChatHistoryStatus {
     pub loaded: bool,
     pub loading: bool,
+    /// Older pages exist on the server and can still be requested. Cleared
+    /// once the local retention cap is reached, so the view does not offer a
+    /// load-more control that would only drop the fetched page again.
     pub has_more: bool,
     pub error: Option<String>,
+    /// The retained history hit [`HISTORY_RETAINED_MESSAGES`], either because
+    /// an older page was trimmed or because the next page would not fit. The
+    /// view can show that only the newest part of the history is loaded
+    /// instead of "beginning of history".
+    pub capped: bool,
 }
 
 /// One plugin payload pushed by a server, waiting for the UI to drain it.
@@ -291,8 +310,9 @@ pub struct NetState {
     chat_update_errors: Mutex<HashMap<(usize, Uuid), String>>,
     /// Messages the server explicitly rejected.
     rejected: Mutex<Vec<RejectedMessage>>,
-    /// Servers waiting for a first-connection recovery password.
-    registration: Mutex<Vec<RegistrationRequest>>,
+    /// Servers waiting for a first-connection recovery password. Shared as an
+    /// `Arc` snapshot because the UI reads it every frame.
+    registration: Mutex<Arc<Vec<RegistrationRequest>>>,
     /// Password typed in the UI, consumed by the server worker.
     recovery_submissions: Mutex<HashMap<usize, String>>,
     /// Downloaded files live in `cache/AA/BB/<sha256>` next to the config.
@@ -328,4 +348,12 @@ pub struct NetState {
     /// paints, so an idle poll can skip rendering when nothing changed
     /// (`MainView::refresh_statuses`).
     revision: AtomicU64,
+    /// Cached status snapshot keyed by `status_revision`, so repeated
+    /// `statuses()` reads within a frame share one allocation.
+    statuses_cache: Mutex<Option<(u64, Arc<[ServerStatus]>)>>,
+    /// Bumped whenever a server status changes.
+    status_revision: AtomicU64,
+    /// Bumped whenever server metadata (or the server list) changes, so the
+    /// UI can skip `adopt_server_metadata` while nothing moved.
+    metadata_revision: AtomicU64,
 }

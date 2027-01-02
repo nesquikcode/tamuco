@@ -133,11 +133,30 @@ impl NetState {
             return false;
         }
 
-        let Some(before) = self
-            .messages(server_index, chat)
-            .first()
-            .map(|message| message.sent_at)
-        else {
+        let messages = self.messages(server_index, chat);
+        // At the retention cap an older page would have to be dropped again
+        // immediately; refuse instead of cycling the network and the cursor.
+        if messages.len() >= HISTORY_RETAINED_MESSAGES {
+            let changed = {
+                let mut states = self.history_states.lock().unwrap();
+                match states.get_mut(&(server_index, chat)) {
+                    Some(state) => {
+                        let changed = state.has_more || !state.capped;
+                        state.has_more = false;
+                        state.capped = true;
+                        changed
+                    }
+                    None => false,
+                }
+            };
+            if changed {
+                // The refusal changed what the footer paints; bump so the
+                // idle revision poll picks it up without a caller notify.
+                self.bump_revision();
+            }
+            return false;
+        }
+        let Some(before) = messages.first().map(|message| message.sent_at) else {
             return false;
         };
         self.enqueue_history(server_index, chat, Some(before))
@@ -146,17 +165,37 @@ impl NetState {
     /// Retries the last failed page, or starts from the newest page when
     /// nothing was loaded.
     pub fn retry_history(&self, server_index: usize, chat: Uuid) -> bool {
-        {
+        let at_cap = self.messages(server_index, chat).len() >= HISTORY_RETAINED_MESSAGES;
+        let (changed, request_older) = {
             let mut states = self.history_states.lock().unwrap();
             let state = states.entry((server_index, chat)).or_default();
             if state.loading {
                 return false;
             }
-            state.error = None;
-            if state.loaded && state.has_more {
-                drop(states);
-                return self.request_older_history(server_index, chat);
+            // Clear the error even at the cap: `history_footer` prioritizes
+            // Failed over Capped, so leaving it behind would keep a "retry"
+            // control whose click is a no-op.
+            let error_cleared = state.error.take().is_some();
+            if at_cap {
+                let flags_changed = state.has_more || !state.capped;
+                state.has_more = false;
+                state.capped = true;
+                (error_cleared || flags_changed, false)
+            } else {
+                (error_cleared, state.loaded && state.has_more)
             }
+        };
+        if changed {
+            // A refusal at the cap returned `false`, so the caller may skip
+            // `cx.notify()`; bump so the idle revision poll repaints the
+            // cleared footer.
+            self.bump_revision();
+        }
+        if at_cap {
+            return false;
+        }
+        if request_older {
+            return self.request_older_history(server_index, chat);
         }
 
         let has_messages = !self.messages(server_index, chat).is_empty();
@@ -206,7 +245,7 @@ impl NetState {
         has_more: bool,
     ) {
         let mut auto_download: Vec<(usize, Arc<[Attachments]>)> = Vec::new();
-        {
+        let (retained, dropped) = {
             let mut messages = self.chat_messages.lock().unwrap();
             let list = messages.entry((server_index, chat)).or_default();
             let list = Arc::make_mut(list);
@@ -220,7 +259,9 @@ impl NetState {
                 }
             }
             list.sort_by_key(|message| message.sent_at);
-        }
+            let dropped = trim_retained_history(list, HISTORY_RETAINED_MESSAGES);
+            (list.len(), dropped)
+        };
         // Automatic downloads stage files, so they run after the message
         // store releases its lock.
         for (server_index, attachments) in auto_download {
@@ -235,7 +276,12 @@ impl NetState {
         let state = states.entry((server_index, chat)).or_default();
         state.loaded = true;
         state.loading = false;
-        state.has_more = has_more;
+        // Once the cap is reached, older pages can no longer be retained:
+        // stop offering them and remember that the history was truncated at
+        // the newest retained window rather than at the real beginning.
+        let at_cap = retained >= HISTORY_RETAINED_MESSAGES;
+        state.has_more = has_more && !at_cap;
+        state.capped = dropped > 0 || (at_cap && has_more);
         state.error = None;
         drop(states);
         self.save_chat_messages(server_index, chat);
@@ -726,7 +772,7 @@ impl NetState {
         self.auto_download_attachments(server_index, &message.attachments);
         let chat = message.chat_uuid;
         let preview = message.clone();
-        {
+        let (retained, dropped) = {
             let mut messages = self.chat_messages.lock().unwrap();
             let list = messages.entry((server_index, chat)).or_default();
             let list = Arc::make_mut(list);
@@ -742,6 +788,27 @@ impl NetState {
 
             list.push(message);
             list.sort_by_key(|message| message.sent_at);
+            let dropped = trim_retained_history(list, HISTORY_RETAINED_MESSAGES);
+            (list.len(), dropped)
+        };
+        if dropped > 0 || retained >= HISTORY_RETAINED_MESSAGES {
+            // The retained window is full: a live message evicted the oldest
+            // entries (or filled the window), so the history starts at the
+            // cap now. A chat that never opened its history has no state
+            // entry yet, so create one instead of dropping the flags.
+            let mut states = self.history_states.lock().unwrap();
+            let state = states.entry((server_index, chat)).or_default();
+            // A late `fail_history` can arrive after the window filled and
+            // `has_more` was already cleared; clear the stale error at the
+            // cap regardless so the footer cannot stay on Failed.
+            state.error = None;
+            if dropped > 0 {
+                state.capped = true;
+                state.has_more = false;
+            } else if state.has_more {
+                state.has_more = false;
+                state.capped = true;
+            }
         }
         self.store_preview(server_index, preview);
         self.save_chat_messages(server_index, chat);
@@ -866,6 +933,23 @@ impl NetState {
         });
         self.bump_revision();
     }
+}
+
+/// Drops the oldest messages so `messages` keeps at most `limit` entries.
+///
+/// `messages` is sorted by `sent_at`, so the removed prefix is always the
+/// oldest part of the retained window. Returns how many entries were dropped.
+/// The caller updates the history state (cap flags) from that count; the
+/// pagination cursor stays `messages.first().sent_at`, which after a trim is
+/// the oldest retained message and therefore still contiguous with the
+/// server's older pages.
+pub(super) fn trim_retained_history(messages: &mut Vec<ClientMessage>, limit: usize) -> usize {
+    if messages.len() <= limit {
+        return 0;
+    }
+    let excess = messages.len() - limit;
+    messages.drain(..excess);
+    excess
 }
 
 /// Whether a locally known chat is the one a pending creation is about.

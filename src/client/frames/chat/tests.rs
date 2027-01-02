@@ -8,8 +8,8 @@ use super::attachments::{
     media_only,
 };
 use super::messages::{
-    MESSAGE_GROUP_WINDOW_MS, ROW_ID_CACHE_CAPACITY, RowIdKind, TimePlacement,
-    WRAPPED_WIDTH_CACHE_CAPACITY, WrappedText, WrappedWidthCache, WrappedWidthKey,
+    HistoryFooter, MESSAGE_GROUP_WINDOW_MS, ROW_ID_CACHE_CAPACITY, RowIdKind, TimePlacement,
+    WRAPPED_WIDTH_CACHE_CAPACITY, WrappedText, WrappedWidthCache, WrappedWidthKey, history_footer,
     message_time_label, row_element_id, row_id_cache_len, starts_message_group, time_placement,
 };
 use super::*;
@@ -598,5 +598,56 @@ fn message_time_label_is_memoized_consistently() {
     assert_eq!(
         message_time_label(1_700_000_000_000).as_str(),
         first.as_str()
+    );
+}
+
+fn history_status(
+    loaded: bool,
+    loading: bool,
+    has_more: bool,
+    capped: bool,
+    error: Option<&str>,
+) -> ChatHistoryStatus {
+    ChatHistoryStatus {
+        loaded,
+        loading,
+        has_more,
+        error: error.map(str::to_owned),
+        capped,
+    }
+}
+
+#[test]
+fn capped_history_shows_its_own_hint_instead_of_the_start() {
+    // A loaded history that hit the retention cap must not claim it starts at
+    // the beginning of the conversation.
+    let capped = history_status(true, false, false, true, None);
+    assert_eq!(history_footer(&capped), HistoryFooter::Capped);
+
+    let start = history_status(true, false, false, false, None);
+    assert_eq!(history_footer(&start), HistoryFooter::Start);
+}
+
+#[test]
+fn history_footer_priority_keeps_controls_over_the_capped_hint() {
+    // Loading and errors win over everything else.
+    assert_eq!(
+        history_footer(&history_status(false, true, true, false, Some("boom"))),
+        HistoryFooter::Loading
+    );
+    assert_eq!(
+        history_footer(&history_status(true, false, true, true, Some("boom"))),
+        HistoryFooter::Failed
+    );
+    // Older pages can still be requested, so the load-more control stays even
+    // at the cap.
+    assert_eq!(
+        history_footer(&history_status(true, false, true, true, None)),
+        HistoryFooter::HasMore
+    );
+    // An empty, unloaded status renders no footer at all.
+    assert_eq!(
+        history_footer(&history_status(false, false, false, false, None)),
+        HistoryFooter::Nothing
     );
 }

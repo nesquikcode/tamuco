@@ -5,8 +5,8 @@ use super::*;
 
 use gpui::{
     ClickEvent, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit,
-    PinchEvent, Rgba, ScrollEvent, StyledImage, TouchDragEvent, WeakEntity, Window, canvas, div,
-    img, prelude::*, px,
+    PinchEvent, ScrollEvent, StyledImage, TouchDragEvent, WeakEntity, Window, canvas, div, img,
+    prelude::*, px,
 };
 
 use crate::client::frames::main::MainView;
@@ -173,8 +173,8 @@ pub fn render(
                 .top(px(media_top - frame_top))
                 .w(px(media_width))
                 .h(px(media_height))
-                .rounded(px(theme.metrics.corner_radius))
-                .bg(gpui::black()),
+                .rounded(px(theme.radius()))
+                .bg(scrim(theme, 1.0)),
         );
 
     if let Some(image) = image {
@@ -190,9 +190,7 @@ pub fn render(
                 // outside the clip and no longer matter. A twist preview has
                 // black corners, so it is never rounded.
                 .when(zoom <= 1.001 && !rotating, |element| {
-                    element
-                        .rounded(px(theme.metrics.corner_radius))
-                        .overflow_hidden()
+                    element.rounded(px(theme.radius())).overflow_hidden()
                 })
                 .child(img(image).object_fit(ObjectFit::Contain).size_full()),
         );
@@ -274,9 +272,9 @@ pub fn render(
                 .bottom(px(0.0))
                 .px(px(theme.metrics.small_spacing))
                 .py(px(theme.metrics.small_spacing))
-                .bg(with_alpha(gpui::black().into(), 0.6))
+                .bg(scrim(theme, 0.6))
                 .text_size(px(theme.metrics.small_font_size))
-                .text_color(theme.colors.text_primary.rgba())
+                .text_color(scrim_ink(theme, 0.6))
                 .child(label),
         );
     }
@@ -331,12 +329,7 @@ pub fn render(
         .left(px(0.0))
         .size_full()
         .occlude()
-        .bg(Rgba {
-            r: 0.0,
-            g: 0.0,
-            b: 0.0,
-            a: 0.90 * appear,
-        })
+        .bg(scrim(theme, 0.90 * appear))
         .on_click(cx.listener(|view, _: &ClickEvent, window, cx| {
             view.close_media_viewer(window, cx);
         }))

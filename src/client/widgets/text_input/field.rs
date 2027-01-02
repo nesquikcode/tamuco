@@ -86,8 +86,10 @@ struct FieldStyle {
     text_muted: Rgba,
     selected: Rgba,
     input: Rgba,
-    accent: Rgba,
-    divider: Rgba,
+    /// Focus outline, from the semantic `focus_ring` token.
+    focus_ring: Rgba,
+    /// Resting outline of a filled field, style-aware through [`Theme::border`].
+    border: Rgba,
 }
 
 impl FieldStyle {
@@ -97,8 +99,8 @@ impl FieldStyle {
             text_muted: theme.colors.text_muted.rgba(),
             selected: theme.colors.selected.rgba(),
             input: theme.colors.input.rgba(),
-            accent: theme.colors.accent.rgba(),
-            divider: theme.colors.divider.rgba(),
+            focus_ring: theme.focus_ring(),
+            border: theme.border(),
         }
     }
 }
@@ -344,14 +346,14 @@ impl RenderOnce for TextField {
         let background = if bare { rgba(0x00000000) } else { style.input };
         let outline = if bare {
             if focused {
-                style.accent
+                style.focus_ring
             } else {
                 rgba(0x00000000)
             }
         } else if focused {
-            style.accent
+            style.focus_ring
         } else {
-            style.divider
+            style.border
         };
 
         let mut field = div()

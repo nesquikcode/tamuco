@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui::{Div, ListState, Rgba, SharedString, WeakEntity, canvas, div, list, prelude::*, px};
+use gpui::{Div, ListState, SharedString, WeakEntity, canvas, div, list, prelude::*, px};
 use uuid::Uuid;
 
 use crate::client::avatar;
@@ -12,6 +12,8 @@ use crate::client::frames::main::{MainView, drawer_width, register_drawer_gestur
 use crate::client::layout::Layout;
 use crate::client::net::NetState;
 use crate::client::theme::Theme;
+use crate::client::widgets::icons::{Icon, icon};
+use crate::client::widgets::kit::KitStyle;
 use crate::protocol::chat::ClientChat;
 
 pub fn render(
@@ -76,6 +78,8 @@ fn panel(
     list_state: &ListState,
     view: &WeakEntity<MainView>,
 ) -> Div {
+    let kit = KitStyle::from_theme(theme);
+
     // Only the rows inside the viewport are built. The list keeps the scroll
     // position while mobile unmounts the whole chat list behind the chat pane.
     let rows: gpui::AnyElement = if chats.is_empty() {
@@ -86,12 +90,12 @@ fn panel(
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(theme.metrics.small_spacing))
-            .px(px(theme.metrics.spacing))
+            .gap(px(kit.small_spacing))
+            .px(px(kit.spacing))
             .child(
                 div()
-                    .text_color(theme.colors.text_secondary.rgba())
-                    .text_size(px(theme.metrics.font_size))
+                    .text_color(kit.text_secondary)
+                    .text_size(px(kit.font_size))
                     .child(empty_hint()),
             )
             .into_any_element()
@@ -110,15 +114,16 @@ fn panel(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(theme.metrics.spacing))
-                .px(px(theme.metrics.spacing))
-                .py(px(theme.metrics.small_spacing / 2.0 + 2.0))
-                // The panel behind the list already paints `chat_list`, so a
-                // row only has to paint the selected one: a full-width fill
-                // per visible row was 19 screens' worth of overdraw over the
-                // panel colour, and the hover style still covers the rest.
-                .when(is_active, |row| row.bg(theme.colors.selected.rgba()))
-                .hover(|style| style.bg(theme.colors.hover.rgba()))
+                .gap(px(kit.spacing))
+                .px(px(kit.spacing))
+                .py(px(kit.small_spacing / 2.0 + 2.0))
+                // The panel behind the list already paints the surface
+                // colour, so a row only has to paint the selected one: a
+                // full-width fill per visible row was 19 screens' worth of
+                // overdraw over the panel colour, and the hover style still
+                // covers the rest.
+                .when(is_active, |row| row.bg(kit.selected))
+                .hover(move |style| style.bg(kit.hover))
                 .on_click(view_listener(
                     &view,
                     move |view, _: &gpui::ClickEvent, window, cx| {
@@ -140,15 +145,15 @@ fn panel(
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(theme.metrics.font_size))
-                                .text_color(theme.colors.text_primary.rgba())
+                                .text_size(px(kit.font_size))
+                                .text_color(kit.text_primary)
                                 .truncate()
                                 .child(chat.name.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(theme.metrics.small_font_size))
-                                .text_color(theme.colors.text_muted.rgba())
+                                .text_size(px(kit.small_font_size))
+                                .text_color(kit.text_muted)
                                 .truncate()
                                 .child(subtitle(chat, server_index, net.as_ref())),
                         ),
@@ -168,7 +173,7 @@ fn panel(
         .flex_shrink_0()
         .w(px(width))
         .h_full()
-        .bg(theme.colors.chat_list.rgba())
+        .bg(kit.panel)
         // A border is painted as a second quad over the whole element with
         // `border_widths`, so `border_r_1()` on this panel was another
         // full-height quad for a 1 px line. An absolutely positioned line
@@ -181,7 +186,7 @@ fn panel(
                     .right(px(0.0))
                     .w(px(1.0))
                     .h_full()
-                    .bg(theme.colors.divider.rgba()),
+                    .bg(kit.border),
             )
         })
         .child(rows)
@@ -193,8 +198,8 @@ fn panel(
             div()
                 .flex()
                 .items_center()
-                .px(px(theme.metrics.spacing))
-                .pb(px(theme.metrics.spacing))
+                .px(px(kit.spacing))
+                .pb(px(kit.spacing))
                 .when(!config.servers.is_empty(), |this| {
                     this.child(
                         div()
@@ -205,10 +210,10 @@ fn panel(
                             .justify_center()
                             .size(px(52.0))
                             .rounded_full()
-                            .bg(theme.colors.accent.rgba())
-                            .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+                            .bg(kit.accent)
+                            .hover(move |style| style.bg(kit.accent_hover))
                             .on_click(view_listener(&view, MainView::open_chat_dialog))
-                            .child(plus_icon(30.0, theme.colors.text_primary.rgba())),
+                            .child(icon(Icon::Plus, kit.on_accent, 30.0)),
                     )
                 }),
         );
@@ -248,41 +253,6 @@ fn panel(
 
 fn empty_hint() -> &'static str {
     "Chats will appear here after connecting"
-}
-
-/// Hand-drawn "+" for the create-chat button. A text glyph sits on the font's
-/// line box, which left it visibly high inside the circle on Android; two
-/// centered bars are optically exact on every platform.
-fn plus_icon(size: f32, color: Rgba) -> Div {
-    let thickness = (size * 0.13).max(2.0);
-    let length = size * 0.8;
-    let bar_offset = (size - length) / 2.0;
-    let cross_offset = (size - thickness) / 2.0;
-
-    div()
-        .flex_shrink_0()
-        .relative()
-        .size(px(size))
-        .child(
-            div()
-                .absolute()
-                .left(px(bar_offset))
-                .top(px(cross_offset))
-                .w(px(length))
-                .h(px(thickness))
-                .rounded(px(thickness / 2.0))
-                .bg(color),
-        )
-        .child(
-            div()
-                .absolute()
-                .left(px(cross_offset))
-                .top(px(bar_offset))
-                .w(px(thickness))
-                .h(px(length))
-                .rounded(px(thickness / 2.0))
-                .bg(color),
-        )
 }
 
 fn active_server_index(config: &ClientConfig, server_index: Option<usize>) -> Option<usize> {
