@@ -143,8 +143,23 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # `cargo install cargo-ndk --locked` compiles the tool on every run
+      # (tens of seconds). The binary is keyed by its pinned version, so a
+      # cache hit is always the version this workflow would install.
+      - name: Cache cargo-ndk
+        id: cargo-ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-ndk
+          key: cargo-ndk-${{ runner.os }}-4.1.2
+
+      # `--force` is required even on a cache miss: Swatinem/rust-cache above
+      # caches ~/.cargo/bin (cache-bin defaults to true) and can restore a
+      # cargo-ndk from an earlier run, in which case a plain `cargo install`
+      # aborts with "binary `cargo-ndk` already exists in destination".
       - name: Install cargo-ndk
-        run: cargo install cargo-ndk --locked
+        if: steps.cargo-ndk-cache.outputs.cache-hit != 'true'
+        run: cargo install cargo-ndk --version 4.1.2 --locked --force
 
       - name: Install SDK packages (NDK 27, build-tools 34)
         run: |
