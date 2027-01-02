@@ -8,9 +8,9 @@ use crate::client::theme::Theme;
 use crate::client::widgets::button::top_bar_button;
 #[cfg(not(target_os = "android"))]
 use crate::client::widgets::button::top_bar_icon_button;
-#[cfg(not(target_os = "android"))]
-use crate::client::widgets::icons::Icon;
-use crate::client::widgets::icons::icon;
+// `Icon` is used on every target: the window-control buttons are desktop-only,
+// but the menu button next to the title is part of the common bar.
+use crate::client::widgets::icons::{Icon, icon};
 
 /// Hand-drawn top bar: a drag region on the left, window controls on the
 /// right. Compact mode is one of the window control buttons (desktop only).

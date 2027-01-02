@@ -18,8 +18,11 @@ use crate::client::frames::main::{
 use crate::client::theme::{Theme, ThemeStyle};
 use crate::client::widgets::kit::{
     Button, ButtonSize, ButtonVariant, Card, Chip, KitStyle, ListRow, SectionHeader,
-    SegmentedControl, SettingRow, Slider, change_handler, commit_handler, slider_change,
+    SegmentedControl, Slider, change_handler, commit_handler, slider_change,
 };
+// Only the desktop-only window background section uses `SettingRow`.
+#[cfg(feature = "desktop")]
+use crate::client::widgets::kit::SettingRow;
 use crate::client::widgets::text_input::TextField;
 
 use super::theme::ThemeEditDraft;
