@@ -1,6 +1,7 @@
 //! Appearance settings body built from the UI kit: preset cards, style
-//! selector, accent palette, metric sliders, the desktop-only window
-//! background control and the grouped hex color editor.
+//! selector, Glass sliders (opacity and matte), accent palette, metric
+//! sliders, the desktop-only window background control and the grouped hex
+//! color editor.
 //!
 //! Everything rendered here comes from cached draft data (labels, ids,
 //! swatches, slider value strings, info-card values) and one [`KitStyle`]
@@ -17,26 +18,46 @@ use crate::client::frames::main::{
 };
 use crate::client::theme::{Theme, ThemeStyle};
 use crate::client::widgets::kit::{
-    Button, ButtonSize, ButtonVariant, Card, Chip, KitStyle, ListRow, SectionHeader,
+    Button, ButtonSize, ButtonVariant, Card, Chip, KitStyle, LabelAlign, ListRow, SectionHeader,
     SegmentedControl, Slider, change_handler, commit_handler, slider_change,
 };
-// Only the desktop-only window background section uses `SettingRow`.
-#[cfg(feature = "desktop")]
-use crate::client::widgets::kit::SettingRow;
 use crate::client::widgets::text_input::TextField;
 
 use super::theme::ThemeEditDraft;
 
+/// Static width of one tile in the two-column option grid (presets, accents).
+///
+/// Derived only from the modal's inner content width and the (frozen) tile
+/// gap, never from a label, description or selection state, so every tile has
+/// the same width and the grid keeps two left-aligned columns for the whole
+/// edit session.
+fn grid_column_width(content_width: f32, gap: f32) -> f32 {
+    ((content_width - gap) / 2.0).floor().max(1.0)
+}
+
 /// Builds the Appearance page. The body scrolls with the modal panel.
+///
+/// `content_width` is the inner width of the modal panel (panel width minus
+/// the panel padding and border); the option grid derives its static tile
+/// widths from it. The kit snapshot keeps the layout metrics captured when
+/// the theme editor opened (see [`ThemeEditDraft::freeze_layout`]), so
+/// dragging the density or font slider previews the live theme elsewhere but
+/// never reflows this page under the finger.
 pub(super) fn appearance_body(
     config: &ClientConfig,
     theme: &Theme,
     edit: Option<&ThemeEditDraft>,
+    content_width: f32,
     cx: &mut Context<MainView>,
 ) -> AnyElement {
     // One token snapshot for the whole page: every kit widget reuses it
-    // instead of re-reading the theme's color strings.
-    let kit = KitStyle::from_theme(theme);
+    // instead of re-reading the theme's color strings. Colors and radius stay
+    // live; spacing and font metrics are frozen while editing.
+    let live_kit = KitStyle::from_theme(theme);
+    let kit = edit
+        .map(|draft| draft.freeze_layout(live_kit))
+        .unwrap_or(live_kit);
+    let tile_width = grid_column_width(content_width, kit.small_spacing);
 
     let mut body = div()
         .flex()
@@ -46,9 +67,15 @@ pub(super) fn appearance_body(
 
     if let Some(edit) = edit {
         body = body
-            .child(presets_section(kit, edit, cx))
-            .child(style_section(kit, edit, cx))
-            .child(accent_section(kit, edit, cx))
+            .child(presets_section(kit, edit, tile_width, cx))
+            .child(style_section(kit, edit, cx));
+        // Glass-only parameters: panel opacity and matte approximation. Other
+        // styles neutralize them, so the sliders only appear for Glass.
+        if edit.theme().style == ThemeStyle::Glass {
+            body = body.child(glass_section(kit, edit, cx));
+        }
+        body = body
+            .child(accent_section(kit, edit, tile_width, cx))
             .child(metrics_section(kit, edit, cx));
 
         #[cfg(feature = "desktop")]
@@ -112,8 +139,16 @@ fn info_row(label: &'static str, value: SharedString, kit: KitStyle) -> Div {
         )
 }
 
-/// Preset palette cards with preview swatches.
-fn presets_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainView>) -> Div {
+/// Preset palette cards with preview swatches. The cards form an equal-width
+/// two-column grid (`tile_width` is static, see [`grid_column_width`]) with
+/// left-aligned content and symmetric horizontal padding; descriptions wrap
+/// inside the card instead of widening it.
+fn presets_section(
+    kit: KitStyle,
+    edit: &ThemeEditDraft,
+    tile_width: f32,
+    cx: &mut Context<MainView>,
+) -> Div {
     let mut row = div().flex().flex_wrap().gap(px(kit.small_spacing));
 
     for preset in &edit.presets {
@@ -135,6 +170,7 @@ fn presets_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVi
 
         row = row.child(
             Card::with_kit(preset.id.clone(), kit)
+                .width(tile_width)
                 .selected(selected)
                 .padding(kit.small_spacing + 2.0)
                 .gap(4.0)
@@ -168,19 +204,22 @@ fn presets_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVi
         .child(row)
 }
 
-/// Style selector: Calm / Glass / Compact.
+/// Style selector: Calm / Glass / Compact. Equal-width segments with
+/// left-aligned labels and symmetric horizontal padding.
 fn style_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainView>) -> Div {
     let current = edit.theme().style;
     let mut control = SegmentedControl::with_kit("theme-style", kit, current);
     for style in ThemeStyle::ALL {
         control = control.option(style, style.label_ru());
     }
-    let control = control.on_select(change_handler(
-        cx,
-        |view, style: ThemeStyle, _window, cx| {
-            view.apply_theme_style(style, cx);
-        },
-    ));
+    let control = control
+        .label_align(LabelAlign::Start)
+        .on_select(change_handler(
+            cx,
+            |view, style: ThemeStyle, _window, cx| {
+                view.apply_theme_style(style, cx);
+            },
+        ));
 
     div()
         .flex()
@@ -196,8 +235,62 @@ fn style_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainView
         )
 }
 
-/// Accent palette chips.
-fn accent_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainView>) -> Div {
+/// Glass parameters: panel opacity ("Прозрачность") and the matte/frosted
+/// approximation ("Матовость"). Both are theme tokens; the renderer has no
+/// backdrop blur, so matte is a milky tint plus a lighter border sheen. While
+/// dragging, the theme is previewed live; the file is saved once on release.
+fn glass_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainView>) -> Div {
+    // Fixed width for the value text ("40 %" .. "100 %"), so growing digits
+    // never shift the header row of a slider.
+    let value_width = (kit.small_font_size * 4.0).max(48.0);
+    let sliders = div()
+        .flex()
+        .flex_col()
+        .gap(px(kit.spacing))
+        .child(
+            Slider::with_kit("theme-glass-opacity", kit, edit.glass_opacity_fraction())
+                .title("Прозрачность")
+                .value_label(edit.glass_opacity_label.clone())
+                .value_width(value_width)
+                .on_change(slider_change(cx, |view, fraction, _window, cx| {
+                    view.set_theme_glass_opacity(fraction, cx);
+                }))
+                .on_commit(commit_handler(cx, |view, _window, cx| {
+                    view.commit_theme_edit(cx);
+                })),
+        )
+        .child(
+            Slider::with_kit("theme-glass-matte", kit, edit.glass_matte_fraction())
+                .title("Матовость")
+                .value_label(edit.glass_matte_label.clone())
+                .value_width(value_width)
+                .on_change(slider_change(cx, |view, fraction, _window, cx| {
+                    view.set_theme_glass_matte(fraction, cx);
+                }))
+                .on_commit(commit_handler(cx, |view, _window, cx| {
+                    view.commit_theme_edit(cx);
+                })),
+        );
+
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(kit.small_spacing))
+        .child(SectionHeader::with_kit(kit, "Стекло").description(
+            "Прозрачность панелей и матовая «дымка»: оттенок, светлые границы и мягкая тень. \
+                 Фон не размывается.",
+        ))
+        .child(sliders)
+}
+
+/// Accent palette chips on the same two-column grid as the preset cards:
+/// equal static width, left-aligned swatch and label, symmetric padding.
+fn accent_section(
+    kit: KitStyle,
+    edit: &ThemeEditDraft,
+    tile_width: f32,
+    cx: &mut Context<MainView>,
+) -> Div {
     let selected_accent = edit.selected_accent();
     let mut row = div().flex().flex_wrap().gap(px(kit.small_spacing));
     for accent in &edit.accents {
@@ -205,6 +298,7 @@ fn accent_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVie
         let selected = selected_accent == Some(choice);
         row = row.child(
             Chip::with_kit(accent.id.clone(), kit, accent.label.clone())
+                .width(tile_width)
                 .swatch(accent.swatch)
                 .selected(selected)
                 .on_click(cx.listener(move |view, _: &ClickEvent, _window, cx| {
@@ -228,6 +322,9 @@ fn accent_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVie
 /// Radius, density and font size sliders stored in the theme metrics. While
 /// dragging, the theme is previewed live; the file is saved once on release.
 fn metrics_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainView>) -> Div {
+    // Fixed width for the value text ("12 px" .. "100 px"), so growing digits
+    // never shift the header row of a slider.
+    let value_width = (kit.small_font_size * 4.0).max(48.0);
     let sliders = div()
         .flex()
         .flex_col()
@@ -236,6 +333,7 @@ fn metrics_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVi
             Slider::with_kit("theme-radius", kit, edit.radius_fraction())
                 .title("Скругление")
                 .value_label(edit.radius_label.clone())
+                .value_width(value_width)
                 .on_change(slider_change(cx, |view, fraction, _window, cx| {
                     view.set_theme_radius(fraction, cx);
                 }))
@@ -247,6 +345,7 @@ fn metrics_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVi
             Slider::with_kit("theme-density", kit, edit.density_fraction())
                 .title("Плотность отступов")
                 .value_label(edit.density_label.clone())
+                .value_width(value_width)
                 .on_change(slider_change(cx, |view, fraction, _window, cx| {
                     view.set_theme_density(fraction, cx);
                 }))
@@ -258,6 +357,7 @@ fn metrics_section(kit: KitStyle, edit: &ThemeEditDraft, cx: &mut Context<MainVi
             Slider::with_kit("theme-font", kit, edit.font_fraction())
                 .title("Размер шрифта")
                 .value_label(edit.font_label.clone())
+                .value_width(value_width)
                 .on_change(slider_change(cx, |view, fraction, _window, cx| {
                     view.set_theme_font_scale(fraction, cx);
                 }))
@@ -288,6 +388,7 @@ fn window_background_section(
         .option(WindowBackground::Opaque, "Непрозрачный")
         .option(WindowBackground::Transparent, "Прозрачный")
         .option(WindowBackground::Blurred, "Размытие")
+        .label_align(LabelAlign::Start)
         .on_select(change_handler(
             cx,
             |view, background: WindowBackground, window, cx| {
@@ -295,6 +396,9 @@ fn window_background_section(
             },
         ));
 
+    // Full-width control on the same grid as the style selector, with
+    // left-aligned equal-width segments instead of a content-sized trailing
+    // control.
     div()
         .flex()
         .flex_col()
@@ -302,7 +406,7 @@ fn window_background_section(
         .child(SectionHeader::with_kit(kit, "Фон окна").description(
             "Прозрачность окна работает, если последние две цифры фона заданы ниже ff.",
         ))
-        .child(SettingRow::with_kit(kit, "Тип фона").trailing(control))
+        .child(control)
 }
 
 /// Grouped color editor: one row per theme token.
@@ -414,6 +518,7 @@ fn reset_row(kit: KitStyle, cx: &mut Context<MainView>) -> Div {
                 ButtonVariant::Secondary,
             )
             .size(ButtonSize::Sm)
+            .label_align(LabelAlign::Start)
             .on_click(cx.listener(MainView::reset_theme_edit)),
         )
 }

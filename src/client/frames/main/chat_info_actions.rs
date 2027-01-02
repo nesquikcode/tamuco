@@ -60,7 +60,7 @@ impl MainView {
     ) {
         self.open_chat_info(event, window, cx);
         if let Some(draft) = self.chat_info.as_mut() {
-            draft.page = ChatInfoPage::Notifications;
+            draft.jump_to_page(ChatInfoPage::Notifications);
         }
         cx.notify();
     }
@@ -125,7 +125,7 @@ impl MainView {
 
     fn chat_info_return_to_info(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(draft) = self.chat_info.as_mut() {
-            draft.page = ChatInfoPage::Info;
+            draft.jump_to_page(ChatInfoPage::Info);
             draft.focused = false;
             draft.error = None;
             draft.avatar_path = None;
@@ -151,7 +151,11 @@ impl MainView {
         if draft.pending {
             return;
         }
-        draft.page = page;
+        if draft.page != page {
+            // Info <-> Notifications slides and crossfades (retargeting a
+            // running transition smoothly); subpages switch instantly.
+            draft.start_tab_transition(page, Instant::now());
+        }
         draft.focused = false;
         draft.error = None;
         window.focus(&self.key_focus, cx);
@@ -283,7 +287,7 @@ impl MainView {
         };
         if let Some(draft) = self.chat_info.as_mut() {
             draft.sync_from(&chat);
-            draft.page = ChatInfoPage::Edit;
+            draft.jump_to_page(ChatInfoPage::Edit);
             draft.field = ChatInfoField::Name;
             draft.focused = false;
             draft.error = None;
@@ -300,7 +304,7 @@ impl MainView {
         cx: &mut Context<Self>,
     ) {
         if let Some(draft) = self.chat_info.as_mut() {
-            draft.page = ChatInfoPage::AddMember;
+            draft.jump_to_page(ChatInfoPage::AddMember);
             draft.field = ChatInfoField::Member;
             draft.focused = true;
             draft.member_input.clear();
@@ -340,7 +344,7 @@ impl MainView {
             return;
         };
         if let Some(draft) = self.chat_info.as_mut() {
-            draft.page = ChatInfoPage::Permissions;
+            draft.jump_to_page(ChatInfoPage::Permissions);
             draft.permissions_member = Some(member_uuid);
             draft.permissions = permissions;
             draft.focused = false;
@@ -622,7 +626,7 @@ impl MainView {
         // The update went through: leave the subpage and refresh the form from
         // the authoritative snapshot.
         draft.pending = false;
-        draft.page = ChatInfoPage::Info;
+        draft.jump_to_page(ChatInfoPage::Info);
         draft.focused = false;
         draft.avatar_path = None;
         draft.member_input.clear();

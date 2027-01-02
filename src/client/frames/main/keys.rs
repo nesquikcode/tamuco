@@ -134,6 +134,20 @@ impl MainView {
             consume_back(escape, cx);
             return;
         }
+        if self.attach_sheet.is_some() {
+            if escape {
+                self.close_attach_sheet(&gpui::ClickEvent::default(), window, cx);
+                consume_back(escape, cx);
+                return;
+            }
+            if matches!(keystroke.key.as_str(), "enter" | "return") {
+                self.submit_attach_sheet(window, cx);
+                return;
+            }
+            // The sheet owns the keyboard while it is mounted; the composer
+            // underneath must not react to other keys.
+            return;
+        }
         if self.chat_info.is_some() && self.chat_info_key(event, window, cx) {
             consume_back(escape, cx);
             return;

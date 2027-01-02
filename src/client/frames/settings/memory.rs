@@ -5,14 +5,17 @@
 //! a blob is recognised by its picture instead of its SHA-256. A tap opens a
 //! large preview; the checkbox in the corner selects the blob for deletion.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
     Context, Div, ElementId, Image, IntoElement, ObjectFit, Stateful, StyledImage, div, img,
     prelude::*, px,
 };
 
+use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::config::ClientConfig;
 use crate::client::display::format_size;
 use crate::client::frames::main::MainView;
@@ -40,6 +43,46 @@ pub struct CacheView<'a> {
 
 /// Edge of one square tile in the cache grid.
 const TILE: f32 = 88.0;
+
+/// Reveal of the cache-server dropdown: a short fade with a small slide,
+/// matching the modal appear curve.
+const CACHE_MENU_ANIM: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(140), Easing::EaseOutCubic);
+/// Vertical offset of the dropdown while it opens or closes.
+const CACHE_MENU_SLIDE: f32 = 6.0;
+
+thread_local! {
+    /// Open/close progress of the cache-server dropdown (`0` collapsed, `1`
+    /// expanded). The tween lives beside the widget that paints it because the
+    /// `cache_menu_open` flag is owned by `MainView` but reaches this module
+    /// only as a `CacheView` snapshot, and the settings page shell has no
+    /// progress parameter. `MainView::render` retargets it once per frame via
+    /// [`sync_cache_menu_anim`] and samples it through [`cache_menu_progress`].
+    static CACHE_MENU_TWEEN: RefCell<Tween> = RefCell::new(Tween::new(0.0));
+}
+
+/// Retargets the dropdown reveal tween for this frame. `open` is the requested
+/// state (`cache_menu_open` while the Memory page is on screen); callers pass
+/// `false` once the page is hidden so the next open starts from rest.
+pub fn sync_cache_menu_anim(open: bool, now: Instant) {
+    CACHE_MENU_TWEEN.with(|slot| {
+        let target = if open { 1.0 } else { 0.0 };
+        let mut tween = slot.borrow_mut();
+        if (tween.target() - target).abs() > f32::EPSILON {
+            tween.animate_to_with(target, now, CACHE_MENU_ANIM);
+        }
+    });
+}
+
+/// Whether the dropdown reveal tween is still moving.
+pub fn cache_menu_animating(now: Instant) -> bool {
+    CACHE_MENU_TWEEN.with(|slot| slot.borrow().is_animating(now))
+}
+
+/// Current reveal progress of the dropdown (`0..=1`).
+fn cache_menu_progress(now: Instant) -> f32 {
+    CACHE_MENU_TWEEN.with(|slot| slot.borrow().value(now).clamp(0.0, 1.0))
+}
 
 /// Tiles rendered per page. The shared thumbnail cache holds 64 entries, so a
 /// page smaller than that is painted from the cache without evicting itself.
@@ -343,7 +386,11 @@ fn server_selector(
         .child(chevron(kit, cache.menu_open));
 
     let mut block = div().flex().flex_col().gap(px(4.0)).child(header);
-    if cache.menu_open {
+    // The dropdown stays mounted while its reveal tween fades out, so closing
+    // it is a fade + slide instead of a jump. Opacity and a few px offset
+    // only; the rows keep their layout (no size tween).
+    let progress = cache_menu_progress(Instant::now());
+    if cache.menu_open || progress > 0.001 {
         let current = group.key();
         let mut list = div()
             .flex()
@@ -353,6 +400,8 @@ fn server_selector(
             .border_1()
             .border_color(kit.border)
             .bg(kit.input)
+            .opacity(progress)
+            .mt(px((1.0 - progress) * CACHE_MENU_SLIDE))
             .overflow_hidden();
         for entry in &analysis.groups {
             let key = entry.key();

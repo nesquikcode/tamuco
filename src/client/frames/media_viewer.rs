@@ -52,6 +52,10 @@ const NAV_SUPPRESS: Duration = Duration::from_millis(400);
 /// How long the video controls stay on screen after the last pointer activity.
 pub const VIDEO_CONTROLS_IDLE: Duration = Duration::from_millis(2800);
 
+/// Fade of the video control bar when it is revealed or auto-hides.
+const CONTROLS_FADE: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(140), Easing::EaseOutCubic);
+
 /// Header probe result for the current video item.
 struct StreamProbe {
     sha256: String,
@@ -102,6 +106,10 @@ pub struct MediaViewer {
     /// Deadline after which the video controls hide again; `None` keeps them
     /// hidden until the next pointer activity.
     video_controls_until: Option<Instant>,
+    /// Paint opacity of the video control bar: `1` while it should be on
+    /// screen, `0` when hidden. The bar fades instead of popping when pointer
+    /// activity reveals it or the idle deadline hides it.
+    controls_anim: Tween,
     /// Page taps are ignored before this instant, covering the synthetic click
     /// a touch synthesizes when it lifts at the end of a gesture.
     nav_suppressed_until: Instant,
@@ -149,6 +157,7 @@ impl MediaViewer {
             rotation_job: None,
             rotation_token: 0,
             video_controls_until: None,
+            controls_anim: Tween::new(0.0),
             nav_suppressed_until: Instant::now(),
             media_rect: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             media_size: Rc::new(Cell::new((0.0, 0.0))),
@@ -291,6 +300,33 @@ impl MediaViewer {
     /// Whether the video controls are currently on screen.
     pub fn video_controls_visible(&self, now: Instant) -> bool {
         self.video_controls_until.is_some_and(|until| now < until)
+    }
+
+    /// Target opacity of the video control bar: `1` while the controls should
+    /// be on screen. Desktop hides them after the idle window; Android keeps
+    /// them pinned because its native surface sits above the GPUI layer and
+    /// swallows the taps that would wake them.
+    fn controls_target(&self, now: Instant) -> f32 {
+        let ready = self.current().is_some_and(|item| item.video)
+            && self
+                .video
+                .as_ref()
+                .is_some_and(|video| video.error().is_none());
+        let shown = ready && (cfg!(target_os = "android") || self.video_controls_visible(now));
+        if shown { 1.0 } else { 0.0 }
+    }
+
+    /// Retargets the control bar fade. Called once per frame from the viewer
+    /// sync, so the auto-hide deadline is picked up without a new input event.
+    pub fn sync_controls_anim(&mut self, now: Instant) {
+        let target = self.controls_target(now);
+        self.controls_anim
+            .animate_to_with(target, now, CONTROLS_FADE);
+    }
+
+    /// Current paint opacity of the video control bar (`0..=1`).
+    pub fn controls_anim_value(&self, now: Instant) -> f32 {
+        self.controls_anim.value(now).clamp(0.0, 1.0)
     }
 
     /// The fractional-rotation raster, filtered to the current item.
@@ -474,6 +510,7 @@ impl MediaViewer {
                 .is_some_and(|snap| snap.tween.is_animating(now))
             || self.video.as_ref().is_some_and(|video| video.is_playing())
             || self.video_controls_visible(now)
+            || self.controls_anim.is_animating(now)
     }
 
     pub fn finished(&self, now: Instant) -> bool {

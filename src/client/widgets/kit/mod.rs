@@ -80,6 +80,20 @@ pub const TRANSPARENT: Rgba = Rgba {
     a: 0.0,
 };
 
+/// Horizontal alignment of a control's label inside its box.
+///
+/// `Center` is the kit default every existing screen keeps; `Start` left-aligns
+/// the label with symmetric horizontal padding (used by the appearance menu so
+/// option labels read from the left edge of their tile).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LabelAlign {
+    /// Centered label (kit default).
+    #[default]
+    Center,
+    /// Left-aligned label.
+    Start,
+}
+
 /// Copyable snapshot of the theme tokens and metrics the kit paints with.
 ///
 /// Build it once per frame (`let kit = KitStyle::from_theme(theme);`) and pass
@@ -99,12 +113,16 @@ pub struct KitStyle {
     pub success_soft: Rgba,
     pub warning: Rgba,
     pub warning_soft: Rgba,
-    /// Elevated card/dialog background, already style-adjusted.
+    /// Elevated card/dialog background, already style-adjusted (Glass opacity
+    /// and matte tint applied).
     pub panel: Rgba,
-    /// Secondary/inset surface.
+    /// Secondary/inset surface, already matte-tinted in Glass.
     pub surface_alt: Rgba,
-    /// Card/control border, already style-adjusted.
+    /// Card/control border, already style-adjusted (Glass matte sheen applied).
     pub border: Rgba,
+    /// Milky frost tint of the Glass matte ([`Theme::frost`]); use together
+    /// with the `glass` flag / a non-zero matte.
+    pub frost: Rgba,
     pub divider: Rgba,
     pub input: Rgba,
     pub hover: Rgba,
@@ -146,8 +164,9 @@ impl KitStyle {
             warning: colors.warning.rgba(),
             warning_soft: colors.warning_soft.rgba(),
             panel: theme.panel_bg(),
-            surface_alt: colors.surface_alt.rgba(),
+            surface_alt: theme.surface_alt(),
             border: theme.border(),
+            frost: theme.frost(),
             divider: colors.divider.rgba(),
             input: colors.input.rgba(),
             hover: colors.hover.rgba(),
@@ -169,6 +188,23 @@ impl KitStyle {
             glass: theme.is_glass(),
             compact: theme.is_compact(),
         }
+    }
+
+    /// Returns this snapshot with the layout-affecting metrics (spacing,
+    /// control height and font sizes) taken from `layout`, keeping every
+    /// color, radius and style flag live.
+    ///
+    /// The theme editor uses it to lay itself out with the metrics captured
+    /// when the page opened while the rest of the app previews edited metrics,
+    /// so dragging a metric slider never reflows the editor above the finger.
+    pub fn with_layout_of(mut self, layout: &KitStyle) -> Self {
+        self.spacing = layout.spacing;
+        self.small_spacing = layout.small_spacing;
+        self.control_height = layout.control_height;
+        self.font_size = layout.font_size;
+        self.small_font_size = layout.small_font_size;
+        self.title_font_size = layout.title_font_size;
+        self
     }
 }
 
@@ -201,5 +237,70 @@ mod tests {
         assert!(glass_kit.glass);
         assert!(glass_kit.panel.a < kit.panel.a);
         assert_ne!(glass_kit.border, kit.border);
+    }
+
+    #[test]
+    fn glass_kit_tokens_follow_opacity_and_matte() {
+        use crate::client::theme::{ThemeStyle, relative_luminance};
+
+        let mut theme = Theme::default();
+        theme.apply_style(ThemeStyle::Glass);
+        theme.glass_opacity = 0.55;
+        theme.glass_matte = 0.0;
+        let plain = KitStyle::from_theme(&theme);
+        assert!(plain.glass);
+        assert!((plain.panel.a - theme.colors.surface.rgba().a * 0.55).abs() < 1e-4);
+        assert!(plain.panel.a <= 1.0);
+        assert_eq!(plain.frost, theme.frost());
+        assert_eq!(plain.surface_alt, theme.colors.surface_alt.rgba());
+
+        theme.glass_matte = 1.0;
+        let frosted = KitStyle::from_theme(&theme);
+        assert_ne!(frosted.panel, plain.panel);
+        assert!(
+            (frosted.panel.a - plain.panel.a).abs() < 1e-4,
+            "matte tint must not change the surface alpha"
+        );
+        assert!(relative_luminance(frosted.panel) > relative_luminance(plain.panel));
+        assert!(relative_luminance(frosted.border) > relative_luminance(plain.border));
+        assert_ne!(frosted.surface_alt, plain.surface_alt);
+        assert!(frosted.shadow.a <= plain.shadow.a);
+
+        // Never above full opacity, even at maximum opacity and matte.
+        theme.glass_opacity = 1.0;
+        theme.glass_matte = 1.0;
+        let opaque = KitStyle::from_theme(&theme);
+        assert!(opaque.panel.a <= 1.0);
+        assert!(opaque.overlay.a <= 1.0);
+    }
+
+    #[test]
+    fn layout_snapshot_freezes_spacing_and_fonts_but_keeps_colors_and_radius() {
+        let opened = Theme::default();
+        let frozen = KitStyle::from_theme(&opened);
+
+        let mut edited = Theme::default();
+        edited.metrics.spacing = 20.0;
+        edited.metrics.small_spacing = 12.0;
+        edited.metrics.control_height = 48.0;
+        edited.metrics.font_size = 20.0;
+        edited.metrics.small_font_size = 17.0;
+        edited.metrics.title_font_size = 23.0;
+        edited.metrics.corner_radius = 24.0;
+        edited.apply_accent(crate::client::theme::AccentChoice::Rose);
+        let live = KitStyle::from_theme(&edited);
+
+        let laid_out = live.with_layout_of(&frozen);
+        assert_eq!(laid_out.spacing, frozen.spacing);
+        assert_eq!(laid_out.small_spacing, frozen.small_spacing);
+        assert_eq!(laid_out.control_height, frozen.control_height);
+        assert_eq!(laid_out.font_size, frozen.font_size);
+        assert_eq!(laid_out.small_font_size, frozen.small_font_size);
+        assert_eq!(laid_out.title_font_size, frozen.title_font_size);
+        // Colors and radius stay live.
+        assert_eq!(laid_out.accent, live.accent);
+        assert_ne!(laid_out.accent, frozen.accent);
+        assert_eq!(laid_out.radius, live.radius);
+        assert_ne!(laid_out.radius, frozen.radius);
     }
 }

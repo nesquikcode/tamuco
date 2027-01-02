@@ -8,15 +8,17 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, Context, DispatchPhase, Div, ElementId, IntoElement, MouseButton,
     Rgba, SharedString, Stateful, Window, canvas, div, fill, point, prelude::*, px, relative, size,
 };
 
+use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::theme::{Theme, mix};
 
-use super::{KitStyle, TRANSPARENT};
+use super::{KitStyle, LabelAlign, TRANSPARENT};
 
 type ClickHandler = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>;
 type ToggleHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
@@ -116,6 +118,7 @@ pub struct Chip {
     label: SharedString,
     selected: bool,
     swatch: Option<Rgba>,
+    fixed_width: Option<f32>,
     on_click: Option<ClickHandler>,
 }
 
@@ -137,6 +140,7 @@ impl Chip {
             label: label.into(),
             selected: false,
             swatch: None,
+            fixed_width: None,
             on_click: None,
         }
     }
@@ -150,6 +154,13 @@ impl Chip {
     /// Shows a small color dot before the label.
     pub fn swatch(mut self, color: Rgba) -> Self {
         self.swatch = Some(color);
+        self
+    }
+
+    /// Gives the chip a fixed pixel width that does not depend on its label;
+    /// the content stays left-aligned and a too-long label is truncated.
+    pub fn width(mut self, width: f32) -> Self {
+        self.fixed_width = Some(width);
         self
     }
 
@@ -173,6 +184,7 @@ impl IntoElement for Chip {
             label,
             selected,
             swatch,
+            fixed_width,
             on_click,
         } = self;
 
@@ -207,6 +219,10 @@ impl IntoElement for Chip {
             .text_size(px(kit.small_font_size))
             .text_color(fg);
 
+        if let Some(width) = fixed_width {
+            chip = chip.w(px(width)).overflow_hidden();
+        }
+
         chip = chip
             .cursor_pointer()
             .hover(move |style| style.bg(hover_bg))
@@ -226,7 +242,11 @@ impl IntoElement for Chip {
                     .border_color(mix(swatch, kit.text_primary, 0.25)),
             );
         }
-        chip = chip.child(label);
+        if fixed_width.is_some() {
+            chip = chip.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
+        } else {
+            chip = chip.child(label);
+        }
         chip.into_any_element()
     }
 }
@@ -237,6 +257,9 @@ pub struct SegmentedControl<T: Copy + PartialEq + 'static> {
     kit: KitStyle,
     options: Vec<(T, SharedString)>,
     selected: T,
+    label_align: LabelAlign,
+    /// Opt-in: continuous option index of the sliding selection highlight.
+    selection_position: Option<f32>,
     on_select: Option<Rc<dyn Fn(T, &mut Window, &mut App)>>,
 }
 
@@ -253,6 +276,8 @@ impl<T: Copy + PartialEq + 'static> SegmentedControl<T> {
             kit,
             options: Vec::new(),
             selected,
+            label_align: LabelAlign::Center,
+            selection_position: None,
             on_select: None,
         }
     }
@@ -266,6 +291,22 @@ impl<T: Copy + PartialEq + 'static> SegmentedControl<T> {
     /// Marks the selected value.
     pub fn selected(mut self, selected: T) -> Self {
         self.selected = selected;
+        self
+    }
+
+    /// Label alignment inside each segment; `Start` left-aligns the labels
+    /// with symmetric horizontal padding, `Center` is the kit default.
+    pub fn label_align(mut self, align: LabelAlign) -> Self {
+        self.label_align = align;
+        self
+    }
+
+    /// Opt-in animated selection: draws the highlight as one pill that slides
+    /// to a continuous option position (`0.0` = first option, `options - 1` =
+    /// last), so a caller that tweens the position gets a glide instead of a
+    /// jump. Without it the default instant per-segment highlight is kept.
+    pub fn selection_position(mut self, position: f32) -> Self {
+        self.selection_position = Some(position);
         self
     }
 
@@ -288,20 +329,79 @@ impl<T: Copy + PartialEq + 'static> IntoElement for SegmentedControl<T> {
             kit,
             options,
             selected,
+            label_align,
+            selection_position,
             on_select,
         } = self;
 
+        let height = (kit.control_height - 6.0).max(20.0);
+        let segment_radius = (kit.control_radius - 2.0).max(0.0);
         let mut row = div()
             .flex()
             .w_full()
-            .gap(px(2.0))
             .p(px(2.0))
             .rounded(px(kit.control_radius))
             .bg(kit.surface_alt)
             .border_1()
             .border_color(kit.border);
 
-        let height = (kit.control_height - 6.0).max(20.0);
+        // Animated selection: one highlight pill behind the labels that can
+        // sit at a fractional index between options. Segments have no gap so
+        // the pill's fractional geometry matches the flex cells exactly.
+        if let Some(position) = selection_position {
+            let (left, width) = segment_indicator(position, options.len());
+            let inner = div().relative().flex().w_full().h(px(height)).child(
+                div()
+                    .absolute()
+                    .top(px(0.0))
+                    .bottom(px(0.0))
+                    .left(relative(left))
+                    .w(relative(width))
+                    .rounded(px(segment_radius))
+                    .bg(kit.accent),
+            );
+            let clamped = if options.is_empty() {
+                0.0
+            } else {
+                position.clamp(0.0, options.len() as f32 - 1.0)
+            };
+            let mut cells = inner;
+            for (index, (value, label)) in options.into_iter().enumerate() {
+                let is_selected = value == selected;
+                let weight = (1.0 - (clamped - index as f32).abs()).clamp(0.0, 1.0);
+                let fg = mix(kit.text_secondary, kit.on_accent, weight);
+                let mut segment = div()
+                    .id(ElementId::named_usize(name.clone(), index))
+                    .flex()
+                    .flex_1()
+                    .items_center()
+                    .h(px(height))
+                    .text_size(px(kit.small_font_size))
+                    .text_color(fg)
+                    .cursor_pointer();
+                if !is_selected {
+                    segment = segment
+                        .hover(move |style| style.bg(kit.hover))
+                        .active(move |style| style.bg(kit.selected));
+                }
+                segment = match label_align {
+                    LabelAlign::Center => segment.justify_center().child(label),
+                    LabelAlign::Start => segment
+                        .justify_start()
+                        .px(px(kit.small_spacing))
+                        .child(div().flex_1().min_w(px(0.0)).truncate().child(label)),
+                };
+                if let Some(handler) = &on_select {
+                    let handler = Rc::clone(handler);
+                    segment = segment.on_click(move |_, window, cx| handler(value, window, cx));
+                }
+                cells = cells.child(segment);
+            }
+            row = row.child(cells);
+            return row.into_any_element();
+        }
+
+        row = row.gap(px(2.0));
         for (index, (value, label)) in options.into_iter().enumerate() {
             let is_selected = value == selected;
             let (bg, fg, hover_bg, active_bg) = if is_selected {
@@ -319,16 +419,21 @@ impl<T: Copy + PartialEq + 'static> IntoElement for SegmentedControl<T> {
                 .flex()
                 .flex_1()
                 .items_center()
-                .justify_center()
                 .h(px(height))
-                .rounded(px((kit.control_radius - 2.0).max(0.0)))
+                .rounded(px(segment_radius))
                 .bg(bg)
                 .text_size(px(kit.small_font_size))
                 .text_color(fg)
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover_bg))
-                .active(move |style| style.bg(active_bg))
-                .child(label);
+                .active(move |style| style.bg(active_bg));
+            segment = match label_align {
+                LabelAlign::Center => segment.justify_center().child(label),
+                LabelAlign::Start => segment
+                    .justify_start()
+                    .px(px(kit.small_spacing))
+                    .child(div().flex_1().min_w(px(0.0)).truncate().child(label)),
+            };
             if let Some(handler) = &on_select {
                 let handler = Rc::clone(handler);
                 segment = segment.on_click(move |_, window, cx| handler(value, window, cx));
@@ -337,6 +442,83 @@ impl<T: Copy + PartialEq + 'static> IntoElement for SegmentedControl<T> {
         }
         row.into_any_element()
     }
+}
+
+/// Horizontal geometry of the sliding selection pill: `(left_fraction,
+/// width_fraction)` of the option row for a continuous option position.
+/// `0.0` puts the pill on the first option, `option_count - 1` on the last;
+/// out-of-range positions clamp so the pill never leaves the row.
+fn segment_indicator(position: f32, option_count: usize) -> (f32, f32) {
+    if option_count == 0 {
+        return (0.0, 1.0);
+    }
+    let last = (option_count - 1) as f32;
+    let position = position.clamp(0.0, last);
+    let width = 1.0 / option_count as f32;
+    (position * width, width)
+}
+
+/// Duration and curve for switch/checkbox on/off transitions.
+const TOGGLE_SPEC: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(150), Easing::EaseOutCubic);
+/// Toggles that have not been rendered for this long are dropped from the
+/// animation map (closed panels, unmounted pages).
+const TOGGLE_STALE_AFTER: Duration = Duration::from_secs(2);
+
+const SWITCH_WIDTH: f32 = 38.0;
+const SWITCH_HEIGHT: f32 = 22.0;
+const SWITCH_PADDING: f32 = 2.0;
+const SWITCH_KNOB: f32 = 18.0;
+
+struct ToggleAnim {
+    tween: Tween,
+    seen: Instant,
+}
+
+thread_local! {
+    /// On/off tweens of switches and checkboxes keyed by their element id.
+    /// Kit widgets are rebuilt from scratch every frame, so the animation
+    /// state outlives the builder here and is keyed by the stable id callers
+    /// already pass in (`ElementId`).
+    static TOGGLE_ANIMS: RefCell<HashMap<ElementId, ToggleAnim>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Advances the on/off tween of one toggle and returns its current fraction
+/// (`0` off, `1` on). A toggle seen for the first time starts settled at its
+/// state; a state change retargets from the value on screen.
+fn toggle_fraction(id: &ElementId, checked: bool, now: Instant) -> f32 {
+    let target = if checked { 1.0 } else { 0.0 };
+    TOGGLE_ANIMS.with(|anims| {
+        let mut anims = anims.borrow_mut();
+        let anim = anims.entry(id.clone()).or_insert_with(|| ToggleAnim {
+            tween: Tween::new(target),
+            seen: now,
+        });
+        if (anim.tween.target() - target).abs() > f32::EPSILON {
+            anim.tween.animate_to_with(target, now, TOGGLE_SPEC);
+        }
+        anim.seen = now;
+        anim.tween.value(now).clamp(0.0, 1.0)
+    })
+}
+
+/// True while any switch or checkbox tween is still running. The root view
+/// calls this from `is_animating` so render keeps requesting frames; stale
+/// entries of unmounted toggles are pruned on the way.
+pub fn toggles_animating(now: Instant) -> bool {
+    TOGGLE_ANIMS.with(|anims| {
+        let mut anims = anims.borrow_mut();
+        anims.retain(|_, anim| now.saturating_duration_since(anim.seen) < TOGGLE_STALE_AFTER);
+        anims.values().any(|anim| anim.tween.is_animating(now))
+    })
+}
+
+/// Horizontal offset of the switch knob inside its track at `fraction`
+/// (`0` = off at the left edge, `1` = on at the right edge).
+fn switch_knob_offset(fraction: f32) -> f32 {
+    let travel = (SWITCH_WIDTH - 2.0 * SWITCH_PADDING - SWITCH_KNOB).max(0.0);
+    fraction.clamp(0.0, 1.0) * travel
 }
 
 /// Boolean toggle switch (used by the chat info notification rows).
@@ -393,38 +575,41 @@ impl IntoElement for Switch {
             on_toggle,
         } = self;
 
+        let now = Instant::now();
+        let fraction = toggle_fraction(&id, checked, now);
         let track_bg = if disabled {
             kit.surface_alt
-        } else if checked {
-            kit.accent
         } else {
-            kit.border
+            mix(kit.border, kit.accent, fraction)
         };
-        let knob = if disabled {
+        let knob_bg = if disabled {
             kit.text_muted
-        } else if checked {
-            kit.on_accent
         } else {
-            kit.text_secondary
+            mix(kit.text_secondary, kit.on_accent, fraction)
         };
-        let hover_bg = if checked { kit.accent_hover } else { kit.hover };
+        let hover_bg = mix(kit.hover, kit.accent_hover, fraction);
 
+        // The knob keeps its start slot and is moved with a relative `left`
+        // offset, so the track layout does not change on animation frames.
         let mut track = div()
             .id(id)
             .flex()
             .items_center()
-            .w(px(38.0))
-            .h(px(22.0))
-            .p(px(2.0))
+            .justify_start()
+            .w(px(SWITCH_WIDTH))
+            .h(px(SWITCH_HEIGHT))
+            .p(px(SWITCH_PADDING))
             .flex_shrink_0()
             .rounded_full()
             .bg(track_bg)
-            .child(div().size(px(18.0)).rounded_full().bg(knob));
-        if checked {
-            track = track.justify_end();
-        } else {
-            track = track.justify_start();
-        }
+            .child(
+                div()
+                    .size(px(SWITCH_KNOB))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(knob_bg)
+                    .left(px(switch_knob_offset(fraction))),
+            );
         if !disabled {
             track = track
                 .cursor_pointer()
@@ -493,19 +678,21 @@ impl IntoElement for Checkbox {
             on_toggle,
         } = self;
 
-        let (bg, border) = if checked {
+        let now = Instant::now();
+        let fraction = toggle_fraction(&id, checked, now);
+        let (bg, border) = if disabled {
+            if checked {
+                (kit.text_muted, kit.text_muted)
+            } else {
+                (kit.surface_alt, kit.border)
+            }
+        } else {
             (
-                if disabled { kit.text_muted } else { kit.accent },
-                if disabled { kit.text_muted } else { kit.accent },
+                mix(kit.surface_alt, kit.accent, fraction),
+                mix(kit.border, kit.accent, fraction),
             )
-        } else {
-            (kit.surface_alt, kit.border)
         };
-        let hover_border = if checked {
-            kit.accent_hover
-        } else {
-            kit.accent
-        };
+        let hover_border = mix(kit.accent, kit.accent_hover, fraction);
 
         let mut box_el: Stateful<Div> = div()
             .id(id)
@@ -518,8 +705,16 @@ impl IntoElement for Checkbox {
             .bg(bg)
             .border_1()
             .border_color(border);
-        if checked {
-            box_el = box_el.child(div().size(px(8.0)).rounded(px(2.0)).bg(kit.on_accent));
+        // The dot stays mounted while either end is visible: it fades with the
+        // same fraction instead of popping in and out.
+        if checked || fraction > 0.0 {
+            box_el = box_el.child(
+                div()
+                    .size(px(8.0))
+                    .rounded(px(2.0))
+                    .bg(kit.on_accent)
+                    .opacity(fraction),
+            );
         }
         if !disabled {
             box_el = box_el
@@ -649,6 +844,7 @@ pub struct Slider {
     fraction: f32,
     title: Option<SharedString>,
     value_label: Option<SharedString>,
+    value_width: Option<f32>,
     disabled: bool,
     on_change: Option<ChangeHandler>,
     on_commit: Option<CommitHandler>,
@@ -668,6 +864,7 @@ impl Slider {
             fraction: fraction.clamp(0.0, 1.0),
             title: None,
             value_label: None,
+            value_width: None,
             disabled: false,
             on_change: None,
             on_commit: None,
@@ -683,6 +880,14 @@ impl Slider {
     /// Shows the current value on the right above the track.
     pub fn value_label(mut self, label: impl Into<SharedString>) -> Self {
         self.value_label = Some(label.into());
+        self
+    }
+
+    /// Gives the value label a fixed pixel width (right-aligned inside it), so
+    /// a value whose text grows or shrinks (for example `16 px` -> `100 px`)
+    /// never shifts the header row.
+    pub fn value_width(mut self, width: f32) -> Self {
+        self.value_width = Some(width);
         self
     }
 
@@ -730,6 +935,7 @@ impl IntoElement for Slider {
             fraction,
             title,
             value_label,
+            value_width,
             disabled,
             on_change,
             on_commit,
@@ -760,12 +966,16 @@ impl IntoElement for Slider {
                 );
             }
             if let Some(label) = value_label {
-                header = header.child(
-                    div()
-                        .text_size(px(kit.small_font_size))
-                        .text_color(kit.text_primary)
-                        .child(label),
-                );
+                let mut value = div()
+                    .text_size(px(kit.small_font_size))
+                    .text_color(kit.text_primary);
+                if let Some(width) = value_width {
+                    value = value
+                        .w(px(width))
+                        .flex_shrink_0()
+                        .text_align(gpui::TextAlign::Right);
+                }
+                header = header.child(value.child(label));
             }
             column = column.child(header);
         }
@@ -1105,6 +1315,65 @@ mod tests {
                 .on_change(|_, _, _| {})
                 .on_commit(|_, _| {})
                 .wants_listeners()
+        );
+    }
+
+    #[test]
+    fn segment_indicator_slides_between_options() {
+        // Two options: the pill is half the row and moves smoothly from the
+        // left cell to the right one.
+        assert_eq!(segment_indicator(0.0, 2), (0.0, 0.5));
+        assert_eq!(segment_indicator(0.5, 2), (0.25, 0.5));
+        assert_eq!(segment_indicator(1.0, 2), (0.5, 0.5));
+        // Three options and clamping past either end.
+        assert_eq!(segment_indicator(2.0, 3), (2.0 / 3.0, 1.0 / 3.0));
+        assert_eq!(segment_indicator(-1.0, 3), (0.0, 1.0 / 3.0));
+        assert_eq!(segment_indicator(7.0, 3), (2.0 / 3.0, 1.0 / 3.0));
+        // Degenerate inputs stay in bounds.
+        assert_eq!(segment_indicator(0.5, 0), (0.0, 1.0));
+        assert_eq!(segment_indicator(0.0, 1), (0.0, 1.0));
+    }
+
+    #[test]
+    fn switch_knob_travels_between_the_track_ends() {
+        assert_eq!(switch_knob_offset(0.0), 0.0);
+        assert_eq!(switch_knob_offset(0.5), 8.0);
+        assert_eq!(switch_knob_offset(1.0), 16.0);
+        // The knob never leaves the padded track.
+        assert_eq!(switch_knob_offset(-0.5), 0.0);
+        assert_eq!(switch_knob_offset(1.5), 16.0);
+        // Off parks the knob one padding from the left edge; on parks it one
+        // padding from the right edge.
+        assert_eq!(SWITCH_PADDING + switch_knob_offset(0.0), SWITCH_PADDING);
+        assert_eq!(
+            SWITCH_PADDING + switch_knob_offset(1.0) + SWITCH_KNOB + SWITCH_PADDING,
+            SWITCH_WIDTH
+        );
+    }
+
+    #[test]
+    fn toggle_animation_settles_at_its_target() {
+        let now = Instant::now();
+        let id = ElementId::Name("test-toggle".into());
+        // First sighting starts settled, no animation.
+        assert_eq!(toggle_fraction(&id, false, now), 0.0);
+        assert!(!toggles_animating(now));
+        // Flipping starts a tween from the settled value.
+        assert_eq!(toggle_fraction(&id, true, now), 0.0);
+        assert!(toggles_animating(now));
+        let mid = now + Duration::from_millis(75);
+        let mid_value = toggle_fraction(&id, true, mid);
+        assert!(mid_value > 0.0 && mid_value < 1.0, "mid value {mid_value}");
+        let end = now + TOGGLE_SPEC.duration + Duration::from_millis(1);
+        assert_eq!(toggle_fraction(&id, true, end), 1.0);
+        assert!(!toggles_animating(end));
+        // Stale entries are pruned once the toggle stops being rendered.
+        let stale = end + TOGGLE_STALE_AFTER + Duration::from_millis(1);
+        let _ = toggle_fraction(&ElementId::Name("other-toggle".into()), false, stale);
+        assert!(!toggles_animating(stale));
+        assert!(
+            !TOGGLE_ANIMS.with(|anims| anims.borrow().contains_key(&id)),
+            "stale toggle entry should be pruned"
         );
     }
 }

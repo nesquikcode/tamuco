@@ -35,6 +35,12 @@ pub fn render(
     let Some(item) = viewer.current().cloned() else {
         return div().into_any_element();
     };
+    // The backdrop scrim fades with `appear`; the media block and the chrome
+    // fade with it too, and the media block rises the last few pixels into
+    // place (opacity + a small offset only, no size tween, so the fitted media
+    // rectangle the gestures and the Android platform view use never moves).
+    let appear_dy = viewer_appear_offset(appear);
+    let controls_opacity = viewer.controls_anim_value(now);
 
     let width = layout.width.max(1.0);
     let height = layout.height.max(1.0);
@@ -148,9 +154,10 @@ pub fn render(
         .id("media-viewer-media")
         .absolute()
         .left(px(frame_left))
-        .top(px(frame_top))
+        .top(px(frame_top + appear_dy))
         .w(px(frame_width))
         .h(px(frame_height))
+        .opacity(appear)
         .flex()
         .items_center()
         .justify_center()
@@ -382,17 +389,27 @@ pub fn render(
         }
     }
 
-    backdrop = backdrop.child(counter_chip(theme, viewer.index() + 1, viewer.len()));
-    backdrop = backdrop.child(close_button(theme, margin, cx));
+    backdrop = backdrop.child(counter_chip(
+        theme,
+        viewer.index() + 1,
+        viewer.len(),
+        appear,
+    ));
+    backdrop = backdrop.child(close_button(theme, margin, appear, cx));
 
     if item.video {
         // Desktop overlays the controls on the video; the Android native
         // surface sits above this layer, so its controls stay in a strip below
         // the picture (where the reserved space is) and never auto-hide out of
-        // reach.
+        // reach. The bar fades with the viewer entrance and with its own
+        // auto-hide progress (`controls_opacity`). Styling keeps
+        // `controls_enabled` while the bar fades in or out; click/drag
+        // handlers follow the visible state so a fading-in bar already accepts
+        // input and a fading-out one stops taking it immediately.
         let overlay = !android;
-        let controls_visible = controls_enabled && (android || viewer.video_controls_visible(now));
-        if controls_visible {
+        let controls_interactive =
+            controls_enabled && (android || viewer.video_controls_visible(now));
+        if controls_opacity > 0.001 {
             let controls_top = if overlay {
                 media_top + (media_height - VIDEO_BAR_HEIGHT).max(0.0)
             } else {
@@ -402,18 +419,29 @@ pub fn render(
                 theme,
                 viewer,
                 controls_enabled,
+                controls_interactive,
                 media_left,
                 controls_top,
                 media_width,
                 overlay,
+                appear * controls_opacity,
                 cx,
             ));
         }
     } else {
-        backdrop = backdrop.child(rotate_controls(theme, margin, cx));
+        backdrop = backdrop.child(rotate_controls(theme, margin, appear, cx));
     }
 
     backdrop.into_any_element()
+}
+
+/// Vertical entrance offset of the media block: `VIEWER_APPEAR_SLIDE` px at
+/// `appear == 0`, `0` at `appear == 1`, so the picture rises into place while
+/// it fades in with the scrim.
+const VIEWER_APPEAR_SLIDE: f32 = 12.0;
+
+fn viewer_appear_offset(appear: f32) -> f32 {
+    (1.0 - appear.clamp(0.0, 1.0)) * VIEWER_APPEAR_SLIDE
 }
 
 /// Registers the window listeners that keep a zoomed photo under the pointer.
@@ -493,4 +521,21 @@ fn register_pan_gestures(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn viewer_entrance_rises_the_last_pixels_and_clamps() {
+        // Fully hidden: the block sits one slide length below its resting spot.
+        assert_eq!(viewer_appear_offset(0.0), VIEWER_APPEAR_SLIDE);
+        // Fully shown: no offset, so the resting frame matches the old layout.
+        assert_eq!(viewer_appear_offset(1.0), 0.0);
+        // Monotonic in between, and out-of-range samples clamp to the ends.
+        assert!(viewer_appear_offset(0.5) > 0.0 && viewer_appear_offset(0.5) < VIEWER_APPEAR_SLIDE);
+        assert_eq!(viewer_appear_offset(-1.0), VIEWER_APPEAR_SLIDE);
+        assert_eq!(viewer_appear_offset(2.0), 0.0);
+    }
 }

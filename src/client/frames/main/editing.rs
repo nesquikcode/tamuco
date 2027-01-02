@@ -85,6 +85,11 @@ impl MainView {
                 .filter(|draft| draft.focused)
                 .map(|draft| EditTarget::ChatInfo(draft.field));
         }
+        // The attachment sheet sits above the composer; while it is open only
+        // its caption field can own typing.
+        if let Some(draft) = self.attach_sheet.as_ref() {
+            return draft.caption_focused.then_some(EditTarget::AttachCaption);
+        }
         if self.settings_page == Some(SettingsPage::Appearance) {
             return self
                 .theme_edit
@@ -219,6 +224,15 @@ impl MainView {
                 let (text, cursor) = draft.field_mut(index)?;
                 (text, cursor, TextLimit::chars(9), text_edit::hex_char)
             }
+            EditTarget::AttachCaption => {
+                let draft = self.attach_sheet.as_mut()?;
+                (
+                    &mut draft.caption,
+                    &mut draft.caption_cursor,
+                    TextLimit::chars(crate::client::frames::chat::attach_sheet::CAPTION_LIMIT),
+                    text_edit::any_char,
+                )
+            }
             EditTarget::Message => (
                 &mut self.message_draft,
                 &mut self.message_cursor,
@@ -283,6 +297,11 @@ impl MainView {
             EditTarget::ThemeColor(index) => {
                 if let Some(draft) = self.theme_edit.as_mut() {
                     draft.focused = Some(index);
+                }
+            }
+            EditTarget::AttachCaption => {
+                if let Some(draft) = self.attach_sheet.as_mut() {
+                    draft.caption_focused = true;
                 }
             }
             EditTarget::Message => self.message_focused = true,
@@ -518,6 +537,11 @@ impl MainView {
             }
             EditTarget::ThemeColor(_) => {
                 if let Some(draft) = self.theme_edit.as_mut() {
+                    draft.error = None;
+                }
+            }
+            EditTarget::AttachCaption => {
+                if let Some(draft) = self.attach_sheet.as_mut() {
                     draft.error = None;
                 }
             }
@@ -879,6 +903,9 @@ impl MainView {
         }
         if let Some(draft) = self.theme_edit.as_mut() {
             draft.focused = None;
+        }
+        if let Some(draft) = self.attach_sheet.as_mut() {
+            draft.caption_focused = false;
         }
         window.focus(&self.key_focus, cx);
         crate::client::keyboard::hide_keyboard();

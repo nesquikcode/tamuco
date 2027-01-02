@@ -14,7 +14,7 @@ use crate::client::audio::AudioPlayer;
 use crate::client::formatting;
 use crate::client::frames::account_dialog::AccountDialogDraft;
 use crate::client::frames::account_transfer::AccountTransferDraft;
-use crate::client::frames::chat::{PendingAttachment, SliderBounds};
+use crate::client::frames::chat::{AttachSheetDraft, PendingAttachment, SheetDrag, SliderBounds};
 use crate::client::frames::chat_dialog::{self, ChatCreateDraft};
 use crate::client::frames::chat_info::ChatInfoDraft;
 use crate::client::frames::media_viewer;
@@ -97,6 +97,8 @@ pub(crate) enum EditTarget {
     ChatInfo(crate::client::frames::chat_info::ChatInfoField),
     /// One hex color row in the theme editor.
     ThemeColor(usize),
+    /// Caption field of the attachment bottom sheet.
+    AttachCaption,
     Message,
 }
 
@@ -300,6 +302,21 @@ pub struct MainView {
     message_attachments: Vec<PendingAttachment>,
     /// Last attachment or send error shown above the input row.
     message_error: Option<String>,
+    /// Set after the attachment sheet's Send once its files were queued into
+    /// `message_attachments`: the message is sent automatically as soon as
+    /// every attachment is stored on the server. Cleared on upload error, chat
+    /// switch and after the send.
+    message_auto_submit: bool,
+    /// Device media bottom sheet opened by the composer's attach button.
+    attach_sheet: Option<AttachSheetDraft>,
+    /// Open/close progress of the attachment sheet: 0 = hidden below the
+    /// bottom edge, 1 = docked.
+    attach_sheet_anim: Tween,
+    /// Finger pan currently dragging the attachment sheet down to close it.
+    attach_sheet_drag: SheetDrag,
+    /// Monotonic serial of sheet drafts; a background import result is only
+    /// applied to the draft that started it.
+    attach_sheet_serial: u64,
     /// Virtualized scroll state of the active chat's message list. It lives on
     /// the view so only the rows inside the viewport are built and laid out.
     message_list: ListState,

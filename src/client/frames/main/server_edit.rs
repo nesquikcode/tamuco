@@ -1,6 +1,7 @@
 //! Add/edit server dialog: field focus, toggles, avatar picking and saving
 //! the server entry.
 use gpui::{Context, Window};
+use std::time::Instant;
 use uuid::Uuid;
 
 use crate::client::config::{ClientConfig, ServerConfig};
@@ -8,6 +9,11 @@ use crate::client::frames::server_dialog::{self, ServerDialogDraft};
 use crate::client::net::NetGlobal;
 
 use super::*;
+
+/// Reveal of the server dialog's "Advanced" section: a short fade with a
+/// small downward slide, matching the modal appear curve.
+const ADVANCED_REVEAL: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(150), Easing::EaseOutCubic);
 
 impl MainView {
     pub fn open_server_dialog(
@@ -181,6 +187,14 @@ impl MainView {
                 draft.field = server_dialog::DialogField::Username;
             }
             draft.error = None;
+            // The advanced section fades and slides in/out; the tween is read
+            // in the dialog's render pass and keeps the frame loop alive while
+            // it runs.
+            draft.advanced_anim.animate_to_with(
+                if draft.advanced_open { 1.0 } else { 0.0 },
+                Instant::now(),
+                ADVANCED_REVEAL,
+            );
         }
         cx.notify();
     }

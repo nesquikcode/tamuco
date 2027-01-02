@@ -340,6 +340,9 @@ impl MainView {
         }
         if let Some(viewer) = self.media_viewer.as_mut() {
             viewer.sync(net, now);
+            // Retarget the control bar fade after `sync` created (or failed
+            // to create) the player for this frame.
+            viewer.sync_controls_anim(now);
         }
     }
 

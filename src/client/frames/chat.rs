@@ -3,6 +3,7 @@
 //! the message composer live in the `messages`, `attachments` and `composer`
 //! submodules.
 
+pub(crate) mod attach_sheet;
 mod attachments;
 mod composer;
 pub(crate) mod message_selection;
@@ -10,6 +11,7 @@ mod messages;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use attach_sheet::{AttachSheetDraft, SheetDrag};
 pub use composer::{
     AttachmentThumbnail, PendingAttachment, pending_attachment, sync_upload_animations,
 };

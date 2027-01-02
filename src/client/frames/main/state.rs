@@ -151,6 +151,11 @@ impl MainView {
             menu_fresh: false,
             message_attachments: Vec::new(),
             message_error: None,
+            message_auto_submit: false,
+            attach_sheet: None,
+            attach_sheet_anim: Tween::new(0.0),
+            attach_sheet_drag: SheetDrag::default(),
+            attach_sheet_serial: 0,
             message_list,
             message_list_chat: None,
             message_list_messages: 0,
@@ -189,11 +194,24 @@ impl MainView {
             || self.overlay_anim.is_animating(now)
             || self.closing_anim.is_animating(now)
             || self.chat_info_anim.is_animating(now)
+            || self
+                .chat_info
+                .as_ref()
+                .is_some_and(|draft| draft.tab_anim.is_animating(now))
+            || crate::client::widgets::kit::controls::toggles_animating(now)
             || self.chat_slide.is_animating(now)
+            || self.attach_sheet_anim.is_animating(now)
+            || self.attach_sheet_drag.is_dragging()
             || (self.context_menu.is_some()
                 && (self.menu_x.is_animating(now)
                     || self.menu_y.is_animating(now)
                     || self.menu_appear.is_animating(now)))
+            || self
+                .server_dialog
+                .as_ref()
+                .is_some_and(|draft| draft.advanced_anim.is_animating(now))
+            || (self.settings_page == Some(SettingsPage::Memory)
+                && settings::memory::cache_menu_animating(now))
             || self
                 .media_viewer
                 .as_ref()

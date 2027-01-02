@@ -1,6 +1,7 @@
 package dev.gpui.mobile;
 
 import android.app.Activity;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.database.Cursor;
 import android.net.Uri;
@@ -19,6 +20,8 @@ import java.util.concurrent.CountDownLatch;
 /** GPUI file prompts import SAF documents into cache before releasing URI access. */
 public final class GpuiPathPicker extends Activity {
     private static final int PICK_FILES = 9010;
+    /** Attachment limit enforced by the Rust protocol (`MAX_FILE_SIZE`). */
+    private static final long MAX_IMPORT_BYTES = 1L << 30; // 1 GiB
     private static Request pending;
     private Request request;
 
@@ -124,8 +127,17 @@ public final class GpuiPathPicker extends Activity {
     }
 
     private File importFile(Uri uri) throws IOException {
+        return importUri(getContentResolver(), uri, getCacheDir());
+    }
+
+    /**
+     * Copies a content URI into its own {@code gpui-import-<uuid>} directory
+     * under {@code cacheDir}. Shared with {@link GpuiMediaLibrary} so media
+     * library imports use the exact same layout and name sanitizing.
+     */
+    static File importUri(ContentResolver resolver, Uri uri, File cacheDir) throws IOException {
         String name = null;
-        try (Cursor cursor = getContentResolver().query(uri,
+        try (Cursor cursor = resolver.query(uri,
                 new String[] { OpenableColumns.DISPLAY_NAME }, null, null, null)) {
             if (cursor != null && cursor.moveToFirst()) name = cursor.getString(0);
         }
@@ -135,16 +147,28 @@ public final class GpuiPathPicker extends Activity {
         if (name == null) name = "attachment";
         name = name.replace('/', '_').replace('\\', '_').replace('\0', '_');
         if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "attachment";
-        File directory = new File(getCacheDir(), "gpui-import-" + UUID.randomUUID());
+        File directory = new File(cacheDir, "gpui-import-" + UUID.randomUUID());
         if (!directory.mkdir()) throw new IOException("Could not create import directory");
         File file = new File(directory, name);
-        try (InputStream input = getContentResolver().openInputStream(uri);
-             FileOutputStream output = new FileOutputStream(file)) {
+        try (InputStream input = resolver.openInputStream(uri)) {
             if (input == null) throw new IOException("Could not read selected document");
-            byte[] buffer = new byte[64 * 1024];
-            int count;
-            while ((count = input.read(buffer)) != -1) output.write(buffer, 0, count);
+            try (FileOutputStream output = new FileOutputStream(file)) {
+                byte[] buffer = new byte[64 * 1024];
+                long total = 0L;
+                int count;
+                while ((count = input.read(buffer)) != -1) {
+                    // The provider's SIZE column is advisory; enforce the
+                    // protocol limit on the actual bytes streamed.
+                    total += count;
+                    if (total > MAX_IMPORT_BYTES) {
+                        throw new IOException("Selected file exceeds the "
+                                + (MAX_IMPORT_BYTES >> 20) + " MiB attachment limit");
+                    }
+                    output.write(buffer, 0, count);
+                }
+            }
         } catch (Exception error) {
+            // Never leave a partial gpui-import-<uuid> directory behind.
             file.delete();
             directory.delete();
             throw error;

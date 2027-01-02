@@ -1,5 +1,5 @@
-//! Theme editing draft: presets, style/accent/metric actions, grouped hex
-//! color rows, preview/persist and cached labels.
+//! Theme editing draft: presets, style/accent/metric/Glass-parameter actions,
+//! grouped hex color rows, preview/persist and cached labels.
 //!
 //! The draft keeps the unscaled theme so saving never folds the UI scale into
 //! the theme JSON; the preview is scaled when applied by the view. Every
@@ -15,9 +15,10 @@ use gpui::{Rgba, SharedString};
 
 use crate::client::config::save_json_atomic;
 use crate::client::theme::{
-    AccentChoice, COLOR_GROUPS, HexColor, Theme, ThemeColors, ThemePreset, ThemeStyle, color_label,
-    parse_hex_color,
+    AccentChoice, COLOR_GROUPS, GLASS_OPACITY_MAX, GLASS_OPACITY_MIN, HexColor, Theme, ThemeColors,
+    ThemePreset, ThemeStyle, color_label, parse_hex_color,
 };
+use crate::client::widgets::kit::KitStyle;
 use crate::client::widgets::text_edit::TextCursor;
 
 /// Largest corner radius the editor slider reaches (pixels, unscaled).
@@ -55,9 +56,17 @@ pub struct ThemeEditDraft {
     pub(super) radius_label: SharedString,
     pub(super) density_label: SharedString,
     pub(super) font_label: SharedString,
+    /// Cached value labels of the Glass sliders (whole percents).
+    pub(super) glass_opacity_label: SharedString,
+    pub(super) glass_matte_label: SharedString,
     /// `ui_scale` the preview is rendered with; slider labels show effective
     /// pixels (unscaled metric × scale) while the stored metric stays unscaled.
     scale: f32,
+    /// Kit snapshot with the layout metrics captured when the draft opened,
+    /// scaled like the live theme. The appearance page lays itself out with
+    /// these frozen metrics while the rest of the app previews edited ones,
+    /// so dragging a metric slider never reflows the editor above the finger.
+    layout: KitStyle,
     /// Cached preset highlight: the preset whose colors equal the effective
     /// colors (base with valid rows applied). Refreshed on edits, never while
     /// painting.
@@ -171,6 +180,9 @@ impl ThemeEditDraft {
         } else {
             1.0
         };
+        // Frozen layout metrics for the editor itself: the live theme is
+        // scaled by `ui_scale`, so the baseline snapshot must be too.
+        let layout = KitStyle::from_theme(&base.clone().scaled(scale));
         let info_name: SharedString = base.name.clone().into();
         let info_scale: SharedString = format!("{scale:.2}x").into();
         let info_dir: SharedString = path
@@ -195,7 +207,10 @@ impl ThemeEditDraft {
             radius_label: SharedString::default(),
             density_label: SharedString::default(),
             font_label: SharedString::default(),
+            glass_opacity_label: SharedString::default(),
+            glass_matte_label: SharedString::default(),
             scale,
+            layout,
             selected_preset: None,
             selected_accent: None,
             info_name,
@@ -205,6 +220,7 @@ impl ThemeEditDraft {
         };
         draft.refresh_accents();
         draft.refresh_metric_labels();
+        draft.refresh_glass_labels();
         draft.refresh_selection();
         draft
     }
@@ -240,6 +256,14 @@ impl ThemeEditDraft {
     /// Current unscaled base theme (style, metrics and unedited colors).
     pub(super) fn theme(&self) -> &Theme {
         &self.base
+    }
+
+    /// Applies the layout metrics captured when the draft opened to a live kit
+    /// snapshot. Colors, radius and style flags stay live (palette and corner
+    /// radius edits still preview inside the editor), while spacing and font
+    /// metrics never reflow the editor during a slider drag.
+    pub(super) fn freeze_layout(&self, live: KitStyle) -> KitStyle {
+        live.with_layout_of(&self.layout)
     }
 
     /// Whether the effective colors (base with valid rows applied) match
@@ -291,8 +315,11 @@ impl ThemeEditDraft {
         self.base.colors = theme.colors.clone();
         self.base.style = theme.style;
         self.base.metrics = theme.metrics.clone();
+        self.base.glass_opacity = theme.glass_opacity;
+        self.base.glass_matte = theme.glass_matte;
         self.base.name = theme.name.clone();
         self.refresh_accents();
+        self.refresh_glass_labels();
         self.refresh_selection();
     }
 
@@ -317,7 +344,8 @@ impl ThemeEditDraft {
 
     // --- Presets, style, accent and metrics -----------------------------
 
-    /// Applies a preset palette, keeping the currently selected style.
+    /// Applies a preset palette, keeping the currently selected style (its
+    /// metric and Glass parameter defaults are reinstalled, like the metrics).
     pub fn apply_preset(&mut self, preset: ThemePreset) {
         let style = self.base.style;
         let mut next = preset.theme();
@@ -327,8 +355,10 @@ impl ThemeEditDraft {
         self.resync();
     }
 
-    /// Applies a visual style and its metric defaults; colors are preserved,
-    /// including hex edits typed into the rows but not yet saved.
+    /// Applies a visual style with its metric and Glass parameter defaults
+    /// (switching to Glass installs opacity/matte defaults, Calm/Compact
+    /// neutralize them); colors are preserved, including hex edits typed into
+    /// the rows but not yet saved.
     pub fn apply_style(&mut self, style: ThemeStyle) {
         self.sync_rows_into_base();
         self.base.apply_style(style);
@@ -365,6 +395,17 @@ impl ThemeEditDraft {
         ((self.base.metrics.font_size - FONT_MIN) / (FONT_MAX - FONT_MIN)).clamp(0.0, 1.0)
     }
 
+    /// Slider fraction (`0..=1`) of the Glass panel opacity.
+    pub(super) fn glass_opacity_fraction(&self) -> f32 {
+        ((self.base.glass_opacity - GLASS_OPACITY_MIN) / (GLASS_OPACITY_MAX - GLASS_OPACITY_MIN))
+            .clamp(0.0, 1.0)
+    }
+
+    /// Slider fraction (`0..=1`) of the Glass matte amount.
+    pub(super) fn glass_matte_fraction(&self) -> f32 {
+        self.base.glass_matte.clamp(0.0, 1.0)
+    }
+
     /// Sets the corner radius from a slider fraction.
     pub fn set_radius_fraction(&mut self, fraction: f32) {
         self.base.metrics.corner_radius = (fraction.clamp(0.0, 1.0) * RADIUS_MAX).round();
@@ -390,6 +431,23 @@ impl ThemeEditDraft {
         self.base.metrics.small_font_size = (font * 0.86).round().clamp(8.0, 22.0);
         self.base.metrics.title_font_size = (font * 1.16).round().clamp(12.0, 40.0);
         self.refresh_metric_labels();
+    }
+
+    /// Sets the Glass panel opacity from a slider fraction. Stored as a whole
+    /// percent (`0.40..=1.0`) so the JSON stays clean and the label is exact.
+    pub fn set_glass_opacity_fraction(&mut self, fraction: f32) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        let value = GLASS_OPACITY_MIN + fraction * (GLASS_OPACITY_MAX - GLASS_OPACITY_MIN);
+        self.base.glass_opacity = ((value * 100.0).round() / 100.0).clamp(0.0, 1.0);
+        self.refresh_glass_labels();
+    }
+
+    /// Sets the Glass matte amount from a slider fraction, stored as a whole
+    /// percent (`0.0..=1.0`).
+    pub fn set_glass_matte_fraction(&mut self, fraction: f32) {
+        let fraction = fraction.clamp(0.0, 1.0);
+        self.base.glass_matte = ((fraction * 100.0).round() / 100.0).clamp(0.0, 1.0);
+        self.refresh_glass_labels();
     }
 
     /// Copies every valid row value into `base.colors`, so an action that
@@ -420,6 +478,7 @@ impl ThemeEditDraft {
         }
         self.refresh_accents();
         self.refresh_metric_labels();
+        self.refresh_glass_labels();
         self.refresh_selection();
     }
 
@@ -458,6 +517,14 @@ impl ThemeEditDraft {
         self.radius_label = SharedString::from(px_label(metrics.corner_radius));
         self.density_label = SharedString::from(px_label(metrics.spacing));
         self.font_label = SharedString::from(px_label(metrics.font_size));
+    }
+
+    /// Cached Glass slider labels as whole percents ("80 %", "50 %"), so a
+    /// frame of the editor never formats a number.
+    fn refresh_glass_labels(&mut self) {
+        let percent = |value: f32| format!("{:.0} %", value.clamp(0.0, 1.0) * 100.0);
+        self.glass_opacity_label = SharedString::from(percent(self.base.glass_opacity));
+        self.glass_matte_label = SharedString::from(percent(self.base.glass_matte));
     }
 }
 
@@ -814,6 +881,91 @@ mod tests {
     }
 
     #[test]
+    fn glass_sliders_map_fractions_labels_and_follow_style() {
+        use crate::client::theme::{GLASS_MATTE_DEFAULT, GLASS_OPACITY_DEFAULT};
+
+        let mut edit = draft(Theme::default());
+        edit.apply_style(ThemeStyle::Glass);
+        assert_eq!(edit.theme().glass_opacity, GLASS_OPACITY_DEFAULT);
+        assert_eq!(edit.theme().glass_matte, GLASS_MATTE_DEFAULT);
+        assert_eq!(edit.glass_opacity_label.as_str(), "80 %");
+        assert_eq!(edit.glass_matte_label.as_str(), "50 %");
+        let expected_opacity =
+            (GLASS_OPACITY_DEFAULT - GLASS_OPACITY_MIN) / (GLASS_OPACITY_MAX - GLASS_OPACITY_MIN);
+        assert!((edit.glass_opacity_fraction() - expected_opacity).abs() < 1e-4);
+        assert!((edit.glass_matte_fraction() - 0.5).abs() < 1e-4);
+
+        edit.set_glass_opacity_fraction(0.0);
+        assert_eq!(edit.theme().glass_opacity, GLASS_OPACITY_MIN);
+        assert_eq!(edit.glass_opacity_label.as_str(), "40 %");
+        edit.set_glass_opacity_fraction(1.0);
+        assert_eq!(edit.theme().glass_opacity, GLASS_OPACITY_MAX);
+        assert_eq!(edit.glass_opacity_label.as_str(), "100 %");
+
+        edit.set_glass_matte_fraction(0.25);
+        assert_eq!(edit.theme().glass_matte, 0.25);
+        assert_eq!(edit.glass_matte_label.as_str(), "25 %");
+
+        // The preview carries the parameters and sync_from_preview keeps
+        // them (otherwise they would be lost on persist).
+        let (theme, error) = edit.preview();
+        assert!(error.is_none());
+        edit.sync_from_preview(&theme);
+        assert_eq!(edit.theme().glass_opacity, GLASS_OPACITY_MAX);
+        assert_eq!(edit.theme().glass_matte, 0.25);
+
+        // Style switches neutralize/install the parameters and refresh labels.
+        edit.apply_style(ThemeStyle::Calm);
+        assert_eq!(edit.theme().glass_opacity, 1.0);
+        assert_eq!(edit.theme().glass_matte, 0.0);
+        assert_eq!(edit.glass_opacity_label.as_str(), "100 %");
+        assert_eq!(edit.glass_matte_label.as_str(), "0 %");
+        edit.apply_style(ThemeStyle::Glass);
+        assert_eq!(edit.glass_opacity_label.as_str(), "80 %");
+        assert_eq!(edit.glass_matte_label.as_str(), "50 %");
+
+        // Reset returns to the neutral Calm default.
+        edit.reset();
+        assert_eq!(edit.glass_opacity_label.as_str(), "100 %");
+        assert_eq!(edit.glass_matte_label.as_str(), "0 %");
+    }
+
+    #[test]
+    fn persist_writes_glass_parameter_changes() {
+        use crate::client::theme::GLASS_OPACITY_MIN;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tamuco-theme-glass-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp theme dir");
+        let path = dir.join("default.json");
+
+        let mut edit = ThemeEditDraft::new(Theme::default(), path.clone(), 1.0);
+        edit.apply_style(ThemeStyle::Glass);
+        edit.set_glass_opacity_fraction(0.0);
+        edit.set_glass_matte_fraction(1.0);
+        let (theme, error) = edit.preview();
+        assert!(error.is_none());
+        assert_eq!(theme.glass_opacity, GLASS_OPACITY_MIN);
+        edit.persist(&theme).expect("save glass theme");
+
+        let raw = std::fs::read_to_string(&path).expect("read saved theme");
+        let saved: Theme = serde_json::from_str(&raw).expect("parse saved theme");
+        assert_eq!(saved.style, ThemeStyle::Glass);
+        assert_eq!(saved.glass_opacity, GLASS_OPACITY_MIN);
+        assert_eq!(saved.glass_matte, 1.0);
+
+        // Persisting the same preview again does not rewrite the file: the
+        // serialized theme (including both glass fields) matches `saved`.
+        edit.persist(&theme).expect("no-op persist");
+        assert_eq!(std::fs::read_to_string(&path).expect("read theme"), raw);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn metric_labels_show_effective_scaled_pixels() {
         let mut edit =
             ThemeEditDraft::new(Theme::default(), PathBuf::from("themes/default.json"), 1.5);
@@ -834,6 +986,41 @@ mod tests {
             edit.radius_label.as_str(),
             format!("{:.0} px", RADIUS_MAX * 1.5)
         );
+    }
+
+    #[test]
+    fn layout_kit_stays_frozen_while_preview_metrics_change() {
+        let base = Theme::default();
+        let opened = KitStyle::from_theme(&base);
+        let mut edit = draft(base);
+
+        edit.set_density_fraction(1.0);
+        edit.set_font_fraction(1.0);
+        let (theme, error) = edit.preview();
+        assert!(error.is_none());
+
+        // The live snapshot follows the edited theme, the editor kit keeps
+        // the metrics captured when the draft opened.
+        let live = KitStyle::from_theme(&theme);
+        let frozen = edit.freeze_layout(live);
+        assert_ne!(live.spacing, opened.spacing);
+        assert_ne!(live.font_size, opened.font_size);
+        assert_eq!(frozen.spacing, opened.spacing);
+        assert_eq!(frozen.small_spacing, opened.small_spacing);
+        assert_eq!(frozen.font_size, opened.font_size);
+        assert_eq!(frozen.small_font_size, opened.small_font_size);
+        assert_eq!(frozen.title_font_size, opened.title_font_size);
+
+        // Radius and colors still preview live inside the editor.
+        edit.set_radius_fraction(1.0);
+        edit.apply_accent(AccentChoice::Rose);
+        let (theme, _) = edit.preview();
+        let live = KitStyle::from_theme(&theme);
+        let frozen = edit.freeze_layout(live);
+        assert_eq!(frozen.radius, live.radius);
+        assert_ne!(frozen.radius, opened.radius);
+        assert_eq!(frozen.accent, live.accent);
+        assert_ne!(frozen.accent, opened.accent);
     }
 
     #[test]

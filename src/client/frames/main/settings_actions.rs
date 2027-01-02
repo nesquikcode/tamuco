@@ -291,6 +291,25 @@ impl MainView {
         self.preview_theme_edit(cx);
     }
 
+    /// Sets the Glass panel opacity from the editor slider fraction
+    /// (`0..=1`). Live preview only; [`MainView::commit_theme_edit`] saves on
+    /// release.
+    pub fn set_theme_glass_opacity(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.set_glass_opacity_fraction(fraction);
+        }
+        self.preview_theme_edit(cx);
+    }
+
+    /// Sets the Glass matte amount from the editor slider fraction (`0..=1`).
+    /// Live preview only; [`MainView::commit_theme_edit`] saves on release.
+    pub fn set_theme_glass_matte(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(draft) = self.theme_edit.as_mut() {
+            draft.set_glass_matte_fraction(fraction);
+        }
+        self.preview_theme_edit(cx);
+    }
+
     /// Restores the built-in default theme (Tamuco Slate, Calm) and saves it.
     pub fn reset_theme_edit(
         &mut self,

@@ -92,6 +92,82 @@ that `cargo-ndk` may also drop extra `lib*.so` files next to `libtamuco.so`
 (companion cdylibs of dependencies). Only `libtamuco.so` is needed inside
 the APK, so delete the others after copying.
 
+## Runtime permissions and the media library
+
+Runtime permission helpers live in `GpuiPermissions.java`; the actual system
+dialog is shown by the transparent `GpuiPermissionActivity` (declared in
+`AndroidManifest.xml` together with `GpuiPathPicker` and `GpuiPickerActivity`),
+because the `NativeActivity` never receives `onRequestPermissionsResult`.
+`GpuiPermissions.requestPermissions(Activity, "permA|permB")` takes
+pipe-separated permissions, blocks the calling thread on a latch until the user
+answers, and returns pipe-separated status ints. Requests are single-flight
+and must run on a worker thread (awaiting the latch on the main thread throws
+`IllegalStateException`): `GpuiPermissions.requestViaActivity` holds
+`REQUEST_LOCK`, installs one `GpuiPermissionActivity.Request`, launches the
+helper Activity on the UI thread via `activity.runOnUiThread`, waits at most
+5 minutes (`REQUEST_TIMEOUT_MS`) and clears the static request in `finally`
+on every path (grant, denial, exception, interrupt, timeout). If
+`GpuiPermissionActivity.install` refuses a request (another one is pending),
+the result array is filled with `PackageManager.PERMISSION_DENIED` explicitly —
+a zero-filled `int[]` would read as `PERMISSION_GRANTED` (0).
+
+The attachment bottom sheet lists device media through
+`app/src/main/java/dev/gpui/mobile/GpuiMediaLibrary.java` (JNI bridge in
+`src/client/media_library/android.rs`, called from worker threads only):
+
+- **Manifest permissions:** `READ_MEDIA_IMAGES`, `READ_MEDIA_VIDEO`,
+  `READ_MEDIA_AUDIO` (Android 13+, requested per tab) and
+  `READ_EXTERNAL_STORAGE` with `android:maxSdkVersion="32"` for Android 12 and
+  older.
+- **Tabs:** `queryTab(activity, tab, offset, limit)` — `tab = 0` Media (images
+  + videos from `MediaStore.Files`, with duration), `tab = 1` Music
+  (`MediaStore.Audio.Media.EXTERNAL_CONTENT_URI`), `tab = 2` Files (non-media
+  `MediaStore.Files` rows, playlists excluded). Rows are sorted
+  `DATE_ADDED DESC, _ID DESC` (the `_ID` tie-breaker keeps OFFSET paging stable
+  when several files share the same one-second `DATE_ADDED`) with
+  `LIMIT/OFFSET` appended and a cursor-skip fallback if a provider rejects it;
+  `is_pending = 0` is added on API 29+. A `SecurityException` from MediaStore
+  returns `null` instead of an empty page, and so does `queryRows` when the
+  provider yields a `null` `Cursor` without throwing (a non-null empty cursor
+  still produces an empty array — a genuinely empty library); the Rust side
+  re-checks the tab's permission and reports `NeedsPermission` when the grant
+  was revoked (otherwise `Failed`), and a failed query never upgrades the
+  cached state to `Ready`/`Granted`. Encoded rows are
+  `uri \t name \t size \t mime \t durationMs \t dateMs`.
+- **Permission flow:** `hasTabPermission(activity, tab)` and
+  `requestTabPermissions(activity, tab)` request `READ_MEDIA_IMAGES` +
+  `READ_MEDIA_VIDEO` for Media, `READ_MEDIA_AUDIO` for Music, nothing for
+  Files on API 33+ (and `READ_EXTERNAL_STORAGE` below 33);
+  `openSettings(activity)` opens the app's system settings page for the
+  "denied" fallback. The Rust side caches the state per tab and never calls
+  JNI from the render thread; the per-tab `requesting` guard is cleared on
+  every outcome (grant, denial, panic, failed worker spawn), so the
+  «Разрешить доступ» button never stays dead. A permission that is revoked
+  between the check and the MediaStore query shows the `NeedsPermission`
+  screen with the prompt, not an empty `Ready` library.
+- **Thumbnails:** `thumbnail(activity, uri, key)` writes a 256 px JPEG
+  (quality 85) to `getCacheDir()/media-thumbs/<key>.jpg` (`key` must match
+  `[0-9a-fA-F]+`), reuses an existing file, decodes through
+  `ContentResolver.loadThumbnail` on API 29+, `MediaMetadataRetriever` for
+  video and a sampled `BitmapFactory` decode otherwise. The directory is pruned
+  to 512 files (checked every 32nd write).
+- **Import:** `importMedia(activity, uri)` copies the content URI through
+  `GpuiPathPicker.importUri` into `getCacheDir()/gpui-import-<uuid>/<display
+  name>` — the same layout and name sanitizing as the path picker — where the
+  existing attachment flow can read it after the URI grant is gone. The Rust
+  side rejects entries larger than the 1 GiB protocol limit before copying,
+  `importUri` enforces the same 1 GiB cap (`MAX_IMPORT_BYTES`) on the bytes
+  actually streamed — the provider's `SIZE` column is advisory — and deletes
+  the partial file and its `gpui-import-<uuid>` directory on any error. After
+  the copy the Rust side validates that the imported path is a non-empty
+  regular file within the limit and removes the cache copy on failure or
+  cancel; `discard_imported` only ever removes `gpui-import-*` directories that
+  are immediate children of the app cache directory.
+- **Limitations:** there is no directory listing; on Android 13+ the Files tab
+  only sees documents MediaStore exposes (the SAF «Обзор…» picker stays the
+  fallback for everything else), and desktop has no MediaStore at all — the
+  desktop library scans Pictures/Videos/Music/Downloads/Documents instead.
+
 ## Signing
 
 CI signs release APKs (arm64-v8a, armeabi-v7a, universal) with the

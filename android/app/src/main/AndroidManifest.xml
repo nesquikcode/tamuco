@@ -10,6 +10,18 @@
          permission; the installer prompt still controls the actual install. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Device media library in the attachment bottom sheet (GpuiMediaLibrary).
+         Android 13+ scopes media access per type and asks at runtime; Android
+         12 and older use the single storage read permission. Nothing here is
+         used for writing or for non-media files on 13+ (SAF "Browse…" covers
+         those). -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
     <uses-feature
         android:name="android.hardware.vulkan.level"
         android:required="false"

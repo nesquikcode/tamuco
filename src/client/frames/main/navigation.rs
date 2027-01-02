@@ -399,8 +399,12 @@ impl MainView {
             self.message_error = None;
             self.chat_info = None;
             self.chat_info_anim.set(0.0);
+            self.attach_sheet = None;
+            self.attach_sheet_anim.set(0.0);
+            self.attach_sheet_drag = SheetDrag::default();
             self.media_viewer = None;
             self.stop_audio();
+            self.message_auto_submit = false;
         }
         // Desktop has no software keyboard: keep typing routed to the message
         // field as soon as a chat is opened. On mobile the user taps the field
@@ -427,8 +431,12 @@ impl MainView {
         self.message_attachments.clear();
         self.message_error = None;
         self.message_focused = false;
+        self.message_auto_submit = false;
         self.chat_info = None;
         self.chat_info_anim.set(0.0);
+        self.attach_sheet = None;
+        self.attach_sheet_anim.set(0.0);
+        self.attach_sheet_drag = SheetDrag::default();
         self.media_viewer = None;
         self.stop_audio();
         self.begin_chat_close();

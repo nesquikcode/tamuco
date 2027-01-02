@@ -1720,11 +1720,19 @@ Fourteen new unit tests cover the caches and invariants below.
   `0.92 + 0.08 * appear` (or any other width scaling by `appear`); library
   tests 281 passed and `cargo check --all-features` under `-D warnings` exits 0
   (reported for the follow-up; not re-run by the docs pass).
-- **C6 — top bar keeps a constant height during the mobile slide.** The bar is
-  no longer shrunk with the tween; it is dropped only once `chat_slide >= 1.0`
-  (`frames/main/render.rs:406-422`). Final state is identical to before; the
-  body is not re-laid out on intermediate frames (approved visual trade-off:
-  the bar disappears at the end of the slide instead of shrinking smoothly).
+- **C6 — mobile slide: constant geometry, offsets only.** The bar is no longer
+  shrunk with the tween (`frames/main/render.rs`), so the body is not re-laid
+  out on intermediate frames. First version (§7.22): constant-height bar dropped
+  at `chat_slide >= 1.0` (approved trade-off: the bar disappeared at the end of
+  the slide instead of shrinking smoothly). **Revised in §7.25**, removing the
+  trade-off: the chat pane is mounted at the root with a constant
+  `content_height` and only `top = chat_pane_top(H, slide)` /
+  `left = chat_pane_left(width, slide)` move; the top bar keeps a constant slot
+  height and its content is translated up by `topbar_exit_offset(H, slide)`
+  and clipped by `overflow_hidden`, so the visible strip shrinks to zero as
+  the pane rises. No width or height is tweened and the message list is never
+  re-laid out on an animation frame; helpers and unit tests live in
+  `frames/main/render.rs`.
 - **C4/C7 — message list per-frame allocations.** The row closure takes `Arc`
   snapshots of the pending queue, chats and audio state (`message_list`,
   `frames/chat/messages.rs:51-90`), so cloning a handle replaces copying the
@@ -2031,6 +2039,11 @@ solid pipeline, and one instance bind group per frame".
   `frames/main/render.rs` (§8 P3); `frames/main/render.rs` still clones
   `ClientConfig` and `Theme` per frame.
 
+**Cross-reference (updated in §7.25):** the theme editor's appearance grid,
+the Glass opacity/matte parameters and the animation waves (including the
+revised mobile pane/top-bar transition that replaces the C6 trade-off) landed
+as a follow-up UI batch; see §7.25.
+
 **Limits of verification.** No device numbers for this batch: the theme/kit/icon
 changes are visual and their cost is unit-tested (`KitStyle` snapshot matches
 the theme tokens, `Theme` contrast/style/preset tests, icon registry test) but
@@ -2042,6 +2055,426 @@ and after on the theme page; `tick` during an appear animation and the mobile
 slide; `cadence` to confirm nothing turned idle frames into late ones; and a
 Linux run of the headless `RoundedSolid` / `BorderSolid` byte-equivalence
 tests.
+
+### 7.25 Round twenty-three: appearance grid, Glass parameters, animation waves (January 2027)
+
+A follow-up UI batch on top of §7.24 (plus a separate attach-sheet/media
+library feature landing concurrently, not covered here — see §7.26). It is
+**not profiled on a device**; the limits are at the end. Contract details for the kit and
+theme tokens live in [`docs/UI_KIT.md`](UI_KIT.md).
+
+#### a) Kit and appearance page (`widgets/kit/**`, `frames/settings/appearance.rs`, `frames/settings/theme.rs`)
+
+- **`LabelAlign { Center, Start }`** (`widgets/kit/mod.rs`; `Center` is the
+  default). `Button::label_align` and `SegmentedControl::label_align` set it;
+  `Start` left-aligns the label with symmetric horizontal padding
+  (`px(kit.small_spacing)`) and truncates inside a flex-1 wrapper. Applies to
+  the style and window-background `SegmentedControl`s and the reset button.
+- **Fixed widths.** `Card::width`, `Chip::width` (fixed px, left-aligned
+  content, chip truncates) and `Slider::value_width` (fixed, right-aligned
+  value column so growing numbers never shift a slider header). The Appearance
+  page derives one static column width per edit session:
+  `grid_column_width(content_width, gap) = floor((content_width - gap) / 2)`
+  (`.max(1.0)`), computed from the modal's inner width (`panel_width - 2 *
+  (kit.spacing + 4.0) - 2.0`, `frames/settings/page.rs`) and the frozen tile
+  gap. Preset `Card`s and accent `Chip`s form an equal-width two-column grid;
+  the window background appears as a full-width `SegmentedControl` with
+  `LabelAlign::Start`; chat-info members render as full-width left-aligned
+  `ListRow`s.
+- **`KitStyle::with_layout_of(layout)`** copies `spacing`, `small_spacing`,
+  `control_height` and the three font sizes from `layout`, keeping colours,
+  radius and style flags live.
+- **Theme editor frozen layout.** `ThemeEditDraft` keeps
+  `layout: KitStyle`, captured in `new` from `KitStyle::from_theme(&base.clone().scaled(scale))`;
+  `freeze_layout(live)` returns `live.with_layout_of(&self.layout)` and the
+  appearance body lays out with it. Dragging density/font (or switching style)
+  previews the live theme in the rest of the app but never reflows the editor
+  above the finger; the frozen layout is set at draft creation, so a style
+  switch does not change the editor's own layout metrics until the page is
+  reopened. Only colours/radius/style flags stay live. No per-frame relayout:
+  preview edits repaint with the same geometry.
+- Tests (from source, not re-run by this docs pass):
+  `layout_snapshot_freezes_spacing_and_fonts_but_keeps_colors_and_radius`
+  (`widgets/kit/mod.rs`),
+  `layout_kit_stays_frozen_while_preview_metrics_change`
+  (`frames/settings/theme.rs`).
+
+#### b) Glass theme parameters (`src/client/theme.rs`, `frames/settings/{theme,appearance}.rs`, `frames/main/settings_actions.rs`)
+
+- **Fields.** `Theme` gained `glass_opacity` (`0.40..=1.0`, default `0.80`)
+  and `glass_matte` (`0.0..=1.0`, default `0.50`). `ThemeRaw` keeps both
+  optional: files written before them load with the style's defaults (Glass
+  `0.80` / `0.50`, Calm/Compact `1.0` / `0.0`). `Theme::normalize` clamps both
+  (non-finite -> style default). `apply_style` installs the new style's values
+  (re-applying Glass keeps the user's values) and neutralizes them on
+  Calm/Compact; `apply_preset` reinstalls the selected style's defaults, like
+  the metrics.
+- **Tokens.** `surface_alpha()` = `glass_opacity` for Glass (`1.0` otherwise);
+  new `matte()`, `frost()` (near-white on dark themes, cool haze on light),
+  private `frosted()` (mix toward `frost()` by `matte * 0.30`, alpha kept),
+  and `surface_alt()`; `panel_bg()` = frosted `surface` with alpha multiplied
+  by `surface_alpha()`; Glass `overlay()` = `scrim.a * (0.60 + 0.40 *
+  surface_alpha)`; Glass `border()` = 30 % toward `text_primary`, then mix
+  toward `frost()` by `matte * 0.35` and alpha `+ matte * 0.20`; `shadow()`
+  alpha scaled by `1.0 - 0.40 * matte`. `KitStyle::from_theme` uses these
+  helpers and carries a `frost` tint.
+- **No blur, no grain.** `gpui-pre` 0.3.12 has no blur API and no image
+  tiling/repeat; matte is a milky tint + lighter border sheen + softened
+  shadow, not a shader. A Glass panel stays one plain quad (no extra pass), so
+  the cost is token arithmetic, not fill rate.
+- **Editor.** Cached labels `glass_opacity_label` / `glass_matte_label` in
+  whole percents (`"80 %"`) refreshed by `refresh_glass_labels`;
+  `set_glass_opacity_fraction` / `set_glass_matte_fraction` store whole
+  percents; `sync_from_preview` copies both and `persist` includes them; the
+  «Стекло» section with sliders «Прозрачность» / «Матовость» renders only for
+  `ThemeStyle::Glass`. Actions `set_theme_glass_opacity` /
+  `set_theme_glass_matte` (`frames/main/settings_actions.rs`) follow the
+  preview/commit contract (`preview_theme_edit` -> `commit_theme_edit`).
+- **Known scope:** surfaces painted from raw tokens (chat background
+  `colors.chat`, top bar `colors.top_bar`, desktop root
+  `colors.window_background`, message bubbles, raw `colors.surface_alt` reads)
+  are not affected by `glass_opacity` / `glass_matte` / style.
+- Tests (source): `glass_params_default_per_style_and_round_trip`,
+  `theme_without_glass_fields_gets_style_defaults`,
+  `apply_style_resets_or_neutralizes_glass_params`,
+  `glass_opacity_and_matte_drive_the_theme_tokens` (`theme.rs`);
+  `glass_kit_tokens_follow_opacity_and_matte` (`widgets/kit/mod.rs`);
+  `glass_sliders_map_fractions_labels_and_follow_style`,
+  `persist_writes_glass_parameter_changes` (`frames/settings/theme.rs`).
+
+#### c) Animation waves 1 and 2
+
+- **Mobile pane and top bar (revises §7.22 C6).** The chat pane is mounted at
+  the root as an absolute wrapper with `w_full`, `h(content_height)` and
+  `overflow_hidden`; its child keeps the full `content_height` and is placed
+  with `top(chat_pane_top(theme.metrics.top_bar_height, slide))` and
+  `left(chat_pane_left(layout.width, slide))`, carries `.occlude()` and the
+  `dismiss_text_input` mouse-down handler (it left the body). The app top bar
+  keeps a constant `top_bar_height` slot (`overflow_hidden`) with its content
+  translated by `topbar_exit_offset(bar_height, slide)`; the bar is mounted
+  while `chat_slide < 1.0 || chat_closing`. No width/height tween; the message
+  list is not re-laid out. Helpers + tests
+  `mobile_chat_pane_glides_up_in_step_with_the_top_bar` and
+  `mobile_chat_pane_offsets_clamp_out_of_range_slides` in
+  `frames/main/render.rs`.
+- **Single animation clock.** `MainView::is_animating(now)`
+  (`frames/main/state.rs`) is the one source `render` uses for
+  `window.request_animation_frame()`; it now includes
+  `server_dialog.advanced_anim`, `settings::memory::cache_menu_animating(now)`
+  (only while the Memory page is shown), `chat_info.tab_anim`,
+  `kit::controls::toggles_animating(now)` and `MediaViewer::is_animating(now)`
+  on top of the existing tweens.
+- **Media viewer entrance and controls** (`frames/media_viewer.rs`,
+  `frames/media_viewer/render.rs`, `frames/main/media.rs`). The media block
+  rises `VIEWER_APPEAR_SLIDE = 12 px` while fading (`viewer_appear_offset`),
+  chrome/close-button/counter/rotate controls fade with `appear`, and the
+  video control bar fades with `appear * controls_anim`. `controls_anim` is a
+  140 ms EaseOutCubic tween (show / auto-hide) retargeted once per frame by
+  `MediaViewer::sync_controls_anim` from `sync_media_viewer`; closing
+  reverses the entrance. The Android native surface path still receives the
+  fitted media rect unchanged (the entrance offset is on the GPUI layer).
+- **Server dialog «Advanced»** (`frames/server_dialog/draft.rs`,
+  `render.rs`, `frames/main/server_edit.rs`). `advanced_anim` is a 150 ms
+  EaseOutCubic tween with `.opacity(advanced)` and
+  `.mt((1.0 - advanced) * 8.0)`; the section stays mounted while open or
+  `advanced > 0.001`; a dialog opened with it expanded starts settled at `1.0`.
+- **Memory cache server dropdown** (`frames/settings/memory.rs`). Thread-local
+  `CACHE_MENU_TWEEN`, 140 ms EaseOutCubic, opacity + `mt((1 - p) * 6.0)`,
+  retargeted once per frame from `MainView::render` via
+  `sync_cache_menu_anim`; mounted while open or `p > 0.001`.
+- **Chat-info tabs** (`frames/chat_info.rs`, `frames/main/chat_info_actions.rs`).
+  `SegmentedControl::selection_position(f32)` is opt-in: one absolute pill at
+  relative `left`/`w` from `segment_indicator(position, option_count)` over
+  gap-less flex cells, label colours lerped by `mix` weight; without it the
+  default instant per-segment highlight is unchanged.
+  `ChatInfoDraft::start_tab_transition` runs a 200 ms EaseInOutCubic crossfade
+  + 28 px horizontal slide (`TAB_TRANSITION`, `tab_slide_offset`, `tab_fade`,
+  `tab_indicator_position`); the outgoing page is rendered passive (no
+  handlers) with `.occlude()`; a rapid reverse rewinds from the current
+  progress; subpages jump instantly (`jump_to_page`). The two tab pages keep
+  separate `ScrollHandle`s and ids (`chat-info-body-info` /
+  `chat-info-body-notifications`). Tests:
+  `tab_slide_moves_layers_in_opposite_directions`,
+  `tab_fade_crossfades_the_two_layers`,
+  `tab_indicator_follows_the_transition_progress`,
+  `tab_index_maps_only_the_two_tab_pages`.
+- **Switch / Checkbox** (`widgets/kit/controls.rs`). Thread-local `TOGGLE_ANIMS`
+  keyed by `ElementId`, 150 ms EaseOutCubic: switch knob moves via relative
+  `left` offset and colour mixes, checkbox fills/borders mix and its dot fades
+  (`opacity(fraction)`); first appearance starts settled; stale entries are
+  pruned after 2 s in `toggles_animating(now)`. Tests:
+  `switch_knob_travels_between_the_track_ends`,
+  `toggle_animation_settles_at_its_target`.
+- **No reduced-motion mechanism** exists in the client; the transitions run
+  unconditionally.
+
+#### d) Verification limits
+
+No device or profiler round was run for this batch and the docs pass did not
+run `cargo test`. The last reported library test count before this batch was
+**352** (an unverified figure carried from the working session; the attach-sheet
+media library backend lands concurrently and will change it — that follow-up
+batch is covered in §7.26). The new tests
+named above are unit invariants (geometry offsets, indicator/fade/strip math,
+tween settle/prune, glass token formulas); visual feel, per-frame cost and
+touch behaviour on the phone are **not verified on device**. What needs a
+device round: `probe_gpu`/`probe_scene` and `cadence` before/after on the
+appearance page in Glass (opacity/matte extremes) and during the mobile pane
+slide, viewer open/close, tab crossfade and modal reveals; plus a visual pass
+over the frozen-layout editor, the tab pill, toggles and the viewer entrance.
+
+### 7.26 Round twenty-four: device media library and attachment sheet (January 2027)
+
+New feature on top of §7.25: the composer's attach button opens a docked
+attachment bottom sheet backed by a device media library instead of the system
+picker. Backend `src/client/media_library.rs` (`media_library/android.rs` JNI to
+`android/app/src/main/java/dev/gpui/mobile/GpuiMediaLibrary.java`,
+`media_library/desktop.rs` folder scan), UI
+`src/client/frames/chat/attach_sheet.rs`, wiring in
+`frames/main/{messaging,editing,keys,render,navigation,state}.rs`. It is **not
+profiled on a device** and the docs pass did not run `cargo test`; the limits
+are at the end. UI contract details are in [`docs/UI_KIT.md`](UI_KIT.md) §5.
+
+#### a) Media library state (`src/client/media_library.rs`)
+
+- **Snapshots and revisions.** Same pattern as `net/cache.rs`: every mutation
+  bumps a monotonic `revision` (`AtomicU64`, published under the state mutex)
+  and invalidates the cached snapshot of that tab; `snapshot(tab)` returns an
+  `Arc<LibrarySnapshot>` that the render thread keeps across frames with one
+  refcount bump. Tabs keep their listing state separately, so switching tabs
+  returns to the loaded pages without a re-scan (`open_tab` only loads Idle /
+  Failed / NeedsPermission tabs).
+- **Paging.** `PAGE_SIZE = 60`. Android queries MediaStore for one row more than
+  the page (`has_more` without a second query; `consumed` advances the offset
+  even over malformed rows, so a paging loop cannot repeat forever). The sort
+  order is `DATE_ADDED DESC, _ID DESC` (`GpuiMediaLibrary.query`): `DATE_ADDED`
+  has second resolution, and OFFSET paging over an unstable order of equal rows
+  can skip or duplicate entries, so `_ID` is the tie-breaker; `LIMIT/OFFSET` is
+  appended to the order and a provider that rejects it falls back to cursor
+  skipping. Desktop scans the whole tab once (`LoadResult::CompleteList`) and
+  `load_more` reveals the next 60 from a buffered `VecDeque` synchronously.
+- **Worker threads and generation discard.** `open_tab`, `refresh` and
+  `load_more` spawn a detached `tamuco-media-<tab>` thread; each tab carries a
+  `generation` incremented by every reset, and a result for an older generation
+  is dropped (`stale_generation_is_ignored_after_refresh`), so a refresh or tab
+  switch cannot be overwritten by a late page. Permission requests run on
+  `tamuco-media-perm`, opening app settings on `tamuco-media-settings`. A
+  failed thread spawn marks the tab `Failed` instead of leaving it in
+  `Loading`.
+- **JNI / filesystem off the UI thread.** Listing, permission checks/requests,
+  thumbnail decodes and content-URI copies all run on worker threads;
+  `import_to_cache` is documented blocking and called from
+  `Context::background_spawn` (`submit_attach_sheet`). `queryTab` rows are
+  read inside a JNI local frame per row (`with_local_frame(8, ...)`), so a
+  page of 60 rows does not pin 60 local references until the native call
+  returns. The render thread only locks for the snapshot lookup, a thumbnail
+  hash lookup or a short state probe (`is_loading`, `is_active`).
+- **Thumbnails.** Memory LRU of 96 decoded images (`THUMBNAIL_CACHE_LIMIT`,
+  least-recently-drawn evicted first, like `thumbnail::chat_image`), failed ids
+  remembered up to 128 (`THUMBNAIL_FAILURE_LIMIT`) so a corrupt file is not
+  retried every paint, and a decode pool clamped to 2..=4 workers from
+  `available_parallelism` (`THUMBNAIL_DECODE_MIN`/`MAX`) so one grid frame
+  cannot start one decode per tile. Each finished decode bumps
+  `thumbnail_revision()` through a `Drop` guard (a panic cannot leave the pool
+  looking busy); `thumbnail_pending` tells a tile whether to wait or show the
+  failed ink. On Android the Java side writes 256 px JPEG-quality-85 thumbs
+  into `getCacheDir()/media-thumbs/<hex>.jpg` (key validated as hex) and prunes
+  the directory to 512 files (`THUMB_CACHE_LIMIT`, directory listing checked
+  every 32nd write) — bounded independently of the Rust LRU. Evicted or
+  cleared images go to an eviction queue and are released on the UI thread by
+  `release_evicted_thumbnails(window, cx)` once per frame in
+  `MainView::render` (`get_render_image` → `drop_image` → `remove_asset`), next
+  to `thumbnail::release_evicted_chat_images`. The queue itself is bounded
+  (`THUMBNAIL_EVICTED_LIMIT = THUMBNAIL_CACHE_LIMIT` = 96; when nobody drains
+  it, the oldest pending image is dropped), and `forget` hands its image to
+  the same queue as `clear`, so forgetting a thumbnail still releases its atlas
+  tile on the UI thread.
+- **Desktop scan limits** (`media_library/desktop.rs`): depth 6
+  (`MAX_SCAN_DEPTH`), 20 000 visited entries (`MAX_SCAN_VISITED`), 5 000
+  collected items (`MAX_SCAN_ITEMS`). Hidden names, `SKIPPED_DIRS`
+  (`$RECYCLE.BIN`, `System Volume Information`, `node_modules`, `__pycache__`),
+  symlinks, directory reparse points on Windows (`FILE_ATTRIBUTE_REPARSE_POINT`
+  junctions/mount points — `is_skipped_link(is_dir, is_symlink,
+  reparse_attribute) = is_symlink || (is_dir && reparse_attribute)`),
+  partial-download extensions (`tmp`, `part`, `crdownload`, `download`) and
+  empty files are skipped. The reparse check applies only to directories:
+  OneDrive Files On-Demand cloud-placeholder *files* carry the reparse
+  attribute but are ordinary readable files, so they stay visible, while
+  placeholder directories remain skipped because `std` metadata cannot
+  distinguish reparse tags
+  (`file_reparse_points_stay_visible_while_directory_links_are_skipped`).
+  Roots:
+  Pictures/Videos/Music/Downloads/Documents (plus OneDrive variants on Windows,
+  XDG user dirs on Linux), capped at 16. Item ids are a FNV-1a hash of the
+  absolute path; `duration_ms` is `None` during the scan (probed after
+  selection, not by spawning ffprobe per entry). Desktop images are downscaled
+  to 256 px JPEG 85 on the worker; video frames come from
+  `thumbnail::video_details` (ffmpeg). A source file larger than
+  `MAX_THUMBNAIL_SOURCE_BYTES` = 64 MiB (or empty) is refused before it is
+  read on the decode worker (`thumbnail_source_size`), so one huge image cannot
+  dominate RAM.
+- **Import limits.** `import_to_cache` rejects entries larger than
+  `MAX_FILE_SIZE` (1 GiB) up front (fail-fast, before any copy);
+  `import_selection` also rejects empty files, checks `MAX_FILE_SIZE` on the
+  resolved path and fails the whole batch on the first error so a half-prepared
+  selection never reaches the composer. Android copies the content URI via
+  `GpuiPathPicker.importUri` into `cache/gpui-import-<uuid>/<display_name>`;
+  desktop returns the original path unchanged
+  (`desktop_import_returns_the_original_path`). `importUri` enforces the
+  1 GiB limit on the bytes actually streamed (`MAX_IMPORT_BYTES`; the
+  provider's `SIZE` column is advisory) and deletes the partial file and its
+  `gpui-import-<uuid>` directory on any error. After the copy
+  `validate_imported` checks that the real path is a non-empty regular file
+  within the limit and discards it on failure.
+  `media_library::discard_imported` is the containment helper for cleanup: it
+  only removes an immediate child of the app cache directory whose name starts
+  with `gpui-import-`, comparing the canonicalized parent with the canonical
+  cache root, so symlinks, `..` segments and paths outside the cache are
+  no-ops. The UI calls it through `discard_unused_imports` on every failure
+  path (import error, rejected caption merge, queue failure) and when the
+  sheet is closed/cancelled while the worker is still copying.
+- **Android permissions.** `READ_MEDIA_IMAGES` + `READ_MEDIA_VIDEO` for the
+  Media tab, `READ_MEDIA_AUDIO` for Music, nothing for Files on API 33+;
+  `READ_EXTERNAL_STORAGE` (`maxSdkVersion="32"` in the manifest) on API ≤ 32.
+  The per-tab `PermissionState` (`Unknown`/`Granted`/`Requestable`/`Denied`) is
+  cached state, never a JNI call from the render thread
+  (`permission_state_mapping_distinguishes_requestable_and_denied`); a
+  permission dialog is shown from a worker (`GpuiPermissions` +
+  `GpuiPermissionActivity`) and a grant reloads only the current tab when it
+  was the one waiting (`permission_grant_for_a_background_tab_does_not_steal_the_current_tab`).
+  Requests are single-flight: `GpuiPermissions.requestViaActivity` holds
+  `REQUEST_LOCK`, installs one `GpuiPermissionActivity.Request` with a single
+  `deliver(...)` outcome, launches the helper Activity on the UI thread
+  (`activity.runOnUiThread`; callers are JNI workers, and awaiting the latch on
+  the main thread is rejected with `IllegalStateException`), waits with a
+  5-minute timeout (`REQUEST_TIMEOUT_MS`), and clears the static request in
+  `finally` on every path (grant, denial, exception, interrupt, timeout). On
+  the Rust side the per-tab `requesting` UI guard is cleared on every outcome
+  too: `apply_permission_result` disarms `RequestingGuard`, and a panic
+  (`catch_unwind` → denial) or a failed worker spawn runs
+  `abort_permission_request`, leaving the tab `Denied` with «Разрешить доступ»
+  usable again (`abort_permission_request_clears_the_requesting_guard`). A
+  `SecurityException` from MediaStore never turns into an empty `Ready`/
+  `Granted` library: `queryTab` returns `null` (also when `queryRows` receives
+  a null `Cursor` from a provider that failed without throwing; a non-null
+  empty cursor still yields an empty `Ready` page), `load_page` re-checks the
+  permission and reports `NeedsPermission` when it was revoked (otherwise
+  `Failed`), and `apply_load_result` never upgrades the permission state on a
+  `Failed` page (`security_revocation_maps_to_needs_permission_not_ready`).
+  If `GpuiPermissionActivity.install` refuses a request, `GpuiPermissions`
+  fills the result array with `PackageManager.PERMISSION_DENIED` explicitly
+  (zero-filled ints would read as `PERMISSION_GRANTED`).
+  `refresh()` clears the failed-thumbnail cache so a retry re-decodes.
+- **Polling.** `refresh_statuses` (`frames/main/render.rs`) also watches
+  `media_library::revision()` and `media_library::thumbnail_revision()`; the
+  tick shortens to 100 ms while `media_library::is_active()` (listing, page,
+  permission request or a running thumbnail decode) and repaints only when one
+  of the revisions moved. `MainView::is_animating` includes
+  `attach_sheet_anim` and `attach_sheet_drag.is_dragging()`, so the sheet uses
+  the same single `request_animation_frame` gate as everything else.
+
+#### b) Attachment bottom sheet (`frames/chat/attach_sheet.rs`)
+
+- **Geometry invariants** (pure helpers with unit tests): docked height is 55 %
+  of `content_height` (`SHEET_HEIGHT_RATIO`), top corners rounded
+  (`kit.radius`), bottom flush (`SHEET_OVERHANG = 2` px clipped by the root
+  wrapper), mobile full width, desktop centered between 24 px margins capped at
+  720 px. `sheet_top(content_height, progress)` only translates the
+  fixed-height panel (`sheet_slides_from_below_the_bottom_edge`).
+- **Animation invariants**: `SHEET_OPEN` 220 ms EaseOutCubic, `SHEET_CLOSE`
+  190 ms EaseInOutCubic, `SHEET_SETTLE` 200 ms EaseOutCubic. One tween
+  (`attach_sheet_anim`) drives only the panel `top` and the backdrop alpha;
+  height and width are constant, so the grid is not re-laid out on animation
+  frames. The draft stays mounted through the closing slide and unmounts when
+  the tween settles; closing bumps the draft `generation` so a late import
+  result is discarded.
+- **Gesture invariants** (`SheetDrag`, `sheet_swipe_*`, `handle_attach_sheet_pan`):
+  swipe-down claims only while the grid is at its top (`offset().y <= 0.5`) and
+  the pan is predominantly vertical and past `SWIPE_SLOP = 8` px
+  (`SWIPE_AXIS_RATIO = 1.0`); the release settles by fling velocity
+  (`FLING_VELOCITY = 700` px/s over a `VELOCITY_WINDOW = 100` ms sample window,
+  stale samples ignored) or by the 0.2 s projection crossing 0.5. The pan is
+  read from the capture-phase axis-locked `ScrollEvent` stream, so a claimed
+  drag stops the grid from scrolling. Backdrop tap, Esc / Android Back close;
+  Enter sends; the sheet owns the keyboard while mounted
+  (`frames/main/keys.rs`). A chat switch or losing the selected chat drops the
+  sheet immediately (`frames/main/navigation.rs`, `render.rs`).
+- **Render-path cost**: `media_library::snapshot` returns the cached `Arc`;
+  `tile_labels` memoizes badge, extension label and element id per item id in a
+  512-entry thread-local map (`LABEL_CACHE_CAPACITY`, borrowed lookup, cleared
+  at the cap); a cache hit also checks the item's size, duration, kind and
+  source name, so a renamed item is re-labelled on the next frame
+  (`tile_labels_follow_a_renamed_item`); external-file chips are built only when the selection contains
+  external entries; `SELECTION_NUMBERS`/`SELECTION_COUNTS` are pre-formatted
+  string arrays. `release_evicted_thumbnails` frees evicted atlas tiles once per
+  frame. Auto-load triggers at `AUTO_LOAD_MARGIN = 96` px from the grid end and
+  waits for a real layout measurement (`max_offset > 0`).
+- **Selection and send invariants**: selection is capped at
+  `MAX_MESSAGE_ATTACHMENTS` (8), keeps insertion order and survives tab
+  switches (`selection_toggles_in_order_and_caps_at_eight`); external paths
+  dedupe and respect the cap (`external_paths_dedupe_and_respect_the_limit`).
+  A library item and an «Обзор…» path for the same file are one entry
+  (`SheetSelection::same_entry` compares `MediaSource::LocalPath` with an
+  external path via `comparable_path` — `canonicalize` when the file exists,
+  lexical cleanup otherwise; a `ContentUri` entry never matches an external
+  path) (`library_and_browse_paths_for_the_same_file_dedupe`). The caption is
+  `EditTarget::AttachCaption` with `CAPTION_LIMIT = 1024` chars
+  (`frames/main/editing.rs`), its own cursor, and is dropped with the draft.
+  `merge_caption` appends within `MAX_CHATMESSAGE_SIZE` bytes, cutting the
+  caption at a UTF-8 boundary and reporting `truncated`, or returning
+  `CaptionMerge::Rejected` when even the separator newline plus one character
+  does not fit (the sheet stays open with its caption and selection).
+  `send_enabled(selected, importing, session_ready)` gates the Send button;
+  after the background import the uploads are queued, the caption is merged
+  into the composer draft and `message_auto_submit` is set, so
+  `maybe_auto_submit` (top of `MainView::render`) sends the message once every
+  attachment is stored; an upload error, chat switch, back-to-list or the send
+  itself clears the flag. A truncated caption sets `message_error` and keeps
+  `message_auto_submit = !truncated` false, so the composed message stays in
+  the composer for a manual send and the warning is not cleared by the
+  auto-submit path. Cache copies made by `import_selection` are removed via
+  `discard_unused_imports` on every failure path and for a result whose sheet
+  generation is no longer live (sheet closed/cancelled mid-import).
+
+#### c) Verification limits
+
+No device round and no profiler capture were run for this batch; the docs pass
+did not run `cargo test`. Unit tests exist in `media_library.rs`
+(`open_tab_loads_once_and_snapshots_are_cached`,
+`load_more_pages_android_and_deduplicates`,
+`desktop_complete_list_is_split_into_pages`,
+`stale_generation_is_ignored_after_refresh`,
+`failed_page_keeps_existing_items_and_reports_the_error`,
+`permission_flow_tracks_requestable_denied_and_reloads_when_granted`,
+`permission_grant_for_a_background_tab_does_not_steal_the_current_tab`,
+`desktop_scan_classifies_filters_and_skips_hidden_and_junk`,
+`desktop_import_returns_the_original_path`,
+`desktop_thumbnail_is_decoded_on_a_worker_and_reported_by_revision`,
+`decode_pool_stays_within_bounds`,
+`discard_imported_removes_only_cache_import_directories`,
+`abort_permission_request_clears_the_requesting_guard`,
+`security_revocation_maps_to_needs_permission_not_ready`,
+`forgetting_a_thumbnail_hands_it_to_the_eviction_queue`,
+`eviction_queue_is_bounded`,
+`imported_file_validation_checks_size_and_kind`) and `attach_sheet.rs` (sheet
+geometry, swipe claim/progress/projection/velocity/settle, selection order and
+cap, external path dedupe, memoized tile labels,
+`caption_merge_appends_and_keeps_existing_draft`,
+`caption_merge_truncates_on_a_utf8_boundary`,
+`caption_merge_rejects_when_the_draft_leaves_no_room`,
+`tile_labels_follow_a_renamed_item`,
+`library_and_browse_paths_for_the_same_file_dedupe`,
+`permission_copy_follows_the_tab_and_state`,
+`discarding_imports_keeps_source_files`), plus desktop
+`thumbnail_source_skips_empty_and_oversized_files` and
+`file_reparse_points_stay_visible_while_directory_links_are_skipped`. The last
+library test count reported by the implementers after the review fixes was
+**398 passed** (earlier figures for this batch were 397 and 382) — reported by
+the implementers, not re-run by this docs pass. Unverified on device: MediaStore
+query behaviour across API levels and providers, thumbnail decode time and
+memory of the 96-entry LRU on a real photo library, the Android permission
+prompt flow, the sheet's touch feel and keyboard/IME interaction, and
+`probe_gpu`/`cadence` before/after with the sheet open.
 
 ---
 
@@ -2318,14 +2751,50 @@ tests.
   panel width (opacity + translate only) in `settings/page.rs`, `chat_info.rs`,
   `account_dialog.rs`, `account_transfer.rs`, `chat_dialog.rs`,
   `recovery_dialog.rs`, `server_dialog/render.rs` and `servers.rs`
-  (`settings_overlay`) — no width tween remains in `src/client`; the mobile top
-  bar keeps a constant height and drops at `chat_slide >= 1.0`; `HexColor`
+  (`settings_overlay`) — no width tween remains in `src/client`; the mobile
+  slide keeps geometry constant (top bar in a clipped fixed-height slot, chat
+  pane at the root with a fixed `content_height`, offsets only — revised in
+  §7.25); `HexColor`
   caches its parsed `Rgba` and `TextField` copies a `Copy` `FieldStyle`; theme
   editor rows cache label, field id and swatch; the message list takes `Arc`
   snapshots and memoizes wrapped widths (borrow lookup, no `SharedString` on a
   hit), run fingerprints, row element ids (256) and time labels; the chat-list
   subtitle is memoized per `(server, chat)` behind
   `NetState::chat_subtitle`; `sync_upload_animations` queries progress first.
+- **Done (§7.25) — appearance grid, Glass parameters, animation waves:**
+  fixed-width kit columns (`Card::width`, `Chip::width`, `Slider::value_width`)
+  and a static `grid_column_width` give the appearance page equal two-column
+  tiles without per-frame reflow; `ThemeEditDraft` freezes its own layout
+  (`KitStyle::with_layout_of` via `freeze_layout`) while previewing metrics
+  elsewhere; `Theme` gains `glass_opacity`/`glass_matte` (clamped, style
+  defaults, no blur/grain — token arithmetic only); animations use opacity +
+  offsets on constant geometry (root-mounted mobile chat pane + clipped
+  top-bar slot, 12 px viewer entrance and 140 ms controls fade, 150 ms server
+  dialog «Advanced» reveal, 140 ms cache-dropdown reveal, 200 ms chat-info tab
+  crossfade with an opt-in sliding `SegmentedControl` pill, 150 ms
+  `TOGGLE_ANIMS` switch/checkbox tweens), all gated by one
+  `MainView::is_animating`. Details, paths and test names in §7.25.
+- **Done (§7.26) — device media library and attachment sheet:**
+  `media_library` exposes per-tab `Arc<LibrarySnapshot>`s invalidated on change
+  plus `revision()`/`thumbnail_revision()` polled by `refresh_statuses` (100 ms
+  tick while `is_active()`); listing/paging (60 per page), permission requests,
+  256 px JPEG thumbnails (96-entry memory LRU, 512-file Android disk cache,
+  decode pool 2..=4) and content-URI imports (≤1 GiB, Android copy into
+  `cache/gpui-import-<uuid>/`) run on worker threads, with generation discard
+  on late results and `release_evicted_thumbnails` freeing atlas tiles on the
+  UI frame; desktop scan is bounded (depth 6, 20k visited, 5k items, hidden/
+  symlink/directory-reparse (OneDrive placeholder files kept)/temp/empty
+  skipped). The docked sheet takes 55 % of `content_height`
+  (full width mobile, 24 px margins / 720 px max desktop), animates only
+  `top` + backdrop alpha (220 ms open, 190 ms close, 200 ms settle), closes on
+  backdrop tap / Esc / Back / top-of-grid swipe, caps selection at 8, memoizes
+  tile labels (512 entries) and sends through `EditTarget::AttachCaption` +
+  `message_auto_submit` (a truncated caption is not auto-submitted). Hardening:
+  single-flight permission request with a 5-minute timeout and `requesting`
+  cleared on every path, 1 GiB streaming import cap with partial cleanup,
+  `discard_imported` cache containment, 64 MiB desktop thumbnail source guard,
+  Windows reparse-point skip, per-row JNI local frame, `DATE_ADDED DESC, _ID
+  DESC` paging and a bounded 96-entry eviction queue. Details in §7.26.
 - Avoid the surface resize triggered by the IME if the client already shrinks
   the root.
 
@@ -2504,17 +2973,25 @@ tests.
 
 | file | why it matters |
 | --- | --- |
-| `src/client/frames/main.rs`, `main/render.rs` | `MainView::render`: whole-window render, per-frame clones, transitions, constant-height mobile top bar, hoisted `net.statuses()` snapshot |
-| `src/client/frames/main/state.rs`, `main/settings_actions.rs`, `main/chat_dialog_actions.rs` | server metadata/recovery sync (`metadata_revision` gate, `registration_requests` snapshot), settings and theme-apply/preview/commit actions, chat dialog sync |
-| `src/client/frames/chat.rs`, `chat/messages.rs`, `chat/composer.rs`, `chat/attachments.rs` | active-chat frame, virtualized message list and caches, history-control cap hint, composer/upload ring, audio/media tiles |
+| `src/client/frames/main.rs`, `main/render.rs` | `MainView::render`: whole-window render, per-frame clones, transitions, mobile chat pane at the root (`chat_pane_top`/`chat_pane_left`) and constant-height clipped top-bar slot (`topbar_exit_offset`), hoisted `net.statuses()` snapshot, attachment sheet mount + `release_evicted_thumbnails`, 100 ms media/thumbnail poll, single `request_animation_frame` gate |
+| `src/client/frames/main/state.rs`, `main/settings_actions.rs`, `main/chat_dialog_actions.rs` | server metadata/recovery sync (`metadata_revision` gate, `registration_requests` snapshot), settings and theme-apply/preview/commit actions (incl. `set_theme_glass_opacity`/`set_theme_glass_matte`), chat dialog sync, `MainView::is_animating` (including toggle/cache-menu/tab/advanced/viewer/attach-sheet tweens) |
+| `src/client/frames/main/messaging.rs`, `main/keys.rs`, `main/editing.rs`, `main/navigation.rs` | attachment-sheet actions (open/tab/toggle/browse/import/send/close, `handle_attach_sheet_pan` with `SheetDrag`, `maybe_auto_submit`), keyboard routing while the sheet is mounted (Esc closes, Enter sends, other keys swallowed), `EditTarget::AttachCaption` editing, sheet teardown on chat switch/back |
+| `src/client/frames/main/server_edit.rs`, `main/media.rs`, `main/chat_info_actions.rs` | server dialog «Advanced» reveal tween (`ADVANCED_REVEAL`, 150 ms), per-frame media viewer sync (`sync_controls_anim`) and close, chat-info tab transition start |
+| `src/client/frames/chat.rs`, `chat/messages.rs`, `chat/composer.rs`, `chat/attachments.rs` | active-chat frame, virtualized message list and caches, history-control cap hint, composer/upload ring, audio/media tiles, attach button opening the sheet |
+| `src/client/frames/chat/attach_sheet.rs` | attachment bottom sheet: geometry/`sheet_top`, `SHEET_OPEN`/`SHEET_CLOSE`/`SHEET_SETTLE`, `SheetDrag` + `sheet_swipe_*` gestures, selection cap/helpers, `AttachSheetDraft`, `import_selection`, memoized `tile_labels`, grid/tab bar/caption/footer render |
+| `src/client/media_library.rs`, `media_library/android.rs`, `media_library/desktop.rs` | device media library: per-tab snapshots/revisions, 60-item paging, generation discard on workers, Android permissions state machine, 96-entry thumbnail LRU + decode pool 2..=4 + `release_evicted_thumbnails`, desktop bounded scan (depth 6 / 20k / 5k) and 256 px thumbnails, `import_to_cache` (≤1 GiB) |
+| `android/app/src/main/java/dev/gpui/mobile/GpuiMediaLibrary.java` | MediaStore bridge: `queryTab` (MediaStore.Files / Audio, LIMIT/OFFSET with cursor-skip fallback, `is_pending = 0`), `hasTabPermission`/`requestTabPermissions` (per-API-33 permissions via `GpuiPermissions`), `openSettings`, `thumbnail` (`media-thumbs`, 256 px, prune 512), `importMedia` (`GpuiPathPicker.importUri`) |
 | `src/client/frames/chatlist.rs` | virtualized chat list, memoized subtitles and account identity |
 | `src/client/frames/menu.rs`, `menu/drawer.rs`, `menu/{rows,account,updates}.rs` | drawer shell, scrim, kit rows and vector icons |
-| `src/client/frames/settings.rs`, `settings/page.rs`, `settings/theme.rs`, `settings/appearance.rs` | settings pages (constant-width `Modal` appear), theme v2 editor rows/swatches/cached labels, preview/commit sliders, desktop-only background control |
-| `src/client/frames/settings/plugins.rs`, `settings/memory.rs` | plugins page (cached settings sections, `PluginHost` rows), memory page (`ListRow`/`Chip` cache tree) |
-| `src/client/widgets/kit/**` | `KitStyle` `Copy` snapshot, `Button`/`IconButton`/`Card`/`ListRow`/`Badge`/`Chip`/`SegmentedControl`/`Slider`/`SettingRow`/`Modal`/`ProgressBar`, thread-local slider drag state, handler helpers |
+| `src/client/frames/settings.rs`, `settings/page.rs`, `settings/theme.rs`, `settings/appearance.rs` | settings pages (constant-width `Modal` appear), theme v2 editor rows/swatches/cached labels (incl. whole-percent Glass labels), frozen editor layout (`ThemeEditDraft::layout` + `freeze_layout`), preview/commit sliders, two-column `grid_column_width` preset/accent grid, Glass opacity/matte section, desktop-only background control |
+| `src/client/frames/settings/plugins.rs`, `settings/memory.rs` | plugins page (cached settings sections, `PluginHost` rows), memory page (`ListRow`/`Chip` cache tree, `CACHE_MENU_TWEEN` server-dropdown reveal) |
+| `src/client/frames/chat_info.rs` | chat-info panel (constant-width appear), Info <-> Notifications 200 ms crossfade/slide (`start_tab_transition`, passive outgoing page), sliding tab pill via `SegmentedControl::selection_position`, separate scroll handles per tab |
+| `src/client/frames/server_dialog/draft.rs`, `server_dialog/render.rs` | server dialog draft fields and overlay render, `advanced_anim` fade/slide of the «Advanced» section |
+| `src/client/frames/media_viewer.rs`, `media_viewer/render.rs`, `media_viewer/controls.rs` | viewer state, entrance (`VIEWER_APPEAR_SLIDE`), show/auto-hide controls tween (`controls_anim`, 140 ms), transport/rotate chrome |
+| `src/client/widgets/kit/**` | `KitStyle` `Copy` snapshot (`frost` tint, `with_layout_of`), `LabelAlign`, `Button`/`IconButton`/`Card`/`ListRow`/`Badge`/`Chip`/`SegmentedControl` (opt-in sliding pill)/`Slider`/`SettingRow`/`Modal`/`ProgressBar`, fixed `width`/`value_width`, thread-local slider drag state and `TOGGLE_ANIMS` (`toggles_animating`), handler helpers |
 | `src/client/widgets/icons.rs` | `Icon` enum (31 glyphs, `ALL` registry), `icon()` vector canvases on a 24×24 grid (`PathBuilder` + quads); non-icon canvases stay in their modules |
 | `src/client/widgets/text_input/field.rs` | `TextField` with `Copy` `FieldStyle`, caret id only when focused |
-| `src/client/theme.rs` | Theme v2: 32 semantic tokens, `ThemeStyle` (Calm/Glass/Compact), 5 presets, 7 accent families, semantic helpers, legacy derivation + stock migration, `HexColor` (hex text + cached `Rgba`) |
+| `src/client/theme.rs` | Theme v2: 32 semantic tokens, `ThemeStyle` (Calm/Glass/Compact), `glass_opacity`/`glass_matte` (style defaults, clamping, legacy fallback), 5 presets, 7 accent families, semantic helpers (`panel_bg`, `surface_alt`, `frost`, `matte`, `overlay`, `border`, `shadow`), legacy derivation + stock migration, `HexColor` (hex text + cached `Rgba`) |
 | `docs/UI_KIT.md` | theme v2 / kit / icon contract, usage rules and UI frame-cost rules |
 | `src/client/animation.rs` | render-driven tween clock |
 | `src/client/net.rs`, `net/chats.rs`, `net/state.rs` | per-frame locks, `Arc` snapshots, `chat_subtitle` cache, history cap |

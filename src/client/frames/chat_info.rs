@@ -9,11 +9,13 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use gpui::{Context, Div, IntoElement, SharedString, div, prelude::*, px};
+use gpui::{Context, Div, IntoElement, ScrollHandle, SharedString, Stateful, div, prelude::*, px};
 use strum::VariantArray;
 use uuid::Uuid;
 
+use crate::client::animation::{AnimationSpec, Easing, Tween};
 use crate::client::avatar;
 use crate::client::config::{ClientConfig, NotificationsConfig};
 use crate::client::display;
@@ -41,6 +43,54 @@ pub enum ChatInfoPage {
     Edit,
     AddMember,
     Permissions,
+}
+
+/// Duration and curve of the crossfade between the two top-level tab pages.
+pub(crate) const TAB_TRANSITION: AnimationSpec =
+    AnimationSpec::new(Duration::from_millis(200), Easing::EaseInOutCubic);
+
+/// Horizontal distance, in logical pixels, that the outgoing and incoming
+/// pages travel while the tab pages crossfade.
+const TAB_SLIDE_DISTANCE: f32 = 28.0;
+
+/// Position of a top-level tab page in the tab row, or `None` for the subpages
+/// that are not part of the animated tab pair.
+pub(crate) fn tab_index(page: ChatInfoPage) -> Option<f32> {
+    match page {
+        ChatInfoPage::Info => Some(0.0),
+        ChatInfoPage::Notifications => Some(1.0),
+        ChatInfoPage::Edit | ChatInfoPage::AddMember | ChatInfoPage::Permissions => None,
+    }
+}
+
+/// Horizontal offset of one page layer during the tab crossfade, in logical
+/// pixels. `progress` runs `0..=1` from the outgoing page to the incoming one;
+/// `direction` is `+1` when the target tab is to the right of the outgoing one
+/// (the incoming page enters from the right, the outgoing one leaves to the
+/// left) and `-1` the other way round.
+fn tab_slide_offset(direction: f32, progress: f32, incoming: bool) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    let direction = direction.clamp(-1.0, 1.0);
+    if incoming {
+        direction * (1.0 - progress) * TAB_SLIDE_DISTANCE
+    } else {
+        -direction * progress * TAB_SLIDE_DISTANCE
+    }
+}
+
+/// Opacity of one page layer during the tab crossfade.
+fn tab_fade(progress: f32, incoming: bool) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    if incoming { progress } else { 1.0 - progress }
+}
+
+/// Continuous option position of the sliding tab highlight. Without a running
+/// transition it rests on the target tab.
+fn tab_indicator_position(from: Option<f32>, to: f32, progress: f32) -> f32 {
+    match from {
+        Some(from) => from + (to - from) * progress.clamp(0.0, 1.0),
+        None => to,
+    }
 }
 
 /// Text field of the chat-info panel that receives typing.
@@ -77,6 +127,17 @@ pub struct ChatInfoDraft {
     pub error: Option<String>,
     /// `true` while an update waits for the server response.
     pub pending: bool,
+    /// Outgoing page while the Info <-> Notifications crossfade runs.
+    pub tab_from: Option<ChatInfoPage>,
+    /// Direction of the running crossfade: `+1` Info -> Notifications, `-1`
+    /// back. Zero when no transition runs.
+    pub tab_direction: f32,
+    /// Crossfade progress from `tab_from` to `page`; settled at `1.0`.
+    pub tab_anim: Tween,
+    /// Preserved scroll positions of the two tab pages, so switching tabs (or
+    /// crossing a transition) never resets or shares the other page's scroll.
+    pub info_scroll: ScrollHandle,
+    pub notifications_scroll: ScrollHandle,
 }
 
 impl ChatInfoDraft {
@@ -98,6 +159,11 @@ impl ChatInfoDraft {
             cursor: TextCursor::default(),
             error: None,
             pending: false,
+            tab_from: None,
+            tab_direction: 0.0,
+            tab_anim: Tween::new(1.0),
+            info_scroll: ScrollHandle::new(),
+            notifications_scroll: ScrollHandle::new(),
         }
     }
 
@@ -106,6 +172,45 @@ impl ChatInfoDraft {
         self.name = chat.name.clone();
         self.description = chat.description.clone().unwrap_or_default();
         self.avatar_sha256 = chat.avatar_sha256.clone();
+    }
+
+    /// Switches to `page` without the tab crossfade (subpages and programmatic
+    /// resets) and settles any running transition.
+    pub fn jump_to_page(&mut self, page: ChatInfoPage) {
+        self.page = page;
+        self.tab_from = None;
+        self.tab_direction = 0.0;
+        self.tab_anim.set(1.0);
+    }
+
+    /// Horizontal animation state of a page switch requested now: a fresh
+    /// transition from the current page to `target` for the two tab pages, or
+    /// `false` (no transition) when either side is a subpage. Reversing a
+    /// running crossfade rewinds it from its current progress so rapid tab
+    /// clicks never jump.
+    pub fn start_tab_transition(&mut self, target: ChatInfoPage, now: Instant) -> bool {
+        let Some(from_idx) = tab_index(self.page) else {
+            self.jump_to_page(target);
+            return false;
+        };
+        let Some(to_idx) = tab_index(target) else {
+            self.jump_to_page(target);
+            return false;
+        };
+        let running = self.tab_from.is_some() && self.tab_anim.is_animating(now);
+        if running && self.tab_from == Some(target) {
+            // Reverse: the page currently fading in becomes the outgoing one.
+            let progress = self.tab_anim.value(now).clamp(0.0, 1.0);
+            self.tab_from = Some(self.page);
+            self.tab_anim.set(1.0 - progress);
+        } else {
+            self.tab_from = Some(self.page);
+            self.tab_anim.set(0.0);
+        }
+        self.tab_direction = if to_idx >= from_idx { 1.0 } else { -1.0 };
+        self.tab_anim.animate_to_with(1.0, now, TAB_TRANSITION);
+        self.page = target;
+        true
     }
 }
 
@@ -119,6 +224,7 @@ pub fn render(
     server_address: &str,
     net: &NetState,
     appear: f32,
+    now: Instant,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let appear = appear.clamp(0.0, 1.0);
@@ -131,14 +237,109 @@ pub fn render(
     // fades in with the panel.
     let backdrop = fade(theme.overlay(), appear);
 
+    // The Info <-> Notifications switch slides the outgoing page away and the
+    // incoming page in from the opposite side while crossfading both. Only
+    // offsets and opacity change; both pages keep their full width, so no
+    // label is re-wrapped on an animation frame.
+    let tab_from = match (draft.page, draft.tab_from) {
+        (ChatInfoPage::Info, Some(from @ ChatInfoPage::Notifications))
+        | (ChatInfoPage::Notifications, Some(from @ ChatInfoPage::Info)) => Some(from),
+        _ => None,
+    };
+    let progress = if tab_from.is_some() {
+        draft.tab_anim.value(now).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let transitioning = tab_from.is_some() && progress < 1.0;
+    let indicator_position = match tab_index(draft.page) {
+        Some(to) => tab_indicator_position(tab_from.and_then(tab_index), to, progress),
+        None => 0.0,
+    };
+
     let body = match draft.page {
-        ChatInfoPage::Info => info_body(theme, chat, draft, own_uuid, net, cx),
+        ChatInfoPage::Info => info_body(theme, chat, draft, own_uuid, net, true, cx),
         ChatInfoPage::Notifications => {
-            notifications_body(theme, chat, own_uuid, server_address, net, cx)
+            notifications_body(theme, chat, own_uuid, server_address, net, true, cx)
         }
         ChatInfoPage::Edit => edit_body(theme, draft, cx),
         ChatInfoPage::AddMember => add_member_body(theme, draft, cx),
         ChatInfoPage::Permissions => permissions_body(theme, chat, draft, own_uuid, cx),
+    };
+    let mut active_scroller = match draft.page {
+        ChatInfoPage::Info => {
+            body_scroller("chat-info-body-info", theme, Some(&draft.info_scroll), body)
+        }
+        ChatInfoPage::Notifications => body_scroller(
+            "chat-info-body-notifications",
+            theme,
+            Some(&draft.notifications_scroll),
+            body,
+        ),
+        _ => body_scroller("chat-info-body", theme, None, body),
+    };
+
+    let content = if transitioning {
+        let Some(from) = tab_from else {
+            unreachable!("transitioning implies a tab source page");
+        };
+        let from_body = match from {
+            ChatInfoPage::Info => info_body(theme, chat, draft, own_uuid, net, false, cx),
+            ChatInfoPage::Notifications => {
+                notifications_body(theme, chat, own_uuid, server_address, net, false, cx)
+            }
+            _ => unreachable!("tab source pages are Info and Notifications"),
+        };
+        let direction = draft.tab_direction;
+        let outgoing_offset = tab_slide_offset(direction, progress, false);
+        let incoming_offset = tab_slide_offset(direction, progress, true);
+        let outgoing = match from {
+            ChatInfoPage::Info => body_scroller(
+                "chat-info-body-info",
+                theme,
+                Some(&draft.info_scroll),
+                from_body,
+            ),
+            ChatInfoPage::Notifications => body_scroller(
+                "chat-info-body-notifications",
+                theme,
+                Some(&draft.notifications_scroll),
+                from_body,
+            ),
+            _ => unreachable!("tab source pages are Info and Notifications"),
+        }
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .left(px(outgoing_offset))
+        .w_full()
+        .opacity(tab_fade(progress, false))
+        // Painted below the incoming page and built without click handlers, so
+        // a stale click on the fading page cannot act; occluding keeps the
+        // same click from reaching the backdrop.
+        .occlude();
+        active_scroller = active_scroller
+            .relative()
+            .left(px(incoming_offset))
+            .opacity(tab_fade(progress, true));
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .min_h(px(0.0))
+            // Clips the horizontally sliding layers to the panel width.
+            .overflow_hidden()
+            .child(outgoing)
+            .child(active_scroller)
+    } else {
+        div()
+            .relative()
+            .w_full()
+            .flex()
+            .flex_col()
+            .min_h(px(0.0))
+            .child(active_scroller)
     };
 
     let mut panel = div()
@@ -184,19 +385,10 @@ pub fn render(
     // The two top-level pages share one tab row; edit/add-member/permissions
     // are sub-pages reached from the info page and keep the old back button.
     if matches!(draft.page, ChatInfoPage::Info | ChatInfoPage::Notifications) {
-        panel = panel.child(tab_row(theme, draft.page, cx));
+        panel = panel.child(tab_row(theme, draft.page, indicator_position, cx));
     }
 
-    panel = panel.child(
-        div()
-            .id("chat-info-body")
-            .flex()
-            .flex_col()
-            .gap(px(theme.metrics.spacing))
-            .min_h(px(0.0))
-            .overflow_y_scroll()
-            .child(body),
-    );
+    panel = panel.child(content);
 
     div()
         .absolute()
@@ -224,6 +416,28 @@ pub fn render(
         .child(panel)
 }
 
+/// Scroll container of one chat-info page. The two tab pages track their own
+/// [`ScrollHandle`] so each keeps its scroll position while the other one is
+/// shown; subpages keep the shared id-based scroll state.
+fn body_scroller(
+    id: &'static str,
+    theme: &Theme,
+    handle: Option<&ScrollHandle>,
+    body: Div,
+) -> Stateful<Div> {
+    let mut scroller = div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .gap(px(theme.metrics.spacing))
+        .min_h(px(0.0))
+        .overflow_y_scroll();
+    if let Some(handle) = handle {
+        scroller = scroller.track_scroll(handle);
+    }
+    scroller.child(body)
+}
+
 fn page_title(page: ChatInfoPage) -> &'static str {
     match page {
         ChatInfoPage::Info => "Информация о чате",
@@ -244,11 +458,19 @@ pub(crate) fn notification_member_name(member: &ClientChatMember) -> String {
     )
 }
 
-/// Two-tab switch between the info page and the notification settings.
-fn tab_row(theme: &Theme, page: ChatInfoPage, cx: &mut Context<MainView>) -> gpui::AnyElement {
+/// Two-tab switch between the info page and the notification settings. The
+/// highlight slides to `selection_position` (a continuous option index) in
+/// lockstep with the page crossfade.
+fn tab_row(
+    theme: &Theme,
+    page: ChatInfoPage,
+    selection_position: f32,
+    cx: &mut Context<MainView>,
+) -> gpui::AnyElement {
     SegmentedControl::new("chat-info-tabs", theme, page)
         .option(ChatInfoPage::Info, "Информация")
         .option(ChatInfoPage::Notifications, "Уведомления")
+        .selection_position(selection_position)
         .on_select(change_handler(
             cx,
             |view, target: ChatInfoPage, window, cx| {
@@ -267,6 +489,7 @@ fn notifications_body(
     own_uuid: Option<Uuid>,
     server_address: &str,
     net: &NetState,
+    interactive: bool,
     cx: &mut Context<MainView>,
 ) -> Div {
     let settings = cx.global::<ClientConfig>().notifications.clone();
@@ -289,6 +512,7 @@ fn notifications_body(
             "Уведомления",
             settings.enabled,
             theme,
+            interactive,
             cx.listener(MainView::chat_info_toggle_notifications),
         ));
 
@@ -304,6 +528,7 @@ fn notifications_body(
         "Уведомления в этом чате",
         chat_enabled,
         theme,
+        interactive,
         cx.listener(MainView::chat_info_toggle_chat_notifications),
     ));
 
@@ -336,6 +561,7 @@ fn notifications_body(
             &name,
             enabled,
             net,
+            interactive,
             cx.listener(move |view, _: &gpui::ClickEvent, _window, cx| {
                 view.chat_info_toggle_member_notifications(uuid, cx);
             }),
@@ -349,16 +575,26 @@ fn notifications_body(
 }
 
 /// Notification row: the whole row toggles, the kit switch mirrors the state.
+/// A passive row (the outgoing page of the tab crossfade) keeps its look but
+/// attaches no click handler, so a click on the fading copy does nothing.
 fn notification_toggle_row(
     id: &'static str,
     label: &'static str,
     enabled: bool,
     theme: &Theme,
+    interactive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> ListRow {
-    ListRow::new(id, theme, label)
-        .trailing(Switch::new(format!("{id}-switch"), theme, enabled))
-        .on_click(on_click)
+    let row = ListRow::new(id, theme, label).trailing(Switch::new(
+        format!("{id}-switch"),
+        theme,
+        enabled,
+    ));
+    if interactive {
+        row.on_click(on_click)
+    } else {
+        row
+    }
 }
 
 fn notification_member_row(
@@ -367,9 +603,10 @@ fn notification_member_row(
     name: &str,
     enabled: bool,
     net: &NetState,
+    interactive: bool,
     on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> ListRow {
-    ListRow::new(
+    let row = ListRow::new(
         gpui::ElementId::Name(format!("chat-info-notify-member-{}", member.uuid).into()),
         theme,
         name.to_string(),
@@ -379,8 +616,12 @@ fn notification_member_row(
         format!("chat-info-notify-member-{}-switch", member.uuid),
         theme,
         enabled,
-    ))
-    .on_click(on_click)
+    ));
+    if interactive {
+        row.on_click(on_click)
+    } else {
+        row
+    }
 }
 
 /// Body of the first page: centered avatar with an edit button, name,
@@ -391,6 +632,7 @@ fn info_body(
     draft: &ChatInfoDraft,
     own_uuid: Option<Uuid>,
     net: &NetState,
+    interactive: bool,
     cx: &mut Context<MainView>,
 ) -> Div {
     let avatar_size = 96.0;
@@ -412,8 +654,8 @@ fn info_body(
                 .relative()
                 .size(px(avatar_size))
                 .child(chatlist::chat_avatar(chat, net, theme, avatar_size))
-                .child(
-                    div()
+                .child({
+                    let edit = div()
                         .id("chat-info-avatar-edit")
                         .absolute()
                         .bottom(px(0.0))
@@ -426,11 +668,15 @@ fn info_body(
                         .bg(theme.colors.accent.rgba())
                         .border_2()
                         .border_color(theme.panel_bg())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
-                        .on_click(cx.listener(MainView::chat_info_open_edit))
-                        .child(icon(Icon::Pencil, theme.colors.on_accent.rgba(), 15.0)),
-                ),
+                        .child(icon(Icon::Pencil, theme.colors.on_accent.rgba(), 15.0));
+                    if interactive {
+                        edit.cursor_pointer()
+                            .hover(|style| style.bg(theme.colors.accent_hover.rgba()))
+                            .on_click(cx.listener(MainView::chat_info_open_edit))
+                    } else {
+                        edit
+                    }
+                }),
         )
         .child(
             div()
@@ -450,6 +696,29 @@ fn info_body(
         );
     }
 
+    // The member list is left-aligned and full width. The root column centres
+    // only the avatar, name and description above; the list lives in its own
+    // full-width column with the default stretch alignment, so every row
+    // spans the panel and its content starts at the left edge.
+    let mut members = div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(SectionHeader::new(
+            theme,
+            format!("Участники · {}", chat.members.len()),
+        ))
+        .child(add_member_row(theme, interactive, cx));
+    for member in chat.members.iter() {
+        let is_own = own_uuid == Some(member.uuid);
+        members = members.child(member_row(theme, member, is_own, net, interactive, cx));
+    }
+    members = members.child(section_caption(
+        theme,
+        "Нажмите на участника, чтобы изменить его права.",
+    ));
+
     body = body
         .child(
             div()
@@ -460,46 +729,30 @@ fn info_body(
                 .child(description),
         )
         .child(divider(theme).my(px(theme.metrics.small_spacing)))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_start()
-                .gap(px(2.0))
-                .child(SectionHeader::new(
-                    theme,
-                    format!("Участники · {}", chat.members.len()),
-                ))
-                .child(add_member_row(theme, cx)),
-        );
+        .child(members);
 
-    for member in chat.members.iter() {
-        let is_own = own_uuid == Some(member.uuid);
-        body = body.child(member_row(theme, member, is_own, net, cx));
-    }
-
-    body.child(section_caption(
-        theme,
-        "Нажмите на участника, чтобы изменить его права.",
-    ))
+    body
 }
 
-/// First member row: tappable "add member" entry.
-fn add_member_row(theme: &Theme, cx: &mut Context<MainView>) -> ListRow {
-    ListRow::new("chat-info-add-member", theme, "Добавить участника")
-        .leading(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(32.0))
-                .rounded_full()
-                .bg(theme.colors.input.rgba())
-                .child(icon(Icon::Plus, theme.colors.accent.rgba(), 16.0)),
-        )
-        .on_click(cx.listener(MainView::chat_info_open_add_member))
+/// First member row: tappable "add member" entry. Passive (outgoing page of
+/// the tab crossfade) keeps the look but attaches no click handler.
+fn add_member_row(theme: &Theme, interactive: bool, cx: &mut Context<MainView>) -> ListRow {
+    let row = ListRow::new("chat-info-add-member", theme, "Добавить участника").leading(
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .size(px(32.0))
+            .rounded_full()
+            .bg(theme.colors.input.rgba())
+            .child(icon(Icon::Plus, theme.colors.accent.rgba(), 16.0)),
+    );
+    if interactive {
+        row.on_click(cx.listener(MainView::chat_info_open_add_member))
+    } else {
+        row
+    }
 }
 
 fn member_row(
@@ -507,6 +760,7 @@ fn member_row(
     member: &ClientChatMember,
     is_own: bool,
     net: &NetState,
+    interactive: bool,
     cx: &mut Context<MainView>,
 ) -> ListRow {
     let uuid = member.uuid;
@@ -519,10 +773,12 @@ fn member_row(
         theme,
         name,
     )
-    .leading(member_avatar(theme, member, net, 36.0))
-    .on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
-        view.chat_info_select_member(uuid, window, cx);
-    }));
+    .leading(member_avatar(theme, member, net, 36.0));
+    if interactive {
+        row = row.on_click(cx.listener(move |view, _: &gpui::ClickEvent, window, cx| {
+            view.chat_info_select_member(uuid, window, cx);
+        }));
+    }
 
     if is_own {
         row = row.trailing(Badge::new(theme, "вы"));
@@ -887,4 +1143,70 @@ fn action_button(
     Button::new(id, theme, label)
         .size(ButtonSize::Sm)
         .variant(variant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_slide_moves_layers_in_opposite_directions() {
+        // Moving Info -> Notifications (direction +1): the incoming page
+        // starts on the right and settles at rest, the outgoing page leaves to
+        // the left; the opacities crossfade in the same progress.
+        assert_eq!(tab_slide_offset(1.0, 0.0, true), TAB_SLIDE_DISTANCE);
+        assert_eq!(tab_slide_offset(1.0, 0.0, false), 0.0);
+        assert_eq!(tab_slide_offset(1.0, 1.0, true), 0.0);
+        assert_eq!(tab_slide_offset(1.0, 1.0, false), -TAB_SLIDE_DISTANCE);
+        assert_eq!(tab_slide_offset(1.0, 0.5, true), TAB_SLIDE_DISTANCE / 2.0);
+        assert_eq!(tab_slide_offset(1.0, 0.5, false), -TAB_SLIDE_DISTANCE / 2.0);
+
+        // Moving back (direction -1) mirrors the motion.
+        assert_eq!(tab_slide_offset(-1.0, 0.0, true), -TAB_SLIDE_DISTANCE);
+        assert_eq!(tab_slide_offset(-1.0, 1.0, false), TAB_SLIDE_DISTANCE);
+
+        // Progress and direction clamp so overshoot cannot park a page past
+        // its resting position.
+        assert_eq!(tab_slide_offset(5.0, 2.0, false), -TAB_SLIDE_DISTANCE);
+        assert_eq!(tab_slide_offset(-5.0, -1.0, true), -TAB_SLIDE_DISTANCE);
+    }
+
+    #[test]
+    fn tab_fade_crossfades_the_two_layers() {
+        assert_eq!(tab_fade(0.0, true), 0.0);
+        assert_eq!(tab_fade(0.0, false), 1.0);
+        assert_eq!(tab_fade(0.25, true), 0.25);
+        assert_eq!(tab_fade(0.25, false), 0.75);
+        assert_eq!(tab_fade(1.0, true), 1.0);
+        assert_eq!(tab_fade(1.0, false), 0.0);
+        // Incoming + outgoing opacity always sum to one.
+        for step in 0..=10 {
+            let p = step as f32 / 10.0;
+            assert!((tab_fade(p, true) + tab_fade(p, false) - 1.0).abs() < 1e-6);
+        }
+        // Out of range values clamp to a valid opacity.
+        assert_eq!(tab_fade(-2.0, false), 1.0);
+        assert_eq!(tab_fade(3.0, true), 1.0);
+    }
+
+    #[test]
+    fn tab_indicator_follows_the_transition_progress() {
+        assert_eq!(tab_indicator_position(None, 1.0, 0.0), 1.0);
+        assert_eq!(tab_indicator_position(Some(0.0), 1.0, 0.0), 0.0);
+        assert_eq!(tab_indicator_position(Some(0.0), 1.0, 0.5), 0.5);
+        assert_eq!(tab_indicator_position(Some(0.0), 1.0, 1.0), 1.0);
+        assert_eq!(tab_indicator_position(Some(1.0), 0.0, 0.25), 0.75);
+        // Clamped progress never pushes the highlight past a tab.
+        assert_eq!(tab_indicator_position(Some(0.0), 1.0, 4.0), 1.0);
+        assert_eq!(tab_indicator_position(Some(1.0), 0.0, -4.0), 1.0);
+    }
+
+    #[test]
+    fn tab_index_maps_only_the_two_tab_pages() {
+        assert_eq!(tab_index(ChatInfoPage::Info), Some(0.0));
+        assert_eq!(tab_index(ChatInfoPage::Notifications), Some(1.0));
+        assert_eq!(tab_index(ChatInfoPage::Edit), None);
+        assert_eq!(tab_index(ChatInfoPage::AddMember), None);
+        assert_eq!(tab_index(ChatInfoPage::Permissions), None);
+    }
 }

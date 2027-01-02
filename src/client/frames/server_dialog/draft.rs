@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use crate::client::animation::Tween;
 use crate::client::config::{ProfileConfig, ServerConfig};
 use crate::client::widgets::text_edit::TextCursor;
 
@@ -44,6 +45,10 @@ pub struct ServerDialogDraft {
     pub auto_connect: bool,
     /// `true` = the advanced options are expanded.
     pub advanced_open: bool,
+    /// Reveal progress of the advanced section: `0` collapsed, `1` shown. The
+    /// section fades and slides in (opacity + a small offset) instead of
+    /// popping; it is unmounted once the fade-out reaches zero.
+    pub advanced_anim: Tween,
     pub error: Option<String>,
 }
 
@@ -65,6 +70,7 @@ impl Default for ServerDialogDraft {
             clear_pin: false,
             auto_connect: true,
             advanced_open: false,
+            advanced_anim: Tween::new(0.0),
             error: None,
         }
     }
@@ -77,6 +83,7 @@ impl ServerDialogDraft {
 
     pub fn edit(index: usize, server: &ServerConfig) -> Self {
         let profile = server.profile.clone();
+        let advanced_open = server.profile.is_some() || server.pinned_server_key.is_some();
         Self {
             edit_index: Some(index),
             name: server.name.clone(),
@@ -95,7 +102,10 @@ impl ServerDialogDraft {
             key_pin: None,
             clear_pin: false,
             auto_connect: server.auto_connect,
-            advanced_open: server.profile.is_some() || server.pinned_server_key.is_some(),
+            advanced_open,
+            // A dialog that opens with the section expanded shows it at rest,
+            // not mid-reveal.
+            advanced_anim: Tween::new(if advanced_open { 1.0 } else { 0.0 }),
             error: None,
         }
     }

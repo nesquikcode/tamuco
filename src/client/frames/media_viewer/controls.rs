@@ -19,12 +19,20 @@ use crate::client::widgets::icons::{Icon, icon};
 /// it on desktop: it sits on top of the bottom of the picture.
 pub(super) const VIDEO_BAR_HEIGHT: f32 = 84.0;
 
-pub(super) fn counter_chip(theme: &Theme, index: usize, len: usize) -> gpui::AnyElement {
+pub(super) fn counter_chip(
+    theme: &Theme,
+    index: usize,
+    len: usize,
+    appear: f32,
+) -> gpui::AnyElement {
     div()
         .absolute()
         .top(px(theme.metrics.spacing))
         .left(px(0.0))
         .w_full()
+        // The chrome fades in and out with the viewer entrance; constant
+        // geometry, only the paint opacity follows the tween.
+        .opacity(appear.clamp(0.0, 1.0))
         .flex()
         .justify_center()
         .child(
@@ -43,6 +51,7 @@ pub(super) fn counter_chip(theme: &Theme, index: usize, len: usize) -> gpui::Any
 pub(super) fn close_button(
     theme: &Theme,
     margin: f32,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
     let color = scrim_ink(theme, 0.55);
@@ -52,6 +61,7 @@ pub(super) fn close_button(
         .top(px(margin))
         .right(px(margin))
         .size(px(34.0))
+        .opacity(appear.clamp(0.0, 1.0))
         .flex()
         .items_center()
         .justify_center()
@@ -72,25 +82,41 @@ pub(super) fn close_button(
 pub(super) fn rotate_controls(
     theme: &Theme,
     margin: f32,
+    appear: f32,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
-    let counter_clockwise =
-        icon_button(theme, "media-rotate-ccw", true, 32.0, Icon::RotateCcw, 14.4).on_click(
-            cx.listener(|view, _: &ClickEvent, _, cx| {
-                cx.stop_propagation();
-                view.media_rotate(-1, cx);
-            }),
-        );
-    let clockwise = icon_button(theme, "media-rotate-cw", true, 32.0, Icon::RotateCw, 14.4)
-        .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
-            cx.stop_propagation();
-            view.media_rotate(1, cx);
-        }));
+    let counter_clockwise = icon_button(
+        theme,
+        "media-rotate-ccw",
+        true,
+        true,
+        32.0,
+        Icon::RotateCcw,
+        14.4,
+    )
+    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+        cx.stop_propagation();
+        view.media_rotate(-1, cx);
+    }));
+    let clockwise = icon_button(
+        theme,
+        "media-rotate-cw",
+        true,
+        true,
+        32.0,
+        Icon::RotateCw,
+        14.4,
+    )
+    .on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
+        cx.stop_propagation();
+        view.media_rotate(1, cx);
+    }));
     div()
         .id("media-rotate-controls")
         .absolute()
         .bottom(px(margin))
         .right(px(margin))
+        .opacity(appear.clamp(0.0, 1.0))
         .flex()
         .gap(px(theme.metrics.small_spacing))
         .child(counter_clockwise)
@@ -98,14 +124,24 @@ pub(super) fn rotate_controls(
         .into_any_element()
 }
 
+/// The video control bar. `opacity` folds the viewer's entrance fade and the
+/// bar's own auto-hide fade into one paint alpha; the bar keeps its geometry.
+///
+/// `enabled` is the paint styling (playable, no player error) and stays put
+/// while the bar fades in or out, so the buttons never flash disabled colours
+/// during the auto-hide fade. `interactive` gates the click/drag handlers and
+/// the pointer cursor; it follows the controls' visibility, so a fading-out bar
+/// stops taking input immediately and a fading-in one already accepts it.
 pub(super) fn video_controls(
     theme: &Theme,
     viewer: &MediaViewer,
     enabled: bool,
+    interactive: bool,
     left: f32,
     top: f32,
     width: f32,
     overlay: bool,
+    opacity: f32,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
     let video = viewer.video();
@@ -123,6 +159,7 @@ pub(super) fn video_controls(
         theme,
         fraction,
         enabled,
+        interactive,
         Rc::clone(&viewer.timeline_bounds),
         cx,
     );
@@ -141,6 +178,7 @@ pub(super) fn video_controls(
         theme,
         "media-play",
         enabled,
+        interactive,
         40.0,
         if playing { Icon::Pause } else { Icon::Play },
         18.0,
@@ -149,6 +187,7 @@ pub(super) fn video_controls(
         theme,
         "media-mute",
         enabled,
+        interactive,
         40.0,
         if muted { Icon::Mute } else { Icon::Volume },
         18.0,
@@ -159,6 +198,7 @@ pub(super) fn video_controls(
         theme,
         "media-prev",
         enabled && viewer.index() > 0,
+        interactive && viewer.index() > 0,
         40.0,
         Icon::ChevronLeft,
         26.0,
@@ -167,11 +207,12 @@ pub(super) fn video_controls(
         theme,
         "media-next",
         enabled && viewer.index() + 1 < viewer.len(),
+        interactive && viewer.index() + 1 < viewer.len(),
         40.0,
         Icon::ChevronRight,
         26.0,
     );
-    if enabled {
+    if interactive {
         play = play.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             view.media_toggle_playback(cx);
@@ -181,13 +222,13 @@ pub(super) fn video_controls(
             view.media_toggle_mute(cx);
         }));
     }
-    if enabled && viewer.index() > 0 {
+    if interactive && viewer.index() > 0 {
         prev = prev.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             view.media_navigate(-1, cx);
         }));
     }
-    if enabled && viewer.index() + 1 < viewer.len() {
+    if interactive && viewer.index() + 1 < viewer.len() {
         next = next.on_click(cx.listener(|view, _: &ClickEvent, _, cx| {
             cx.stop_propagation();
             view.media_navigate(1, cx);
@@ -200,6 +241,7 @@ pub(super) fn video_controls(
         .left(px(left))
         .top(px(top))
         .w(px(width))
+        .opacity(opacity.clamp(0.0, 1.0))
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -238,10 +280,13 @@ pub(super) fn video_controls(
 /// box is passed explicitly so the wide chevrons can be drawn larger than the
 /// 45% default that fits the round play/mute/rotate glyphs; every glyph stays
 /// inside its own 24×24 design box, so `glyph_size < size` never clips.
+/// `enabled` is the paint styling, `interactive` the pointer cursor (clicks
+/// are attached by the caller under the same gate).
 fn icon_button(
     theme: &Theme,
     id: &'static str,
     enabled: bool,
+    interactive: bool,
     size: f32,
     glyph: Icon,
     glyph_size: f32,
@@ -263,16 +308,19 @@ fn icon_button(
             if enabled { 0.9 } else { 0.4 },
         ))
         .child(icon(glyph, color, glyph_size));
-    if enabled {
+    if interactive {
         button = button.cursor_pointer();
     }
     button
 }
 
+/// `enabled` colours the track/fill and `interactive` gates the seek handlers
+/// and pointer cursor, mirroring [`video_controls`].
 fn timeline_slider(
     theme: &Theme,
     fraction: f32,
     enabled: bool,
+    interactive: bool,
     bounds: Rc<Cell<(f32, f32)>>,
     cx: &mut Context<MainView>,
 ) -> gpui::AnyElement {
@@ -305,7 +353,7 @@ fn timeline_slider(
                 let height = f32::from(element_bounds.size.height);
                 paint_bounds.set((left, width));
                 paint_rect.set((left, top, width, height));
-                if enabled {
+                if interactive {
                     register_timeline_drag(
                         window,
                         &view,
@@ -319,7 +367,7 @@ fn timeline_slider(
         )
         .size_full(),
     );
-    if enabled {
+    if interactive {
         let press_bounds = Rc::clone(&bounds);
         let press_dragging = Rc::clone(&dragging);
         slider = slider.cursor_pointer().on_mouse_down(

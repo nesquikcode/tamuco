@@ -21,7 +21,7 @@ use gpui::{
 
 use crate::client::theme::{Theme, mix, readable_on};
 
-use super::{KitStyle, TRANSPARENT};
+use super::{KitStyle, LabelAlign, TRANSPARENT};
 
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -176,6 +176,7 @@ pub struct Button {
     disabled: bool,
     full_width: bool,
     fixed_width: Option<f32>,
+    label_align: LabelAlign,
     leading: Option<AnyElement>,
     trailing: Option<AnyElement>,
     on_click: Option<ClickHandler>,
@@ -203,6 +204,7 @@ impl Button {
             disabled: false,
             full_width: false,
             fixed_width: None,
+            label_align: LabelAlign::Center,
             leading: None,
             trailing: None,
             on_click: None,
@@ -272,6 +274,12 @@ impl Button {
         self
     }
 
+    /// Label alignment inside the button; horizontal padding stays symmetric.
+    pub fn label_align(mut self, align: LabelAlign) -> Self {
+        self.label_align = align;
+        self
+    }
+
     /// Registers the click handler (ignored while disabled).
     pub fn on_click<F>(mut self, handler: F) -> Self
     where
@@ -295,17 +303,19 @@ impl IntoElement for Button {
             disabled,
             full_width,
             fixed_width,
+            label_align,
             leading,
             trailing,
             on_click,
         } = self;
         let style = resolve_style(&kit, variant, size, disabled);
 
-        let mut el: Stateful<Div> = div()
-            .id(id)
-            .flex()
-            .items_center()
-            .justify_center()
+        let base = div().id(id).flex().items_center();
+        let base = match label_align {
+            LabelAlign::Center => base.justify_center(),
+            LabelAlign::Start => base.justify_start(),
+        };
+        let mut el: Stateful<Div> = base
             .gap(px(kit.small_spacing))
             .h(px(style.height))
             .px(px(style.padding_x))

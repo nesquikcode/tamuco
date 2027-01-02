@@ -9,11 +9,10 @@ import android.content.pm.PackageManager;
 import android.location.LocationManager;
 import android.net.Uri;
 import android.os.Build;
+import android.os.Looper;
 import android.provider.Settings;
 
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.atomic.AtomicIntegerArray;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Permission handling helper for the GPUI permission_handler package.
@@ -31,11 +30,15 @@ public final class GpuiPermissions {
 
     private static final int REQUEST_CODE = 9002;
 
-    // ── Pending permission request state ─────────────────────────────
+    /** How long a worker waits for the permission dialog before giving up. */
+    private static final long REQUEST_TIMEOUT_MS = 5 * 60 * 1000L;
 
-    static CountDownLatch sPermLatch;
-    static AtomicIntegerArray sPermResults;
-    static String[] sPendingPermissions;
+    /**
+     * Serializes permission requests: {@link GpuiPermissionActivity} keeps one
+     * pending request, so a second worker queues here until the first dialog
+     * is answered (or times out) and the static state is cleared.
+     */
+    private static final Object REQUEST_LOCK = new Object();
 
     /**
      * Check a single permission.
@@ -80,9 +83,17 @@ public final class GpuiPermissions {
         // Special-case: SYSTEM_ALERT_WINDOW
         if ("android.permission.SYSTEM_ALERT_WINDOW".equals(permission)) {
             if (Build.VERSION.SDK_INT >= 23) {
-                Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                final Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
                         Uri.parse("package:" + activity.getPackageName()));
-                activity.startActivity(intent);
+                // Callers are JNI worker threads; Activity launch belongs to
+                // the UI thread (same rule as GpuiPathPicker.openFiles).
+                activity.runOnUiThread(() -> {
+                    try {
+                        activity.startActivity(intent);
+                    } catch (RuntimeException error) {
+                        android.util.Log.e("GpuiPermissions", "overlay settings failed", error);
+                    }
+                });
                 return Settings.canDrawOverlays(activity) ? STATUS_GRANTED : STATUS_DENIED;
             }
             return STATUS_GRANTED;
@@ -137,11 +148,18 @@ public final class GpuiPermissions {
      * Open the app's settings page.
      */
     public static boolean openAppSettings(Activity activity) {
+        if (activity == null) return false;
         try {
-            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+            final Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
             intent.setData(Uri.parse("package:" + activity.getPackageName()));
             intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            activity.startActivity(intent);
+            activity.runOnUiThread(() -> {
+                try {
+                    activity.startActivity(intent);
+                } catch (Exception e) {
+                    android.util.Log.e("GpuiPermissions", "openAppSettings failed", e);
+                }
+            });
             return true;
         } catch (Exception e) {
             android.util.Log.e("GpuiPermissions", "openAppSettings failed", e);
@@ -161,6 +179,10 @@ public final class GpuiPermissions {
 
     private static int[] requestViaActivity(Activity activity, String[] permissions) {
         int[] results = new int[permissions.length];
+        if (activity == null) {
+            java.util.Arrays.fill(results, STATUS_DENIED);
+            return results;
+        }
 
         // Check which permissions are already granted
         boolean allGranted = true;
@@ -187,29 +209,71 @@ public final class GpuiPermissions {
 
         String[] neededArray = needed.toArray(new String[0]);
 
-        // Use GpuiPermissionActivity for the request
-        CountDownLatch latch = new CountDownLatch(1);
-        GpuiPermissionActivity.sLatch = latch;
-        GpuiPermissionActivity.sPermissions = neededArray;
-        GpuiPermissionActivity.sResults = new AtomicIntegerArray(neededArray.length);
-        for (int i = 0; i < neededArray.length; i++) {
-            GpuiPermissionActivity.sResults.set(i, STATUS_DENIED);
+        // The dialog needs the Activity on the UI thread and the caller blocks
+        // until the user answers: awaiting the latch on the main thread would
+        // deadlock / ANR.
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            throw new IllegalStateException("Permission requests must run on a worker thread");
         }
 
-        Intent intent = new Intent(activity, GpuiPermissionActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-        activity.startActivity(intent);
-
-        try {
-            latch.await();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
+        // Single-flight: GpuiPermissionActivity holds one pending request, so
+        // concurrent workers queue here instead of overwriting each other's
+        // latch/result state. The bounded await keeps one ignored dialog from
+        // wedging every later caller.
+        int[] grantResults;
+        synchronized (REQUEST_LOCK) {
+            GpuiPermissionActivity.Request request =
+                    new GpuiPermissionActivity.Request(neededArray);
+            if (!GpuiPermissionActivity.install(request)) {
+                // Should not happen while REQUEST_LOCK is held; refuse rather
+                // than share another request's latch. A zero-filled int[]
+                // would read as PERMISSION_GRANTED (0), so every entry must be
+                // set to DENIED explicitly.
+                grantResults = new int[neededArray.length];
+                java.util.Arrays.fill(grantResults, PackageManager.PERMISSION_DENIED);
+            } else {
+                try {
+                    // Launch on the UI thread, like GpuiPathPicker.openFiles:
+                    // callers are JNI worker threads.
+                    activity.runOnUiThread(() -> {
+                        try {
+                            Intent intent = new Intent(activity, GpuiPermissionActivity.class);
+                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                            activity.startActivity(intent);
+                        } catch (RuntimeException error) {
+                            android.util.Log.e("GpuiPermissions",
+                                    "startActivity failed, releasing the request", error);
+                            // Release the waiter now; results stay denied.
+                            request.deliver(null);
+                        }
+                    });
+                    boolean completed = request.latch.await(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+                    if (!completed) {
+                        android.util.Log.w("GpuiPermissions", "permission request timed out");
+                        // Mark the request delivered so a late Activity result
+                        // cannot mutate it afterwards.
+                        request.deliver(null);
+                    }
+                } catch (InterruptedException error) {
+                    Thread.currentThread().interrupt();
+                    request.deliver(null);
+                } finally {
+                    // Clear the static state on every path: grant, denial,
+                    // exception, interrupt or timeout.
+                    GpuiPermissionActivity.clear(request);
+                }
+                grantResults = new int[neededArray.length];
+                for (int i = 0; i < grantResults.length; i++) {
+                    grantResults[i] = request.status(i);
+                }
+            }
         }
 
         // Map results back
         for (int i = 0; i < neededIndices.size(); i++) {
             int idx = neededIndices.get(i);
-            int grantResult = GpuiPermissionActivity.sResults.get(i);
+            int grantResult = grantResults.length > i
+                    ? grantResults[i] : PackageManager.PERMISSION_DENIED;
             if (grantResult == PackageManager.PERMISSION_GRANTED) {
                 results[idx] = STATUS_GRANTED;
             } else {

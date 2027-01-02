@@ -11,6 +11,8 @@ pub mod keyboard;
 pub mod layout;
 pub mod links;
 #[cfg(any(feature = "desktop", feature = "mobile"))]
+pub mod media_library;
+#[cfg(any(feature = "desktop", feature = "mobile"))]
 pub mod platform;
 pub mod plugins;
 pub mod state;

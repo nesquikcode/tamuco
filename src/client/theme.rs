@@ -30,8 +30,12 @@
 //!   in compact);
 //! * `theme.radius()` — panel/card radius, `theme.control_radius()` — controls;
 //! * `theme.control_height()` — standard control height (button, field, row);
-//! * `theme.surface_alpha()` — style surface opacity factor;
-//! * `theme.shadow()` — depth token color;
+//! * `theme.surface_alpha()` — panel/overlay opacity factor (Glass uses the
+//!   user-adjustable `glass_opacity`);
+//! * `theme.surface_alt()` — frosted secondary surface (`colors.surface_alt`);
+//! * `theme.frost()` — milk-haze tint used by the Glass matte approximation;
+//! * `theme.matte()` — Glass matte amount (`0.0..=1.0`);
+//! * `theme.shadow()` — depth token color (softened by the Glass matte);
 //! * `theme.is_glass()` / `theme.is_compact()` — style flags;
 //! * `theme.colors.accent_soft` — tinted chips/selection, `on_accent` — text
 //!   and icons painted on an accent fill, `focus_ring` — focus outline.
@@ -124,20 +128,36 @@ impl ThemeStyle {
         match self {
             Self::Calm => "Ровные плотные поверхности, мягкие скругления и умеренные отступы.",
             Self::Glass => {
-                "Полупрозрачные панели, светлые границы, крупные скругления. Без размытия."
+                "Полупрозрачные панели, матовая дымка и светлые границы. Фон не размывается — \
+                 прозрачность и матовость настраиваются ниже."
             }
             Self::Compact => "Плотнее отступы и элементы, меньше скругление, контрастнее границы.",
         }
     }
 
-    /// Opacity applied to the elevated surface of this style. `1.0` keeps the
-    /// token opaque.
-    pub fn surface_alpha(self) -> f32 {
+    /// Default panel/overlay opacity (`Theme::glass_opacity`) of this style.
+    /// `1.0` keeps surfaces opaque; only Glass is translucent.
+    pub fn default_glass_opacity(self) -> f32 {
         match self {
-            Self::Calm => 1.0,
-            Self::Glass => 0.86,
-            Self::Compact => 1.0,
+            Self::Glass => GLASS_OPACITY_DEFAULT,
+            Self::Calm | Self::Compact => 1.0,
         }
+    }
+
+    /// Default matte amount (`Theme::glass_matte`) of this style. Only Glass
+    /// has the frosted tint; other styles stay neutral.
+    pub fn default_glass_matte(self) -> f32 {
+        match self {
+            Self::Glass => GLASS_MATTE_DEFAULT,
+            Self::Calm | Self::Compact => 0.0,
+        }
+    }
+
+    /// Opacity applied to the elevated surface of this style by default.
+    /// Kept as the style default source for [`Theme::surface_alpha`]; the
+    /// active value lives in `Theme::glass_opacity`.
+    pub fn surface_alpha(self) -> f32 {
+        self.default_glass_opacity()
     }
 
     /// Style-owned metric defaults. [`Theme::apply_style`] installs these.
@@ -174,15 +194,84 @@ impl ThemeStyle {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+/// Lower bound of the Glass panel opacity (1.0 = opaque).
+pub const GLASS_OPACITY_MIN: f32 = 0.40;
+/// Upper bound of the Glass panel opacity.
+pub const GLASS_OPACITY_MAX: f32 = 1.0;
+/// Default Glass panel opacity installed by the Glass style.
+pub const GLASS_OPACITY_DEFAULT: f32 = 0.80;
+/// Default Glass matte amount installed by the Glass style.
+pub const GLASS_MATTE_DEFAULT: f32 = 0.50;
+/// Strength of the frost tint mixed into Glass surfaces at matte = 1.0.
+const GLASS_FROST_MIX: f32 = 0.30;
+
+#[derive(Debug, Clone, Serialize)]
 pub struct Theme {
     pub name: String,
     /// Visual style (see [`ThemeStyle`]). Missing in old files -> `Calm`.
-    #[serde(default)]
     pub style: ThemeStyle,
     pub colors: ThemeColors,
     pub metrics: ThemeMetrics,
+    /// Panel/overlay opacity of the Glass style (`0.4..=1.0`, 1.0 = opaque).
+    /// Other styles are neutral (1.0). Missing in older files: the style
+    /// default ([`ThemeStyle::default_glass_opacity`]).
+    pub glass_opacity: f32,
+    /// Frosted-glass approximation of the Glass style (`0.0..=1.0`): milkier
+    /// tint, lighter border sheen, softer shadow. No backdrop blur (the
+    /// renderer has no cross-platform blur, so this is a token approximation).
+    /// Other styles are neutral (0.0). Missing in older files: the style
+    /// default ([`ThemeStyle::default_glass_matte`]).
+    pub glass_matte: f32,
+}
+
+/// Serde proxy for [`Theme`] that keeps the `glass_*` fields optional, so a
+/// file written before they existed loads with style-appropriate defaults
+/// (Glass keeps its translucent/frosted look, Calm/Compact stay neutral).
+#[derive(Deserialize)]
+#[serde(default)]
+struct ThemeRaw {
+    name: String,
+    style: ThemeStyle,
+    colors: ThemeColors,
+    metrics: ThemeMetrics,
+    glass_opacity: Option<f32>,
+    glass_matte: Option<f32>,
+}
+
+impl Default for ThemeRaw {
+    fn default() -> Self {
+        let base = Theme::default();
+        Self {
+            name: base.name,
+            style: base.style,
+            colors: base.colors,
+            metrics: base.metrics,
+            glass_opacity: None,
+            glass_matte: None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Theme {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = ThemeRaw::deserialize(deserializer)?;
+        let style = raw.style;
+        Ok(Self {
+            name: raw.name,
+            style,
+            colors: raw.colors,
+            metrics: raw.metrics,
+            glass_opacity: raw
+                .glass_opacity
+                .unwrap_or_else(|| style.default_glass_opacity()),
+            glass_matte: raw
+                .glass_matte
+                .unwrap_or_else(|| style.default_glass_matte()),
+        })
+    }
 }
 
 impl Default for Theme {
@@ -192,6 +281,8 @@ impl Default for Theme {
             style: ThemeStyle::Calm,
             colors: ThemeColors::default(),
             metrics: ThemeMetrics::default(),
+            glass_opacity: ThemeStyle::Calm.default_glass_opacity(),
+            glass_matte: ThemeStyle::Calm.default_glass_matte(),
         }
     }
 }
@@ -293,6 +384,17 @@ impl Theme {
 
     fn normalize(&mut self, warnings: &mut Vec<String>) {
         self.metrics.normalize();
+        self.glass_opacity = if self.glass_opacity.is_finite() {
+            self.glass_opacity
+                .clamp(GLASS_OPACITY_MIN, GLASS_OPACITY_MAX)
+        } else {
+            self.style.default_glass_opacity()
+        };
+        self.glass_matte = if self.glass_matte.is_finite() {
+            self.glass_matte.clamp(0.0, 1.0)
+        } else {
+            self.style.default_glass_matte()
+        };
 
         for (field, color) in self.colors.entries() {
             if !color.is_valid() {
@@ -314,15 +416,66 @@ impl Theme {
         matches!(self.style, ThemeStyle::Compact)
     }
 
-    /// Opacity factor applied to [`Theme::panel_bg`] by the active style.
+    /// Opacity factor applied to panel/overlay surfaces. Glass uses the
+    /// user-adjustable `glass_opacity`; Calm and Compact are opaque.
     pub fn surface_alpha(&self) -> f32 {
-        self.style.surface_alpha()
+        if self.is_glass() {
+            self.glass_opacity
+                .clamp(GLASS_OPACITY_MIN, GLASS_OPACITY_MAX)
+        } else {
+            1.0
+        }
     }
 
-    /// Background of cards, dialogs and popups. Uses `colors.surface` with the
-    /// style's opacity (translucent in Glass, opaque in Calm and Compact).
+    /// Frosted-glass amount (`0.0..=1.0`). Non-Glass styles are neutral (0.0).
+    pub fn matte(&self) -> f32 {
+        if self.is_glass() {
+            self.glass_matte.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Milky frost color the matte tint mixes toward: near-white for dark
+    /// themes, a cool light haze for light themes.
+    pub fn frost(&self) -> Rgba {
+        const DARK_FROST: Rgba = Rgba {
+            r: 0.94,
+            g: 0.96,
+            b: 1.0,
+            a: 1.0,
+        };
+        const LIGHT_FROST: Rgba = Rgba {
+            r: 0.90,
+            g: 0.93,
+            b: 0.98,
+            a: 1.0,
+        };
+        if self.colors.is_dark() {
+            DARK_FROST
+        } else {
+            LIGHT_FROST
+        }
+    }
+
+    /// Applies the Glass matte tint to `color`: mixes toward [`Theme::frost`]
+    /// by `matte * GLASS_FROST_MIX`, keeping `color`'s alpha. No-op for
+    /// non-Glass styles or matte = 0.
+    fn frosted(&self, color: Rgba) -> Rgba {
+        let matte = self.matte();
+        if matte <= 0.0 {
+            return color;
+        }
+        let mut frost = self.frost();
+        frost.a = color.a;
+        mix(color, frost, matte * GLASS_FROST_MIX)
+    }
+
+    /// Background of cards, dialogs and popups. Uses `colors.surface`, tinted
+    /// by the Glass matte and painted with the surface opacity (translucent in
+    /// Glass per `glass_opacity`, opaque in Calm and Compact).
     pub fn panel_bg(&self) -> Rgba {
-        let surface = self.colors.surface.rgba();
+        let surface = self.frosted(self.colors.surface.rgba());
         let alpha = self.surface_alpha();
         if alpha >= 1.0 {
             surface
@@ -334,14 +487,22 @@ impl Theme {
         }
     }
 
+    /// Secondary/inset surface (`colors.surface_alt`) with the Glass matte
+    /// tint. Its own token alpha is kept: chips and inset tiles stay readable
+    /// on the translucent panel.
+    pub fn surface_alt(&self) -> Rgba {
+        self.frosted(self.colors.surface_alt.rgba())
+    }
+
     /// Modal scrim color. `colors.overlay_scrim` already carries its alpha;
-    /// Glass dims slightly less and Compact slightly more.
+    /// Glass dims less the more transparent the panels are (at opacity 0.80
+    /// the scrim is scaled by 0.92, as before), Compact dims slightly more.
     pub fn overlay(&self) -> Rgba {
         let scrim = self.colors.overlay_scrim.rgba();
         match self.style {
             ThemeStyle::Calm => scrim,
             ThemeStyle::Glass => Rgba {
-                a: (scrim.a * 0.92).clamp(0.0, 1.0),
+                a: (scrim.a * (0.60 + 0.40 * self.surface_alpha())).clamp(0.0, 1.0),
                 ..scrim
             },
             ThemeStyle::Compact => Rgba {
@@ -353,20 +514,44 @@ impl Theme {
 
     /// Card/control outline color: the `border` token in Calm, mixed toward
     /// the primary text color for lighter edges in Glass and harder contrast
-    /// in Compact.
+    /// in Compact. The Glass matte adds a lighter sheen (mix toward
+    /// [`Theme::frost`]) and raises a translucent border's alpha.
     pub fn border(&self) -> Rgba {
         let border = self.colors.border.rgba();
         let text = self.colors.text_primary.rgba();
         match self.style {
             ThemeStyle::Calm => border,
-            ThemeStyle::Glass => mix(border, text, 0.30),
             ThemeStyle::Compact => mix(border, text, 0.50),
+            ThemeStyle::Glass => {
+                let base = mix(border, text, 0.30);
+                let matte = self.matte();
+                if matte <= 0.0 {
+                    return base;
+                }
+                let mut sheen = self.frost();
+                sheen.a = base.a;
+                let lit = mix(base, sheen, matte * 0.35);
+                Rgba {
+                    a: (lit.a + matte * 0.20).clamp(0.0, 1.0),
+                    ..lit
+                }
+            }
         }
     }
 
-    /// Depth/shadow token color (already includes the theme's alpha).
+    /// Depth/shadow token color (already includes the theme's alpha). The
+    /// Glass matte softens it (less harsh contrast).
     pub fn shadow(&self) -> Rgba {
-        self.colors.shadow.rgba()
+        let shadow = self.colors.shadow.rgba();
+        let matte = self.matte();
+        if matte <= 0.0 {
+            shadow
+        } else {
+            Rgba {
+                a: (shadow.a * (1.0 - 0.40 * matte)).clamp(0.0, 1.0),
+                ..shadow
+            }
+        }
     }
 
     /// Panel/card corner radius (already scaled by `ui_scale` when the theme
@@ -398,13 +583,24 @@ impl Theme {
     /// metrics still match the previous style's defaults or the new style's
     /// defaults; metrics the user customized (editor sliders) stay as they
     /// are, so switching style never throws away manual sizing.
+    ///
+    /// The glass parameters follow the style: switching to Glass installs its
+    /// defaults (opacity 0.80, matte 0.50), switching to Calm/Compact
+    /// neutralizes them (opacity 1.0, matte 0.0). Re-applying Glass to an
+    /// already-Glass theme keeps the user's slider values.
     pub fn apply_style(&mut self, style: ThemeStyle) {
-        let previous_defaults = self.style.metrics();
+        let previous_style = self.style;
+        let previous_defaults = previous_style.metrics();
         let next_defaults = style.metrics();
         let customized = self.metrics != previous_defaults && self.metrics != next_defaults;
+        let glass_changed = style != ThemeStyle::Glass || previous_style != ThemeStyle::Glass;
         self.style = style;
         if !customized {
             self.metrics = next_defaults;
+        }
+        if glass_changed {
+            self.glass_opacity = style.default_glass_opacity();
+            self.glass_matte = style.default_glass_matte();
         }
     }
 
@@ -1314,14 +1510,16 @@ impl ThemePreset {
         }
     }
 
-    /// Full theme of this preset: its colors, the `Calm` style and the default
-    /// metrics.
+    /// Full theme of this preset: its colors, the `Calm` style, the default
+    /// metrics and the neutral Glass parameters (opacity 1.0, matte 0.0).
     pub fn theme(self) -> Theme {
         Theme {
             name: self.theme_name().to_string(),
             style: ThemeStyle::Calm,
             colors: self.colors(),
             metrics: ThemeMetrics::default(),
+            glass_opacity: ThemeStyle::Calm.default_glass_opacity(),
+            glass_matte: ThemeStyle::Calm.default_glass_matte(),
         }
     }
 }
@@ -2298,6 +2496,186 @@ mod tests {
             theme.metrics.corner_radius,
             ThemeStyle::Glass.metrics().corner_radius
         );
+    }
+
+    #[test]
+    fn glass_params_default_per_style_and_round_trip() {
+        let calm = Theme::default();
+        assert_eq!(calm.glass_opacity, 1.0);
+        assert_eq!(calm.glass_matte, 0.0);
+        assert_eq!(calm.surface_alpha(), 1.0);
+        assert_eq!(calm.matte(), 0.0);
+
+        let mut glass = Theme::default();
+        glass.apply_style(ThemeStyle::Glass);
+        assert_eq!(glass.glass_opacity, GLASS_OPACITY_DEFAULT);
+        assert_eq!(glass.glass_matte, GLASS_MATTE_DEFAULT);
+        assert_eq!(glass.surface_alpha(), GLASS_OPACITY_DEFAULT);
+        assert_eq!(glass.surface_alpha(), ThemeStyle::Glass.surface_alpha());
+        assert_eq!(glass.matte(), GLASS_MATTE_DEFAULT);
+
+        let json = serde_json::to_string(&glass).expect("serialize glass theme");
+        assert!(json.contains("\"glass_opacity\""));
+        assert!(json.contains("\"glass_matte\""));
+        let restored: Theme = serde_json::from_str(&json).expect("parse glass theme");
+        assert_eq!(restored.glass_opacity, glass.glass_opacity);
+        assert_eq!(restored.glass_matte, glass.glass_matte);
+
+        // Stored values outside the range are clamped on load.
+        let dir = temp_theme_dir("glass-clamp");
+        let path = dir.join("default.json");
+        let mut value = serde_json::to_value(&glass).expect("theme value");
+        value["glass_opacity"] = serde_json::json!(2.5);
+        value["glass_matte"] = serde_json::json!(-1.0);
+        std::fs::write(&path, value.to_string()).expect("write theme");
+        let (loaded, _) = Theme::load_or_create(&dir, "default");
+        assert_eq!(loaded.glass_opacity, GLASS_OPACITY_MAX);
+        assert_eq!(loaded.glass_matte, 0.0);
+
+        value["glass_opacity"] = serde_json::json!(0.05);
+        value["glass_matte"] = serde_json::json!(4.0);
+        std::fs::write(&path, value.to_string()).expect("write theme");
+        let (loaded, _) = Theme::load_or_create(&dir, "default");
+        assert_eq!(loaded.glass_opacity, GLASS_OPACITY_MIN);
+        assert_eq!(loaded.glass_matte, 1.0);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn theme_without_glass_fields_gets_style_defaults() {
+        // A v2 file written before the parameters existed: Glass keeps its
+        // translucent/frosted look, Calm and Compact stay neutral.
+        let base = serde_json::to_value(Theme::default()).expect("theme value");
+        for (style_id, style, opacity, matte) in [
+            (
+                "glass",
+                ThemeStyle::Glass,
+                GLASS_OPACITY_DEFAULT,
+                GLASS_MATTE_DEFAULT,
+            ),
+            ("calm", ThemeStyle::Calm, 1.0, 0.0),
+            ("compact", ThemeStyle::Compact, 1.0, 0.0),
+        ] {
+            let mut value = base.clone();
+            value["style"] = serde_json::json!(style_id);
+            let object = value.as_object_mut().expect("theme object");
+            object.remove("glass_opacity");
+            object.remove("glass_matte");
+
+            // Direct serde defaults, before any normalize step.
+            let parsed: Theme = serde_json::from_value(value.clone()).expect("parse theme");
+            assert_eq!(parsed.style, style);
+            assert_eq!(parsed.glass_opacity, opacity, "style {style_id}");
+            assert_eq!(parsed.glass_matte, matte, "style {style_id}");
+
+            let dir = temp_theme_dir(&format!("missing-glass-{style_id}"));
+            std::fs::write(dir.join("default.json"), value.to_string()).expect("write theme");
+            let (loaded, _) = Theme::load_or_create(&dir, "default");
+            assert_eq!(loaded.style, style);
+            assert_eq!(loaded.glass_opacity, opacity);
+            assert_eq!(loaded.glass_matte, matte);
+            std::fs::remove_dir_all(&dir).ok();
+        }
+    }
+
+    #[test]
+    fn apply_style_resets_or_neutralizes_glass_params() {
+        let mut theme = Theme::default();
+        theme.apply_style(ThemeStyle::Glass);
+        assert_eq!(theme.glass_opacity, GLASS_OPACITY_DEFAULT);
+        assert_eq!(theme.glass_matte, GLASS_MATTE_DEFAULT);
+
+        // Slider values survive re-applying Glass.
+        theme.glass_opacity = 0.60;
+        theme.glass_matte = 0.90;
+        theme.apply_style(ThemeStyle::Glass);
+        assert_eq!(theme.glass_opacity, 0.60);
+        assert_eq!(theme.glass_matte, 0.90);
+
+        // Switching away neutralizes the parameters; back to Glass installs
+        // the style defaults again.
+        theme.apply_style(ThemeStyle::Calm);
+        assert_eq!(theme.glass_opacity, 1.0);
+        assert_eq!(theme.glass_matte, 0.0);
+        theme.apply_style(ThemeStyle::Glass);
+        assert_eq!(theme.glass_opacity, GLASS_OPACITY_DEFAULT);
+        assert_eq!(theme.glass_matte, GLASS_MATTE_DEFAULT);
+        theme.apply_style(ThemeStyle::Compact);
+        assert_eq!(theme.glass_opacity, 1.0);
+        assert_eq!(theme.glass_matte, 0.0);
+
+        // apply_preset keeps the style and reinstalls its parameter defaults,
+        // matching how preset switches reset the metric defaults.
+        theme.apply_style(ThemeStyle::Glass);
+        theme.glass_opacity = 0.55;
+        theme.glass_matte = 0.20;
+        theme.apply_preset(ThemePreset::Midnight);
+        assert_eq!(theme.style, ThemeStyle::Glass);
+        assert_eq!(theme.glass_opacity, GLASS_OPACITY_DEFAULT);
+        assert_eq!(theme.glass_matte, GLASS_MATTE_DEFAULT);
+    }
+
+    #[test]
+    fn glass_opacity_and_matte_drive_the_theme_tokens() {
+        let mut theme = Theme::default();
+        theme.apply_style(ThemeStyle::Glass);
+        let surface = theme.colors.surface.rgba();
+        assert!(theme.panel_bg().a < surface.a);
+        assert!(theme.panel_bg().a <= 1.0);
+        let overlay_default = theme.overlay();
+
+        // Opacity controls the panel alpha and the scrim scale.
+        theme.glass_opacity = 0.60;
+        assert_eq!(theme.surface_alpha(), 0.60);
+        assert!((theme.panel_bg().a - surface.a * 0.60).abs() < 1e-4);
+        assert!(theme.overlay().a < overlay_default.a);
+        theme.glass_opacity = 1.0;
+        assert_eq!(theme.surface_alpha(), 1.0);
+        assert!((theme.panel_bg().a - surface.a).abs() < 1e-4);
+        assert!(theme.overlay().a > overlay_default.a);
+        theme.glass_opacity = GLASS_OPACITY_DEFAULT;
+
+        // Matte adds the milky tint, lightens the border and softens the
+        // shadow, without changing the surface alpha.
+        theme.glass_matte = 0.0;
+        let matte_off_panel = theme.panel_bg();
+        let matte_off_border = theme.border();
+        let matte_off_shadow = theme.shadow();
+        assert_eq!(matte_off_panel, {
+            Rgba {
+                a: surface.a * GLASS_OPACITY_DEFAULT,
+                ..surface
+            }
+        });
+        assert_eq!(theme.surface_alt(), theme.colors.surface_alt.rgba());
+
+        theme.glass_matte = 1.0;
+        let matte_on_panel = theme.panel_bg();
+        assert_ne!(matte_on_panel, matte_off_panel);
+        assert!(relative_luminance(matte_on_panel) > relative_luminance(matte_off_panel));
+        assert!((matte_on_panel.a - matte_off_panel.a).abs() < 1e-4);
+        assert!(relative_luminance(theme.border()) > relative_luminance(matte_off_border));
+        assert!(theme.shadow().a < matte_off_shadow.a);
+        assert_ne!(theme.surface_alt(), theme.colors.surface_alt.rgba());
+        assert_eq!(theme.surface_alt().a, theme.colors.surface_alt.rgba().a);
+        assert_ne!(theme.frost(), surface);
+
+        // Non-Glass styles ignore the glass parameters.
+        let mut calm = Theme::default();
+        calm.glass_opacity = 0.40;
+        calm.glass_matte = 1.0;
+        assert_eq!(calm.surface_alpha(), 1.0);
+        assert_eq!(calm.matte(), 0.0);
+        assert_eq!(calm.panel_bg(), calm.colors.surface.rgba());
+        assert_eq!(calm.surface_alt(), calm.colors.surface_alt.rgba());
+
+        // A light Glass theme gets the light frost tint, not a dark wash.
+        let mut light = ThemePreset::PaperLight.theme();
+        light.apply_style(ThemeStyle::Glass);
+        light.glass_matte = 1.0;
+        assert!(relative_luminance(light.frost()) > 0.6);
+        assert_ne!(light.panel_bg(), light.colors.surface.rgba());
     }
 
     #[test]

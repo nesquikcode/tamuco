@@ -1,6 +1,7 @@
 //! The overlay render pass of the add/edit-server dialog.
 
 use gpui::{Context, ElementId, IntoElement, div, prelude::*, px};
+use std::time::Instant;
 
 use crate::client::config::ClientConfig;
 use crate::client::frames::main::{
@@ -15,15 +16,20 @@ use super::draft::{DialogField, ServerDialogDraft};
 use super::widgets::{DialogChoice, chevron, choice_chip, label, reuse_button};
 
 /// Full-window dimming overlay with the centered dialog panel.
+///
+/// `now` samples the draft's own section tweens (the "Advanced" reveal); the
+/// dialog's open/close fade stays `appear`.
 pub fn overlay(
     config: &ClientConfig,
     theme: &Theme,
     layout: Layout,
     draft: &ServerDialogDraft,
     appear: f32,
+    now: Instant,
     cx: &mut Context<MainView>,
 ) -> impl IntoElement {
     let appear = appear.clamp(0.0, 1.0);
+    let advanced = draft.advanced_anim.value(now).clamp(0.0, 1.0);
     // The panel width stays fixed during the appear animation: animating it
     // changed the wrap width of every label inside the panel on every frame,
     // which missed the line-layout cache for all panel text each frame. The
@@ -158,8 +164,20 @@ pub fn overlay(
             .on_click(cx.listener(MainView::dialog_toggle_advanced)),
     );
 
-    if draft.advanced_open {
-        modal = modal.child(label("Profile", kit)).child(
+    // The advanced section stays mounted while its reveal tween fades out, so
+    // closing it is a fade + slide instead of a jump. It is one block laid out
+    // with the modal's own gap, faded with its paint opacity and shifted a few
+    // px down while hidden (opacity + offset only, like the modal itself; no
+    // height tween, which would re-wrap every label in the panel per frame).
+    if draft.advanced_open || advanced > 0.001 {
+        let mut section = div()
+            .flex()
+            .flex_col()
+            .gap(px(kit.spacing))
+            .opacity(advanced)
+            .mt(px((1.0 - advanced) * 8.0));
+
+        section = section.child(label("Profile", kit)).child(
             div()
                 .flex()
                 .items_center()
@@ -220,7 +238,7 @@ pub fn overlay(
                 );
             }
 
-            modal = modal
+            section = section
                 .child(label("Nickname", kit))
                 .child(
                     TextField::new(
@@ -248,7 +266,7 @@ pub fn overlay(
         }
 
         if editing.is_none() {
-            modal = modal
+            section = section
                 .child(label("Client UUID", kit))
                 .child(uuid_choices)
                 .child(label("Server key", kit))
@@ -260,7 +278,7 @@ pub fn overlay(
                 .is_some_and(|server| server.pinned_server_key.is_some());
 
             if pinned {
-                modal = modal.child(
+                section = section.child(
                     choice_chip(
                         ElementId::Name("dialog-clear-pin".into()),
                         "Clear pinned key",
@@ -272,7 +290,7 @@ pub fn overlay(
             }
         }
 
-        modal = modal.child(
+        section = section.child(
             choice_chip(
                 ElementId::Name("dialog-auto-connect".into()),
                 "Connect automatically",
@@ -281,6 +299,8 @@ pub fn overlay(
             )
             .on_click(cx.listener(MainView::dialog_toggle_auto_connect)),
         );
+
+        modal = modal.child(section);
     }
 
     if let Some(error) = draft.error.clone() {

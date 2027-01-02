@@ -106,6 +106,18 @@ the working directory), themes in `themes/`, per-server Noise keys in
 be edited with a file manager; keys and the file cache stay in the
 private internal app dir.
 
+Attachments: the composer's attach button opens a bottom sheet over the chat.
+On Android it lists the device media library in three tabs — «Медиа»
+(images/videos), «Музыка» and «Файлы» — backed by MediaStore, so the app asks
+for photo/video/audio access at runtime (read-only; Android 13+ Files only
+shows MediaStore documents, and the «Обзор…» system picker stays available as a
+fallback). On desktop the same sheet scans the user's Pictures, Videos, Music,
+Downloads and Documents folders (bounded depth and item count) and also offers
+«Обзор…». Up to 8 items can be selected and sent with an optional caption; the
+sheet's geometry, animations and performance constraints are documented in
+[`docs/UI_KIT.md`](docs/UI_KIT.md) §5 and
+[`docs/PERFORMANCE.md`](docs/PERFORMANCE.md) §7.26.
+
 ## mucli
 
 [`mucli`](mucli/README.md) is a pure-Python CLI (**`pipx install mucli-cli`**)
@@ -136,10 +148,13 @@ fields get defaults. Highlights:
 - `compact.*` — the compact overlay window (desktop).
 - `appearance.theme` / `appearance.themes_dir` — theme name and folder. Theme
   files are v2: a `style` (`calm` / `glass` / `compact`), 32 colour tokens
-  (19 legacy names plus 13 semantic ones) and 12 metrics. The Appearance page
+  (19 legacy names plus 13 semantic ones), 12 metrics and the two Glass
+  parameters `glass_opacity` (0.40..=1.0, default 0.80) and `glass_matte`
+  (0.0..=1.0, default 0.50) — no blur, the matte is a tinted approximation.
+  The Appearance page
   offers five presets, seven accent palettes and live colour/radius/density/font
-  editing; older theme files load unchanged and the stock legacy default is
-  migrated once (see [`docs/UI_KIT.md`](docs/UI_KIT.md)).
+  and Glass opacity/matte editing; older theme files load unchanged and the
+  stock legacy default is migrated once (see [`docs/UI_KIT.md`](docs/UI_KIT.md)).
 - `appearance.ui_scale` — UI scale (0.5..3.0; Android defaults to 1.35,
   desktop to 1.0).
 - `profile.*` — default nickname/avatar; `servers[].profile` overrides

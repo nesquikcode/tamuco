@@ -146,6 +146,7 @@ pub struct Card {
     kit: KitStyle,
     padding: f32,
     gap: f32,
+    fixed_width: Option<f32>,
     selected: bool,
     on_click: Option<ClickHandler>,
     children: Vec<AnyElement>,
@@ -164,6 +165,7 @@ impl Card {
             kit,
             padding: kit.spacing,
             gap: kit.small_spacing,
+            fixed_width: None,
             selected: false,
             on_click: None,
             children: Vec::new(),
@@ -173,6 +175,13 @@ impl Card {
     /// Overrides the inner padding in pixels.
     pub fn padding(mut self, padding: f32) -> Self {
         self.padding = padding;
+        self
+    }
+
+    /// Fixed pixel width that does not depend on the card's text; content
+    /// stays left-aligned inside the padding.
+    pub fn width(mut self, width: f32) -> Self {
+        self.fixed_width = Some(width);
         self
     }
 
@@ -213,6 +222,7 @@ impl IntoElement for Card {
             kit,
             padding,
             gap,
+            fixed_width,
             selected,
             on_click,
             children,
@@ -231,6 +241,9 @@ impl IntoElement for Card {
             .bg(kit.panel)
             .border_1()
             .border_color(border);
+        if let Some(width) = fixed_width {
+            card = card.w(px(width)).flex_shrink_0();
+        }
 
         if on_click.is_some() {
             card = card

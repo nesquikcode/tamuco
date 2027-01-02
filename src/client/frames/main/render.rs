@@ -19,6 +19,7 @@ use crate::client::frames::server_dialog;
 use crate::client::frames::servers;
 use crate::client::frames::settings;
 use crate::client::layout::{Layout, ShellMode};
+use crate::client::media_library;
 use crate::client::net::{NetGlobal, PendingMessage};
 use crate::client::theme::Theme;
 use crate::client::thumbnail;
@@ -79,14 +80,22 @@ impl Render for MainView {
         // OS notifications for messages that arrived since the last frame.
         self.sync_notifications(window, cx);
         // Free the atlas tiles and decoded buffers of thumbnails that the
-        // bounded chat cache evicted on a decode worker.
+        // bounded chat cache and the media-library cache evicted on a decode
+        // worker.
         thumbnail::release_evicted_chat_images(window, cx);
+        media_library::release_evicted_thumbnails(window, cx);
 
         self.adopt_server_metadata(cx);
         let config = cx.global::<ClientConfig>().clone();
         let theme = cx.global::<Theme>().clone();
         let net = cx.global::<NetGlobal>().net.clone();
         let now = Instant::now();
+        // The cache browser's server dropdown retargets its reveal tween from
+        // the live `cache_menu_open` flag while the Memory page is on screen.
+        settings::memory::sync_cache_menu_anim(
+            self.settings_page == Some(SettingsPage::Memory) && self.cache_menu_open,
+            now,
+        );
 
         // Route the arrow/Escape shortcuts to the root while the fullscreen
         // viewer is open, even if a text field still owned focus when it
@@ -145,9 +154,24 @@ impl Render for MainView {
                 self.selected_chat = None;
                 self.chat_slide.set(0.0);
                 self.chat_closing = false;
+                self.attach_sheet = None;
+                self.attach_sheet_anim.set(0.0);
+                self.attach_sheet_drag = SheetDrag::default();
+                self.message_auto_submit = false;
                 self.media_viewer = None;
                 self.stop_audio();
             }
+        }
+        // The attachment sheet unmounts once its closing slide settles (or
+        // immediately when its chat is gone).
+        if self.attach_sheet.is_some()
+            && (self.selected_chat.is_none()
+                || (self.attach_sheet_anim.target() <= f32::EPSILON
+                    && !self.attach_sheet_anim.is_animating(now)))
+        {
+            self.attach_sheet = None;
+            self.attach_sheet_anim.set(0.0);
+            self.attach_sheet_drag = SheetDrag::default();
         }
 
         let selected_chat_data = self
@@ -207,6 +231,9 @@ impl Render for MainView {
                 std::time::Instant::now(),
             );
         }
+        // The attachment sheet sends the message automatically once its
+        // uploads are stored (the user already pressed Send).
+        self.maybe_auto_submit(window, cx);
         if let Some(player) = self.audio_player.as_mut() {
             player.sync();
         }
@@ -234,8 +261,8 @@ impl Render for MainView {
         let content_height = (f32::from(viewport.height) - keyboard_height).max(0.0);
         let layout = Layout::compute(f32::from(viewport.width), content_height, &config.layout);
         let mobile = layout.mode == ShellMode::Mobile;
-        // Share one sample of the slide tween between the chat pane and the
-        // top bar, which collapses as the chat covers the screen.
+        // One sample of the slide tween drives the chat pane's position and the
+        // app top bar's exit; both keep constant geometry (only offsets move).
         let chat_slide = self.chat_slide.value(now);
         let menu_progress = self.menu_anim.value(now);
         // On mobile only the pane that is actually on screen is mounted. A
@@ -304,23 +331,27 @@ impl Render for MainView {
             None
         };
 
-        let body = match layout.mode {
-            ShellMode::Desktop => div()
-                .flex()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(chatlist::render(
-                    &config,
-                    &theme,
-                    layout,
-                    server_index,
-                    &chats,
-                    self.selected_chat,
-                    &net,
-                    &self.chat_list,
-                    &view,
-                ))
-                .child(active_chat.expect("desktop always mounts the active chat pane")),
+        let slide = chat_slide.clamp(0.0, 1.0);
+        let (body, chat_pane) = match layout.mode {
+            ShellMode::Desktop => (
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .child(chatlist::render(
+                        &config,
+                        &theme,
+                        layout,
+                        server_index,
+                        &chats,
+                        self.selected_chat,
+                        &net,
+                        &self.chat_list,
+                        &view,
+                    ))
+                    .child(active_chat.expect("desktop always mounts the active chat pane")),
+                None,
+            ),
             ShellMode::Mobile => {
                 let mut container = div().relative().flex().flex_1().min_h(px(0.0));
 
@@ -338,22 +369,44 @@ impl Render for MainView {
                     ));
                 }
 
-                // The active chat slides in from the right and back out over
-                // the list, which is mounted only while the transition runs.
-                if let Some(active_chat) = active_chat {
-                    let offset = (1.0 - chat_slide) * layout.width;
-                    container = container.child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(offset))
-                            .size_full()
-                            .occlude()
-                            .child(active_chat),
-                    );
-                }
+                // The active chat slides in from the right and up from under
+                // the app top bar, then back out over the list, which is
+                // mounted only while the transition runs. The pane is placed
+                // against the root (not the body below the bar) with the full
+                // window height: only its `top`/`left` move with the slide, so
+                // the message list keeps its size and is not re-laid out on
+                // the animation frames (the old shrinking top bar re-laid out
+                // both panes every frame, see docs/PERFORMANCE.md §7.22 C6).
+                // The wrapper clips the pane's bottom overhang (`top` starts
+                // one bar height lower) to the root area.
+                let pane = active_chat.map(|active_chat| {
+                    div()
+                        .absolute()
+                        .top(px(0.0))
+                        .left(px(0.0))
+                        .w_full()
+                        .h(px(content_height))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .absolute()
+                                .top(px(chat_pane_top(theme.metrics.top_bar_height, slide)))
+                                .left(px(chat_pane_left(layout.width, slide)))
+                                .w_full()
+                                .h(px(content_height))
+                                .occlude()
+                                // The pane no longer sits inside `body`, so it
+                                // carries the tap-outside-a-field handler that
+                                // `body` used to catch for it.
+                                .on_mouse_down(
+                                    gpui::MouseButton::Left,
+                                    cx.listener(MainView::dismiss_text_input),
+                                )
+                                .child(active_chat),
+                        )
+                });
 
-                container
+                (container, pane)
             }
         };
 
@@ -406,25 +459,41 @@ impl Render for MainView {
 
         // Desktop always keeps the title bar. Vertically laid out screens give
         // the active chat the full height and drop the bar once the chat fills
-        // the screen. The bar keeps a constant height for the whole slide:
-        // shrinking it with the tween changed the body's height on every
-        // animation frame, which re-laid out both panes (message list rows
-        // included) each frame. The final state is the same as before.
+        // the screen. The bar keeps a constant slot height for the whole slide
+        // (shrinking it with the tween changed the body's height and re-laid
+        // out both panes every frame, see docs/PERFORMANCE.md §7.22 C6);
+        // instead its content slides up by one bar height and is clipped by the
+        // slot, so the visible strip shrinks from the bottom exactly as the
+        // chat header glides up over it. At `chat_slide == 1.0` the strip has
+        // zero height, so dropping the bar then is not a pop.
         if !mobile {
             root = root.child(topbar::render(&theme, window.is_maximized(), false, cx));
-        } else if chat_slide < 1.0 {
+        } else if chat_slide < 1.0 || self.chat_closing {
+            let bar_height = theme.metrics.top_bar_height;
             root = root.child(
                 div()
+                    .relative()
                     .w_full()
-                    .h(px(theme.metrics.top_bar_height))
+                    .h(px(bar_height))
                     .flex_shrink_0()
                     .overflow_hidden()
-                    .child(topbar::render(&theme, false, true, cx)),
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(topbar_exit_offset(bar_height, slide)))
+                            .left(px(0.0))
+                            .right(px(0.0))
+                            .h(px(bar_height))
+                            .child(topbar::render(&theme, false, true, cx)),
+                    ),
             );
         }
 
         let mut root = root
             .child(body)
+            // The mobile chat pane rides above the body and the app top bar:
+            // its header swaps places with the bar while it slides in.
+            .when_some(chat_pane, |root, pane| root.child(pane))
             .when(!mobile, |root| root.child(status_bar(&config, &theme)));
 
         #[cfg(feature = "debug-overlay")]
@@ -486,7 +555,7 @@ impl Render for MainView {
 
         if let Some(draft) = self.server_dialog.as_ref() {
             root = root.child(server_dialog::overlay(
-                &config, &theme, layout, draft, appear, cx,
+                &config, &theme, layout, draft, appear, now, cx,
             ));
         }
 
@@ -508,6 +577,7 @@ impl Render for MainView {
                 &server_address,
                 &net,
                 self.chat_info_anim.value(now),
+                now,
                 cx,
             ));
         }
@@ -548,6 +618,7 @@ impl Render for MainView {
                         layout,
                         draft,
                         closing_appear,
+                        now,
                         cx,
                     ));
                 }
@@ -619,6 +690,23 @@ impl Render for MainView {
 
         if let Some(viewer) = self.media_viewer.as_ref() {
             root = root.child(media_viewer::render(viewer, &theme, layout, now, &net, cx));
+        }
+
+        // Device media attachment sheet: docked at the bottom above the chat
+        // and composer, under the context menu (so a long press on the caption
+        // still opens its clipboard menu on top).
+        if let Some(draft) = self.attach_sheet.as_ref() {
+            let session_ready = selected_chat_data.is_some() && server_index.is_some();
+            root = root.child(chat::attach_sheet::render(
+                &theme,
+                layout,
+                content_height,
+                mobile,
+                draft,
+                self.attach_sheet_anim.value(now),
+                session_ready,
+                cx,
+            ));
         }
 
         if self.context_menu.is_none() {
@@ -836,22 +924,8 @@ impl Render for MainView {
             root = root.child(crate::client::debug_overlay::overlay(&theme, layout));
         }
 
-        // Keep the animation clock running while either transition is active.
-        if self.chat_slide.is_animating(now)
-            || self.overlay_anim.is_animating(now)
-            || self.closing_anim.is_animating(now)
-            || self.chat_info_anim.is_animating(now)
-            || self.menu_anim.is_animating(now)
-            || self.drawer_drag.is_dragging()
-            || (self.context_menu.is_some()
-                && (self.menu_x.is_animating(now)
-                    || self.menu_y.is_animating(now)
-                    || self.menu_appear.is_animating(now)))
-            || self
-                .media_viewer
-                .as_ref()
-                .is_some_and(|viewer| viewer.is_animating(now))
-        {
+        // Keep the animation clock running while any transition is active.
+        if self.is_animating(now) {
             window.request_animation_frame();
         }
 
@@ -883,6 +957,73 @@ pub(super) fn hex_bytes(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Horizontal offset of the mobile chat pane, in logical px: `layout_width`
+/// (parked off the right edge) at `slide == 0`, `0` (filling the screen) at
+/// `slide == 1`.
+fn chat_pane_left(layout_width: f32, slide: f32) -> f32 {
+    (1.0 - slide.clamp(0.0, 1.0)) * layout_width
+}
+
+/// Vertical offset of the mobile chat pane: one top-bar height below the
+/// window top at `slide == 0`, `0` at `slide == 1`. The pane keeps its full
+/// window height the whole time, so only its position moves — the message
+/// list is never re-laid out.
+fn chat_pane_top(top_bar_height: f32, slide: f32) -> f32 {
+    (1.0 - slide.clamp(0.0, 1.0)) * top_bar_height
+}
+
+/// Vertical offset of the mobile app top bar inside its constant-height slot:
+/// the content slides up by one bar height while it is clipped by the slot,
+/// so the visible strip shrinks from the bottom in step with the chat pane
+/// rising to meet it.
+fn topbar_exit_offset(top_bar_height: f32, slide: f32) -> f32 {
+    -top_bar_height * slide.clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BAR: f32 = 75.0;
+    const WIDTH: f32 = 411.0;
+
+    #[test]
+    fn mobile_chat_pane_glides_up_in_step_with_the_top_bar() {
+        // At rest on the list the pane is parked off the right edge, one bar
+        // height down; the bar is untouched.
+        assert_eq!(chat_pane_left(WIDTH, 0.0), WIDTH);
+        assert_eq!(chat_pane_top(BAR, 0.0), BAR);
+        assert_eq!(topbar_exit_offset(BAR, 0.0), 0.0);
+
+        // At rest on the chat the pane fills the screen and the bar strip has
+        // zero visible height.
+        assert_eq!(chat_pane_left(WIDTH, 1.0), 0.0);
+        assert_eq!(chat_pane_top(BAR, 1.0), 0.0);
+        assert_eq!(topbar_exit_offset(BAR, 1.0), -BAR);
+        let visible_strip = BAR + topbar_exit_offset(BAR, 1.0);
+        assert_eq!(visible_strip, 0.0);
+
+        // Mid-slide the pane's top edge meets the bar's visible bottom edge:
+        // no gap and no overlap between the two.
+        for step in 0..=10 {
+            let slide = step as f32 / 10.0;
+            let strip = BAR + topbar_exit_offset(BAR, slide);
+            assert!((strip - chat_pane_top(BAR, slide)).abs() < 1e-3);
+            assert!(strip >= 0.0 && strip <= BAR);
+        }
+    }
+
+    #[test]
+    fn mobile_chat_pane_offsets_clamp_out_of_range_slides() {
+        // The tween overshooting (or an un-initialised value) must not push
+        // the pane past its resting positions.
+        assert_eq!(chat_pane_left(WIDTH, -0.5), WIDTH);
+        assert_eq!(chat_pane_left(WIDTH, 1.5), 0.0);
+        assert_eq!(chat_pane_top(BAR, 1.5), 0.0);
+        assert_eq!(topbar_exit_offset(BAR, 1.5), -BAR);
+    }
+}
+
 /// Keeps the UI fresh while background workers change statuses.
 ///
 /// Background workers mutate [`NetState`] without notifying any view, so the
@@ -902,11 +1043,17 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
     cx.spawn(async move |this: WeakEntity<MainView>, cx: &mut AsyncApp| {
         let mut seen = net.revision();
         let mut seen_thumbnails = thumbnail::chat_image_revision();
+        let mut seen_media = media_library::revision();
+        let mut seen_media_thumbnails = media_library::thumbnail_revision();
         let mut seen_updates = update::revision();
         loop {
-            let tick = if thumbnail::chat_decode_active() || update::is_downloading() {
-                // A decode or installer download is running: look for its
-                // completion soon, but do not repaint on the tick itself.
+            let tick = if thumbnail::chat_decode_active()
+                || media_library::is_active()
+                || update::is_downloading()
+            {
+                // A decode, a media-library listing/permission request or an
+                // installer download is running: look for its completion soon,
+                // but do not repaint on the tick itself.
                 Duration::from_millis(100)
             } else {
                 Duration::from_millis(500)
@@ -923,6 +1070,8 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
                 // poll alive without forcing a second, uncached repaint.
                 seen = net.revision();
                 seen_thumbnails = thumbnail::chat_image_revision();
+                seen_media = media_library::revision();
+                seen_media_thumbnails = media_library::thumbnail_revision();
                 seen_updates = update::revision();
                 continue;
             }
@@ -933,10 +1082,19 @@ pub(super) fn refresh_statuses(cx: &mut Context<MainView>) {
             // gpui-pre's `view.rs`).
             let revision = net.revision();
             let thumbnails = thumbnail::chat_image_revision();
+            let media = media_library::revision();
+            let media_thumbnails = media_library::thumbnail_revision();
             let updates = update::revision();
-            if revision != seen || thumbnails != seen_thumbnails || updates != seen_updates {
+            if revision != seen
+                || thumbnails != seen_thumbnails
+                || media != seen_media
+                || media_thumbnails != seen_media_thumbnails
+                || updates != seen_updates
+            {
                 seen = revision;
                 seen_thumbnails = thumbnails;
+                seen_media = media;
+                seen_media_thumbnails = media_thumbnails;
                 seen_updates = updates;
                 cx.refresh();
             }
